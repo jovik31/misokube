@@ -26,10 +26,16 @@ func NewPodPolicy(
 	ifaceName string,
 	tenantName string,
 ) (*PodPolicy, error) {
-	firewall, err := NewTCFirewall(
-		ifaceName,
-		tenantName,
-	)
+	return newPodPolicy(ifaceName, tenantName, false)
+}
+
+// NewServicePodPolicy also passes authorized Service replies to Linux conntrack.
+func NewServicePodPolicy(ifaceName, tenantName string) (*PodPolicy, error) {
+	return newPodPolicy(ifaceName, tenantName, true)
+}
+
+func newPodPolicy(ifaceName, tenantName string, serviceReplies bool) (*PodPolicy, error) {
+	firewall, err := newTCFirewall(ifaceName, tenantName, serviceReplies)
 	if err != nil {
 		return nil, err
 	}

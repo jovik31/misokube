@@ -78,11 +78,15 @@ func New(networkOps networkOps, config Config) (*Routing, error) {
 		return nil, fmt.Errorf("noderouting: invalid MTU %d", config.MTU)
 	}
 
+	attach := ebpf.AttachNodeProgram
+	if config.ServiceReplies {
+		attach = ebpf.AttachServiceNodeProgram
+	}
 	return &Routing{
 		network: networkOps,
 		config:  config,
 		attachNodeProgram: func(ifName string) (nodeProgram, error) {
-			return ebpf.AttachNodeProgram(ifName)
+			return attach(ifName)
 		},
 		setVXLANIfIndex: ebpf.SetVXLANIfIndex,
 	}, nil

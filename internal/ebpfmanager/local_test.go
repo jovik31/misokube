@@ -46,6 +46,28 @@ func TestAddLocalPod(t *testing.T) {
 	}
 }
 
+func TestLocalServicePodsTracksPublishedLocalEndpoints(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeDependencies()
+	manager := newWithDependencies(fake.dependencies())
+	pod := testLocalPod()
+
+	if err := manager.AddLocalPod(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	got := manager.LocalServicePods()
+	if len(got) != 1 || got[0].IP != pod.IP || got[0].IfIndex != pod.HostVethIfIndex || string(got[0].UID) != pod.PodUID {
+		t.Fatalf("local Service sources = %+v, want the installed Pod %+v", got, pod)
+	}
+
+	if err := manager.DeleteLocalPod(ctx, pod.IP); err != nil {
+		t.Fatal(err)
+	}
+	if got := manager.LocalServicePods(); len(got) != 0 {
+		t.Fatalf("local Service sources = %+v, want none after deletion", got)
+	}
+}
+
 func TestAddLocalPodDuplicateIsIdempotent(t *testing.T) {
 	fake := newFakeDependencies()
 	manager := newWithDependencies(fake.dependencies())

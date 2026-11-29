@@ -37,6 +37,13 @@ func AttachPodProgram(
 	})
 }
 
+// AttachServicePodProgram enables tenant forwarding and Service reply steering.
+func AttachServicePodProgram(ifName, tenant string) (*PodProgram, error) {
+	return attachPodProgram(ifName, tenant, func(ifName, tenant string) (podProgramHandle, error) {
+		return loader.NewServicePodPolicy(ifName, tenant)
+	})
+}
+
 // Close detaches the Pod TC program and releases its eBPF resources.
 // It is safe to call Close more than once.
 func (p *PodProgram) Close() error {

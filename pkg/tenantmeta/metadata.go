@@ -11,12 +11,15 @@ import (
 )
 
 const (
-	// DefaultTenant is the shared tenant used by system Pods and Pods that do
-	// not explicitly declare a tenant.
+	// DefaultTenant identifies system Pods and Pods without an explicit tenant.
 	DefaultTenant = "default"
 
 	// PodTenantLabel identifies the tenant that owns a Pod.
 	PodTenantLabel = "misokube.com/tenant"
+
+	CoreDNSNamespace   = "kube-system"
+	CoreDNSServiceName = "kube-dns"
+	CoreDNSPodLabel    = "k8s-app"
 
 	// NodeTenantLabelPrefix is the label-name prefix used for Node tenant
 	// membership. The tenant name is appended to this prefix.

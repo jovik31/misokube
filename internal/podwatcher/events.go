@@ -27,7 +27,13 @@ func (w *Watcher) onPodAdd(obj any) {
 	w.enqueuePod(obj)
 }
 
-func (w *Watcher) onPodUpdate(_, newObj any) {
+func (w *Watcher) onPodUpdate(oldObj, newObj any) {
+	oldPod, _ := podFromObject(oldObj)
+	newPod, _ := podFromObject(newObj)
+	if w.localCoreDNS(oldPod) && !w.localCoreDNS(newPod) {
+		w.queue.Add(fullSyncKey)
+		return
+	}
 	w.enqueuePod(newObj)
 }
 
@@ -66,6 +72,10 @@ func (w *Watcher) onNodeDelete(_ any) {
 func (w *Watcher) enqueuePod(obj any) {
 	pod, ok := podFromObject(obj)
 	if !ok {
+		return
+	}
+	if w.localCoreDNS(pod) {
+		w.queue.Add(fullSyncKey)
 		return
 	}
 

@@ -35,6 +35,13 @@ func AttachNodeProgram(
 	)
 }
 
+// AttachServiceNodeProgram enables VXLAN forwarding and Service reply steering.
+func AttachServiceNodeProgram(ifName string) (*NodeProgram, error) {
+	return attachNodeProgram(ifName, func(ifName string) (nodeProgramHandle, error) {
+		return loader.NewServiceNodeRouter(ifName)
+	})
+}
+
 // Close detaches the node TC program and releases its eBPF resources.
 //
 // It is safe to call Close more than once.

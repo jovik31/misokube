@@ -4,15 +4,12 @@ set -Eeuo pipefail
 
 KIND_CONTEXT="${KIND_CONTEXT:-kind-misokube-cluster}"
 EXTERNAL_IP="${MISOKUBE_E2E_EXTERNAL_IP:-1.1.1.1}"
-HTTP_PORT="${MISOKUBE_E2E_HTTP_PORT:-18080}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 TENANT_A="tenant-a"
 TENANT_B="tenant-b"
 
 TENANT_LABEL="misokube.com/tenant"
-
-SERVICE_A="misokube-e2e-tenant-a"
-SERVICE_B="misokube-e2e-tenant-b"
 
 log() {
     printf '\n==> %s\n' "$*"
@@ -31,14 +28,6 @@ k() {
     kubectl --context "$KIND_CONTEXT" "$@"
 }
 
-cleanup() {
-    k delete service \
-        "$SERVICE_A" \
-        "$SERVICE_B" \
-        --ignore-not-found \
-        >/dev/null 2>&1 || true
-}
-
 diagnostics() {
     printf '\n=== E2E diagnostics ===\n' >&2
 
@@ -52,10 +41,7 @@ diagnostics() {
 
     k get pods -o wide >&2 || true
 
-    k get services \
-        "$SERVICE_A" \
-        "$SERVICE_B" \
-        >&2 || true
+    k -n kube-system get svc kube-dns -o wide >&2 || true
 }
 
 on_exit() {
@@ -67,8 +53,6 @@ on_exit() {
     if [[ $status -ne 0 ]]; then
         diagnostics
     fi
-
-    cleanup
 
     exit "$status"
 }
@@ -237,50 +221,6 @@ expect_exec_deny() {
     fi
 
     pass "$label"
-}
-
-start_http_server() {
-    local pod="$1"
-
-    k exec "$pod" -- sh -ec "
-        mkdir -p /tmp/misokube-e2e-www
-
-        printf 'misokube-e2e\n' \
-            > /tmp/misokube-e2e-www/index.html
-
-        if ! wget \
-            -qO- \
-            http://127.0.0.1:${HTTP_PORT}/ \
-            >/dev/null 2>&1; then
-
-            httpd \
-                -p ${HTTP_PORT} \
-                -h /tmp/misokube-e2e-www
-        fi
-    " >/dev/null
-}
-
-wait_for_service_endpoints() {
-    local service="$1"
-    local attempt
-    local addresses
-
-    for attempt in $(seq 1 30); do
-        addresses="$(
-            k get endpoints "$service" \
-                -o jsonpath='{.subsets[*].addresses[*].ip}' \
-                2>/dev/null ||
-                true
-        )"
-
-        if [[ -n "$addresses" ]]; then
-            return 0
-        fi
-
-        sleep 1
-    done
-
-    fail "Service $service has no ready endpoints"
 }
 
 log "Discover test Pods"
@@ -453,30 +393,6 @@ expect_ping_deny \
 
 log "DNS and Kubernetes Service path"
 
-DNS_POD_IP="$(
-    k -n kube-system get pods \
-        -l k8s-app=kube-dns \
-        -o jsonpath='{.items[0].status.podIP}'
-)"
-
-[[ -n "$DNS_POD_IP" ]] ||
-    fail \
-        "CoreDNS Pod IP is empty"
-
-expect_exec_allow \
-    "$TENANT_A -> CoreDNS Pod IP" \
-    "${A_PODS[0]}" \
-    nslookup \
-    kubernetes.default.svc.cluster.local \
-    "$DNS_POD_IP"
-
-expect_exec_allow \
-    "$TENANT_B -> CoreDNS Pod IP" \
-    "${B_PODS[0]}" \
-    nslookup \
-    kubernetes.default.svc.cluster.local \
-    "$DNS_POD_IP"
-
 expect_exec_allow \
     "$TENANT_A -> kube-dns Service" \
     "${A_PODS[0]}" \
@@ -488,6 +404,34 @@ expect_exec_allow \
     "${B_PODS[0]}" \
     nslookup \
     kubernetes.default.svc.cluster.local
+
+DNS_POD_IP="$(
+    k -n kube-system get endpointslices \
+        -l kubernetes.io/service-name=kube-dns \
+        -o 'jsonpath={.items[*].endpoints[?(@.conditions.ready==true)].addresses[0]}' |
+        awk '{print $1}'
+)"
+
+[[ -n "$DNS_POD_IP" ]] ||
+    fail \
+        "CoreDNS Pod IP is empty"
+
+expect_exec_deny \
+    "$TENANT_A -> CoreDNS Pod IP" \
+    "${A_PODS[0]}" \
+    timeout 5 nslookup \
+    kubernetes.default.svc.cluster.local \
+    "$DNS_POD_IP"
+
+expect_exec_deny \
+    "$TENANT_B -> CoreDNS Pod IP" \
+    "${B_PODS[0]}" \
+    timeout 5 nslookup \
+    kubernetes.default.svc.cluster.local \
+    "$DNS_POD_IP"
+
+log "Tenant-backed Service isolation"
+python3 "$SCRIPT_DIR/service-policy.py" --context "$KIND_CONTEXT"
 
 log "External network access"
 
@@ -522,96 +466,5 @@ expect_exec_allow \
     -qO- \
     -T 5 \
     http://example.com
-
-log "Tenant-backed Service isolation"
-
-for pod in "${A_PODS[@]}"; do
-    start_http_server "$pod"
-done
-
-for pod in "${B_PODS[@]}"; do
-    start_http_server "$pod"
-done
-
-cat <<EOF_SERVICES | k apply -f - >/dev/null
-apiVersion: v1
-kind: Service
-metadata:
-  name: ${SERVICE_A}
-spec:
-  selector:
-    ${TENANT_LABEL}: ${TENANT_A}
-  ports:
-    - name: http
-      port: ${HTTP_PORT}
-      targetPort: ${HTTP_PORT}
-      protocol: TCP
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: ${SERVICE_B}
-spec:
-  selector:
-    ${TENANT_LABEL}: ${TENANT_B}
-  ports:
-    - name: http
-      port: ${HTTP_PORT}
-      targetPort: ${HTTP_PORT}
-      protocol: TCP
-EOF_SERVICES
-
-wait_for_service_endpoints "$SERVICE_A"
-wait_for_service_endpoints "$SERVICE_B"
-
-SERVICE_A_IP="$(
-    k get service "$SERVICE_A" \
-        -o jsonpath='{.spec.clusterIP}'
-)"
-
-SERVICE_B_IP="$(
-    k get service "$SERVICE_B" \
-        -o jsonpath='{.spec.clusterIP}'
-)"
-
-[[ -n "$SERVICE_A_IP" ]] ||
-    fail \
-        "$SERVICE_A ClusterIP is empty"
-
-[[ -n "$SERVICE_B_IP" ]] ||
-    fail \
-        "$SERVICE_B ClusterIP is empty"
-
-expect_exec_allow \
-    "$TENANT_A -> $TENANT_A Service" \
-    "${A_PODS[0]}" \
-    wget \
-    -qO- \
-    -T 3 \
-    "http://${SERVICE_A_IP}:${HTTP_PORT}/"
-
-expect_exec_allow \
-    "$TENANT_B -> $TENANT_B Service" \
-    "${B_PODS[0]}" \
-    wget \
-    -qO- \
-    -T 3 \
-    "http://${SERVICE_B_IP}:${HTTP_PORT}/"
-
-expect_exec_deny \
-    "$TENANT_A -> $TENANT_B Service" \
-    "${A_PODS[0]}" \
-    wget \
-    -qO- \
-    -T 2 \
-    "http://${SERVICE_B_IP}:${HTTP_PORT}/"
-
-expect_exec_deny \
-    "$TENANT_B -> $TENANT_A Service" \
-    "${B_PODS[0]}" \
-    wget \
-    -qO- \
-    -T 2 \
-    "http://${SERVICE_A_IP}:${HTTP_PORT}/"
 
 log "All MIsoKube E2E connectivity tests passed"

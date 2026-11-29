@@ -27,6 +27,7 @@ type config struct {
 	// Optional for now. When set, the daemon installs Pod egress
 	// masquerading for traffic leaving the cluster-wide Pod CIDR.
 	clusterPodCIDR string
+	serviceCIDR    string
 
 	resyncPeriod time.Duration
 }
@@ -69,6 +70,12 @@ func parseConfig() config {
 		"cluster-pod-cidr",
 		os.Getenv("CLUSTER_POD_CIDR"),
 		"optional cluster-wide IPv4 Pod CIDR used for egress masquerading",
+	)
+	flag.StringVar(
+		&cfg.serviceCIDR,
+		"service-cidr",
+		os.Getenv("SERVICE_CIDR"),
+		"IPv4 Service CIDR override (default comes from the cluster's ServiceCIDR)",
 	)
 	flag.DurationVar(
 		&cfg.resyncPeriod,

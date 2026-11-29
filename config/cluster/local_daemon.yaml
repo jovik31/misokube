@@ -170,7 +170,7 @@ spec:
                   fieldPath: spec.nodeName
 
             - name: CLUSTER_POD_CIDR
-              value: "10.200.0.0/16"
+              value: "10.244.0.0/16"
 
           securityContext:
             privileged: true

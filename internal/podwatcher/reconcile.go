@@ -39,6 +39,7 @@ func (w *Watcher) reconcileAll(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list Pods: %w", err)
 	}
+	servesDNS := w.hasLocalCoreDNS(pods)
 
 	desired := make([]ebpfmanager.RemotePod, 0)
 	known := make(map[string]ebpfmanager.RemotePod)
@@ -52,6 +53,7 @@ func (w *Watcher) reconcileAll(ctx context.Context) error {
 			localNode,
 			nodesByName[pod.Spec.NodeName],
 			pod,
+			servesDNS,
 		)
 		if err != nil {
 			w.logger.Error(
@@ -132,10 +134,17 @@ func (w *Watcher) reconcileKey(
 		}
 	}
 
+	dnsPods, err := w.podLister.Pods(tenantmeta.CoreDNSNamespace).List(labels.SelectorFromSet(labels.Set{
+		tenantmeta.CoreDNSPodLabel: tenantmeta.CoreDNSServiceName,
+	}))
+	if err != nil {
+		return fmt.Errorf("list CoreDNS Pods: %w", err)
+	}
 	desired, relevant, err := remotePodFor(
 		localNode,
 		remoteNode,
 		pod,
+		w.hasLocalCoreDNS(dnsPods),
 	)
 	if err != nil {
 		return fmt.Errorf("resolve remote Pod %s: %w", key, err)
@@ -191,6 +200,7 @@ func remotePodFor(
 	localNode *corev1.Node,
 	remoteNode *corev1.Node,
 	pod *corev1.Pod,
+	servesDNS bool,
 ) (ebpfmanager.RemotePod, bool, error) {
 	if localNode == nil || pod == nil {
 		return ebpfmanager.RemotePod{}, false, nil
@@ -217,10 +227,10 @@ func remotePodFor(
 		pod.Labels,
 	)
 
-	// The default tenant is shared and must be reachable from every tenant,
-	// regardless of Node tenant-membership labels.
+	// The local CoreDNS worker needs to validate and return queries from any
+	// tenant. Pods must still come from a node assigned to their tenant.
 	if tenant != tenantmeta.DefaultTenant {
-		if !tenantmeta.HasTenant(localNode.Labels, tenant) {
+		if !servesDNS && !tenantmeta.HasTenant(localNode.Labels, tenant) {
 			return ebpfmanager.RemotePod{}, false, nil
 		}
 		if remoteNode == nil ||
@@ -240,6 +250,22 @@ func remotePodFor(
 		PodUID:   string(pod.UID),
 		TenantID: tenant,
 	}, true, nil
+}
+
+func (w *Watcher) hasLocalCoreDNS(pods []*corev1.Pod) bool {
+	for _, pod := range pods {
+		if w.localCoreDNS(pod) {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *Watcher) localCoreDNS(pod *corev1.Pod) bool {
+	return pod != nil && pod.Namespace == tenantmeta.CoreDNSNamespace &&
+		pod.Labels[tenantmeta.CoreDNSPodLabel] == tenantmeta.CoreDNSServiceName &&
+		pod.Spec.NodeName == w.localNodeName && !pod.Spec.HostNetwork && pod.DeletionTimestamp == nil &&
+		pod.Status.Phase != corev1.PodFailed && pod.Status.Phase != corev1.PodSucceeded
 }
 
 func podIPv4(

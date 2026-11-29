@@ -14,6 +14,10 @@ import (
 	"github/misokube/internal/nodewatcher"
 	"github/misokube/internal/podnetwork"
 	"github/misokube/internal/podwatcher"
+	"github/misokube/internal/servicepolicy"
+	"github/misokube/pkg/ebpf/loader"
+	tenantclient "github/misokube/pkg/generated/clientset/versioned"
+	tenantinformers "github/misokube/pkg/generated/informers/externalversions"
 	"github/misokube/pkg/ipam/bitmap"
 	"github/misokube/pkg/network"
 	filestore "github/misokube/pkg/store/file"
@@ -64,6 +68,11 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 	}
 	if _, err := noderouting.VTEPAddress(nodePodCIDR); err != nil {
 		return fmt.Errorf("derive local VTEP address: %w", err)
+	}
+	serviceCIDR, err := resolveServiceCIDR(ctx, kubeClient.NetworkingV1().ServiceCIDRs(),
+		cfg.serviceCIDR, cfg.clusterPodCIDR, nodePodCIDR)
+	if err != nil {
+		return err
 	}
 
 	allocator, err := bitmap.New(
@@ -119,8 +128,19 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 			return err
 		}
 	}
-
-	datapath := ebpfmanager.New()
+	serviceGuard, err := servicepolicy.NewGuard(serviceCIDR, servicePodInterfaceGroup)
+	if err != nil {
+		return fmt.Errorf("create Service guard: %w", err)
+	}
+	// Replace any rules left by a previous process before restoring Pod veths.
+	if err := serviceGuard.Replace(ctx, nil); err != nil {
+		return fmt.Errorf("install deny-only Service guard: %w", err)
+	}
+	if err := loader.ReplaceDNSBackends(nil); err != nil {
+		return fmt.Errorf("clear DNS backend identities: %w", err)
+	}
+	networkOps.SetPodInterfaceGroup(servicePodInterfaceGroup)
+	datapath := ebpfmanager.NewWithServiceReplies()
 
 	podNetwork, err := podnetwork.New(
 		ipam,
@@ -146,10 +166,9 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 		"missingVeth", recovery.MissingVeth,
 	)
 
-	nodeRouting, err := noderouting.New(
-		networkOps,
-		noderouting.DefaultConfig(cfg.mtu),
-	)
+	routingConfig := noderouting.DefaultConfig(cfg.mtu)
+	routingConfig.ServiceReplies = true
+	nodeRouting, err := noderouting.New(networkOps, routingConfig)
 	if err != nil {
 		return fmt.Errorf("create node routing: %w", err)
 	}
@@ -198,13 +217,27 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("create CNI server: %w", err)
 	}
+	tenantAPIClient, err := tenantclient.NewForConfig(restConfig)
+	if err != nil {
+		return fmt.Errorf("create Service policy Tenant client: %w", err)
+	}
+	tenantFactory := tenantinformers.NewSharedInformerFactory(tenantAPIClient, cfg.resyncPeriod)
+	serviceWatcher, err := servicepolicy.NewWatcher(
+		logger, serviceCIDR, tenantFactory.MIsoKube().V1().Tenants(), coreFactory.Core().V1().Namespaces(),
+		coreFactory.Core().V1().Services(), podInformer,
+		coreFactory.Discovery().V1().EndpointSlices(),
+		datapath.LocalServicePods, serviceGuard.Replace, loader.ReplaceDNSBackends,
+	)
+	if err != nil {
+		return fmt.Errorf("create Service policy watcher: %w", err)
+	}
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// Both watchers registered their handlers before the shared informer
-	// factory starts.
+	// The watchers registered their handlers before the shared informer factory starts.
 	coreFactory.Start(runCtx.Done())
+	tenantFactory.Start(runCtx.Done())
 
 	podWatcherErr := make(chan error, 1)
 	go func() {
@@ -215,24 +248,24 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 	go func() {
 		nodeWatcherErr <- routingWatcher.Run(runCtx)
 	}()
+	serviceWatcherErr := make(chan error, 1)
+	go func() { serviceWatcherErr <- serviceWatcher.Run(runCtx) }()
 
-	// Do not expose the CNI socket until both identity state and node routing
-	// have completed their authoritative startup reconciliation.
-	podReady := false
-	nodeReady := false
-	for !podReady || !nodeReady {
+	// Expose CNI after identity, routing and Service policy are reconciled.
+	podReady := remotePodWatcher.Ready()
+	nodeReady := routingWatcher.Ready()
+	serviceReady := serviceWatcher.Ready()
+	for podReady != nil || nodeReady != nil || serviceReady != nil {
 		select {
-		case <-remotePodWatcher.Ready():
-			if !podReady {
-				podReady = true
-				logger.Info("remote Pod state reconciled")
-			}
-
-		case <-routingWatcher.Ready():
-			if !nodeReady {
-				nodeReady = true
-				logger.Info("node routing reconciled")
-			}
+		case <-podReady:
+			podReady = nil
+			logger.Info("remote Pod state reconciled")
+		case <-nodeReady:
+			nodeReady = nil
+			logger.Info("node routing reconciled")
+		case <-serviceReady:
+			serviceReady = nil
+			logger.Info("Service policy reconciled", "serviceCIDR", serviceCIDR.String())
 
 		case err := <-podWatcherErr:
 			if err == nil && runCtx.Err() != nil {
@@ -245,6 +278,11 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 				return nil
 			}
 			return fmt.Errorf("Node watcher stopped before readiness: %w", err)
+		case err := <-serviceWatcherErr:
+			if runCtx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("Service policy watcher stopped before readiness: %w", err)
 
 		case <-runCtx.Done():
 			return nil
@@ -289,6 +327,11 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 			return fmt.Errorf("Node watcher stopped unexpectedly")
 		}
 		return fmt.Errorf("Node watcher stopped: %w", err)
+	case err := <-serviceWatcherErr:
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("Service policy watcher stopped: %w", err)
 
 	case err := <-cniErr:
 		cancel()

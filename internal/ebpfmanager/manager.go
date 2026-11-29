@@ -32,6 +32,15 @@ func New() *Manager {
 	return newWithDependencies(defaultDependencies())
 }
 
+// NewWithServiceReplies enables the Pod program's conntrack-aware reply path.
+func NewWithServiceReplies() *Manager {
+	deps := defaultDependencies()
+	deps.attachPodProgram = func(ifName, tenant string) (podProgram, error) {
+		return ebpf.AttachServicePodProgram(ifName, tenant)
+	}
+	return newWithDependencies(deps)
+}
+
 type localPodState struct {
 	pod     localPodRecord
 	program podProgram

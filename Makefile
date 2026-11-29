@@ -131,7 +131,7 @@ kind-build-cni-binary: ## Build the Linux CNI binary for kind
 kind-build-daemon-image: kind-build-daemon-binary ## Build the local daemon runtime image
 	@printf '%s\n' \
 		'FROM alpine:latest' \
-		'RUN apk add --no-cache ca-certificates iptables' \
+		'RUN apk add --no-cache ca-certificates iptables nftables' \
 		'COPY daemon /daemon' \
 		'ENTRYPOINT ["/daemon"]' \
 		> $(KIND_BUILD_DIR)/daemon/Dockerfile
@@ -285,6 +285,14 @@ kind-e2e-fixtures: kind-cluster-check ## Deploy E2E tenants and Pods, then wait 
 .PHONY: kind-connectivity-test
 kind-connectivity-test: kind-cluster-check ## Run connectivity tests against the current E2E Pods
 	KIND_CONTEXT=$(KIND_CONTEXT) bash $(E2E_TEST)
+
+.PHONY: kind-service-policy-test
+kind-service-policy-test: kind-cluster-check ## Test tenant-aware IPv4 Services and shared DNS
+	python3 hack/e2e/service-policy.py --context $(KIND_CONTEXT)
+
+.PHONY: kind-service-revocation-test
+kind-service-revocation-test: kind-cluster-check ## Test delayed Service replies after tenant grant withdrawal
+	python3 hack/e2e/service-policy.py --context $(KIND_CONTEXT) --reply-revocation
 
 .PHONY: kind-e2e-test
 kind-e2e-test: ## Recreate the cluster, deploy MIsoKube and fixtures, then run the E2E test battery

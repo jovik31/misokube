@@ -429,8 +429,12 @@ func tcFirewallTenantConstants(tenant string) ([64]byte, uint32) {
 	return tenantBytes, isDefault
 }
 
-func loadTcFirewallObjectsWithTenant(obj interface{}, opts *ebpf.CollectionOptions, tenant string) error {
-	spec, err := loadTcFirewall()
+func loadTcFirewallObjectsWithTenant(obj interface{}, opts *ebpf.CollectionOptions, tenant string, serviceReplies bool) error {
+	load := loadTcFirewall
+	if serviceReplies {
+		load = loadTcFirewallService
+	}
+	spec, err := load()
 	if err != nil {
 		return err
 	}
@@ -457,8 +461,13 @@ func loadTcFirewallObjectsWithTenant(obj interface{}, opts *ebpf.CollectionOptio
 func loadPreparedNodeRouterObjects(
 	obj interface{},
 	opts *ebpf.CollectionOptions,
+	serviceReplies bool,
 ) error {
-	spec, err := loadNodeRouter()
+	load := loadNodeRouter
+	if serviceReplies {
+		load = loadNodeRouterService
+	}
+	spec, err := load()
 	if err != nil {
 		return err
 	}
@@ -589,6 +598,14 @@ func (fw *XDPFirewall) Close() error {
 // The returned object owns only its ingress filter and BPF object handles. It
 // deliberately leaves clsact in place on Close.
 func NewTCFirewall(ifaceName string, tenantName ...string) (*TCFirewall, error) {
+	tenant := ""
+	if len(tenantName) > 0 {
+		tenant = tenantName[0]
+	}
+	return newTCFirewall(ifaceName, tenant, false)
+}
+
+func newTCFirewall(ifaceName, tenant string, serviceReplies bool) (*TCFirewall, error) {
 	tcLoadMu.Lock()
 	defer tcLoadMu.Unlock()
 
@@ -617,16 +634,19 @@ func NewTCFirewall(ifaceName string, tenantName ...string) (*TCFirewall, error) 
 			"tc_vxlan_ifindex": sharedVXLANIfIndex,
 		},
 	}
-
-	tenant := ""
-	if len(tenantName) > 0 {
-		tenant = tenantName[0]
+	if serviceReplies {
+		backends, err := addDNSBackendsReplacement(opts)
+		if err != nil {
+			return nil, err
+		}
+		defer backends.Close()
 	}
 
 	if err := loadTcFirewallObjectsWithTenant(
 		&objs,
 		opts,
 		tenant,
+		serviceReplies,
 	); err != nil {
 		return nil, fmt.Errorf("load Pod TC objects: %w", err)
 	}
@@ -684,6 +704,15 @@ func NewTCFirewall(ifaceName string, tenantName ...string) (*TCFirewall, error) 
 // The returned object owns only its ingress filter and BPF object handles. It
 // deliberately leaves clsact in place on Close.
 func NewNodeRouter(ifaceName string) (*NodeRouter, error) {
+	return newNodeRouter(ifaceName, false)
+}
+
+// NewServiceNodeRouter also passes authorized Service replies to Linux conntrack.
+func NewServiceNodeRouter(ifaceName string) (*NodeRouter, error) {
+	return newNodeRouter(ifaceName, true)
+}
+
+func newNodeRouter(ifaceName string, serviceReplies bool) (*NodeRouter, error) {
 	tcLoadMu.Lock()
 	defer tcLoadMu.Unlock()
 
@@ -705,10 +734,18 @@ func NewNodeRouter(ifaceName string) (*NodeRouter, error) {
 			"tc_podIDs": sharedPodIDs,
 		},
 	}
+	if serviceReplies {
+		backends, err := addDNSBackendsReplacement(opts)
+		if err != nil {
+			return nil, err
+		}
+		defer backends.Close()
+	}
 
 	if err := loadPreparedNodeRouterObjects(
 		&objs,
 		opts,
+		serviceReplies,
 	); err != nil {
 		return nil, fmt.Errorf("load node router objects: %w", err)
 	}

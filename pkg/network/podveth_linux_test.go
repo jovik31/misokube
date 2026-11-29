@@ -13,11 +13,23 @@ import (
 )
 
 func TestFindPodVeth(t *testing.T) {
+	t.Run("unconfigured group", func(t *testing.T) { testFindPodVeth(t, 0, 0, nil) })
+	t.Run("configured group", func(t *testing.T) { testFindPodVeth(t, 100, 0, nil) })
+	t.Run("already configured", func(t *testing.T) { testFindPodVeth(t, 100, 100, nil) })
+	t.Run("group update failed", func(t *testing.T) {
+		testFindPodVeth(t, 100, 0, errors.New("link group update failed"))
+	})
+}
+
+func testFindPodVeth(t *testing.T, group, existingGroup uint32, groupErr error) {
+	t.Helper()
 	oldRoutes := routeListFiltered
 	oldLink := linkByIndex
+	oldGroup := linkSetGroup
 	defer func() {
 		routeListFiltered = oldRoutes
 		linkByIndex = oldLink
+		linkSetGroup = oldGroup
 	}()
 
 	podIP := netip.MustParseAddr("10.244.1.10")
@@ -61,11 +73,32 @@ func TestFindPodVeth(t *testing.T) {
 			LinkAttrs: netlink.LinkAttrs{
 				Name:  "veth-host",
 				Index: 42,
+				Group: existingGroup,
 			},
 		}, nil
 	}
 
-	got, err := NewLinux().FindPodVeth(podIP)
+	groupSet := false
+	linkSetGroup = func(link netlink.Link, got int) error {
+		if group == 0 || group == existingGroup || groupSet || link.Attrs().Index != 42 || got != int(group) {
+			t.Fatalf("unexpected host group update: ifindex %d, group %d", link.Attrs().Index, got)
+		}
+		groupSet = true
+		return groupErr
+	}
+
+	network := NewLinux()
+	network.SetPodInterfaceGroup(group)
+	got, err := network.FindPodVeth(podIP)
+	if group != 0 && group != existingGroup && !groupSet {
+		t.Fatal("recovered host veth was not marked")
+	}
+	if groupErr != nil {
+		if !errors.Is(err, groupErr) {
+			t.Fatalf("error = %v, want wrapped %v", err, groupErr)
+		}
+		return
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

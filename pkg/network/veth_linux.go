@@ -33,6 +33,7 @@ var (
 	addrAdd      = netlink.AddrAdd
 	addrReplace  = netlink.AddrReplace
 	addrList     = netlink.AddrList
+	linkSetGroup = netlink.LinkSetGroup
 	linkSetMTU   = netlink.LinkSetMTU
 	linkSetUp    = netlink.LinkSetUp
 	linkDelete   = netlink.LinkDel
@@ -99,6 +100,19 @@ func (n *Linux) SetupVeth(
 			return fmt.Errorf("create veth pair: %w", err)
 		}
 		hostName = createdHostName
+
+		// Classify the host veth before the Pod side can send IP traffic.
+		if n.podInterfaceGroup != 0 {
+			if err := hostNS.Do(func(_ ns.NetNS) error {
+				hostLink, err := linkByName(hostName)
+				if err != nil {
+					return fmt.Errorf("lookup host veth %q: %w", hostName, err)
+				}
+				return n.markPodInterface(hostLink)
+			}); err != nil {
+				return err
+			}
+		}
 
 		containerLink, err := linkByName(containerName)
 		if err != nil {
@@ -194,6 +208,17 @@ func (n *Linux) SetupVeth(
 		HostName:    hostName,
 		HostIfIndex: hostIfIndex,
 	}, nil
+}
+
+func (n *Linux) markPodInterface(link netlink.Link) error {
+	group := n.podInterfaceGroup
+	if group == 0 || link.Attrs().Group == group {
+		return nil
+	}
+	if err := linkSetGroup(link, int(group)); err != nil {
+		return fmt.Errorf("set host veth %q group %d: %w", link.Attrs().Name, group, err)
+	}
+	return nil
 }
 
 // DeleteVeth deletes the pod-side interface.

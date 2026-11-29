@@ -126,6 +126,10 @@ func (n *Linux) FindPodVeth(podIP netip.Addr) (Veth, error) {
 		)
 	}
 
+	if err := n.markPodInterface(link); err != nil {
+		return Veth{}, err
+	}
+
 	return Veth{
 		HostName:    link.Attrs().Name,
 		HostIfIndex: link.Attrs().Index,

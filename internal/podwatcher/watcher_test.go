@@ -20,7 +20,7 @@ func TestRemotePodForExplicitTenant(t *testing.T) {
 		tenantmeta.PodTenantLabel: "tenant-a",
 	}
 
-	got, relevant, err := remotePodFor(local, remoteNode, pod)
+	got, relevant, err := remotePodFor(local, remoteNode, pod, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,6 +68,7 @@ func TestRemotePodForRequiresTenantOnBothNodes(t *testing.T) {
 				local,
 				remoteNode,
 				pod,
+				false,
 			)
 			if err != nil {
 				t.Fatal(err)
@@ -76,6 +77,20 @@ func TestRemotePodForRequiresTenantOnBothNodes(t *testing.T) {
 				t.Fatal("expected Pod to be irrelevant")
 			}
 		})
+	}
+}
+
+func TestCoreDNSNodeTracksRemoteTenantPods(t *testing.T) {
+	local := testNode(t, "dns-node")
+	pod := testPod("app", "client", "worker", "10.244.2.10")
+	pod.Labels = map[string]string{tenantmeta.PodTenantLabel: "tenant-a"}
+	worker := testNode(t, "worker", "tenant-a")
+	if _, relevant, err := remotePodFor(local, worker, pod, true); err != nil || !relevant {
+		t.Fatalf("assigned DNS client should be tracked: relevant=%t, error=%v", relevant, err)
+	}
+	worker.Labels = nil
+	if _, relevant, err := remotePodFor(local, worker, pod, true); err != nil || relevant {
+		t.Fatalf("unassigned DNS client should be excluded: relevant=%t, error=%v", relevant, err)
 	}
 }
 
@@ -89,7 +104,7 @@ func TestRemotePodForDefaultTenantAlwaysRelevant(t *testing.T) {
 		"10.244.2.10",
 	)
 
-	got, relevant, err := remotePodFor(local, remoteNode, pod)
+	got, relevant, err := remotePodFor(local, remoteNode, pod, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +133,7 @@ func TestRemotePodForKubeSystemOverridesExplicitTenant(t *testing.T) {
 		tenantmeta.PodTenantLabel: "tenant-a",
 	}
 
-	got, relevant, err := remotePodFor(local, remoteNode, pod)
+	got, relevant, err := remotePodFor(local, remoteNode, pod, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,6 +213,7 @@ func TestRemotePodForIgnoresLocalHostNetworkTerminalAndUnscheduled(t *testing.T)
 				local,
 				remoteNode,
 				pod,
+				false,
 			)
 			if err != nil {
 				t.Fatal(err)

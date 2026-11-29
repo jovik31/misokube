@@ -1,4 +1,7 @@
 #include "common.h"
+#ifdef MISOKUBE_SERVICE_REPLIES
+#include "service_reply.h"
+#endif
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -48,8 +51,11 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
 
     // Parse L4
     __u16 src_port = 0, dst_port = 0;
-    if (parse_l4(data, data_end, iph, &src_port, &dst_port) < 0)
+    int l4_valid = parse_l4(data, data_end, iph, &src_port, &dst_port) == 0;
+#ifndef MISOKUBE_SERVICE_REPLIES
+    if (!l4_valid)
         return TC_ACT_OK;
+#endif
 
     __u32 pkt_len = data_end - data;
 
@@ -66,6 +72,35 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
     }
 
     struct veth_tenant *dst_info = bpf_map_lookup_elem(&tc_podIDs, &iph->daddr);
+
+#ifdef MISOKUBE_SERVICE_REPLIES
+    if (dst_info && dst_info->veth_ifindex != (__u32)-1 && l4_valid &&
+        is_authorized_service_reply(skb, iph, src_port, dst_port))
+        return TC_ACT_OK;
+
+    // Cross-node DNS replies must match a marked client connection above.
+    if (is_dns_backend(iph->saddr))
+        return drop_service_traffic(stats);
+
+    struct veth_tenant *src_info = bpf_map_lookup_elem(&tc_podIDs, &iph->saddr);
+    if (is_dns_backend(iph->daddr)) {
+        // The trusted origin node enforces the Service VIP and backend before
+        // routing over VXLAN. Decapsulation sees only the translated tuple.
+        if (src_info && src_info->veth_ifindex == (__u32)-1 && dst_info &&
+            dst_info->veth_ifindex != (__u32)-1 &&
+            is_service_default_tenant(dst_info->tenant) &&
+            l4_valid && is_dns_port(iph, dst_port))
+            return bpf_redirect_peer(dst_info->veth_ifindex, 0);
+        return drop_service_traffic(stats);
+    }
+
+    if (src_info && dst_info &&
+        is_service_default_tenant(src_info->tenant) != is_service_default_tenant(dst_info->tenant))
+        return drop_service_traffic(stats);
+
+    if (!l4_valid)
+        return TC_ACT_OK;
+#endif
 
     if (!dst_info || dst_info->veth_ifindex == (__u32)-1)
         return TC_ACT_OK;

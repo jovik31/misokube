@@ -19,7 +19,7 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/${BINARY} ./cmd/${BINARY}
 
 FROM alpine:latest
-RUN apk update && apk add --no-cache iptables
+RUN apk update && apk add --no-cache iptables nftables
 
 ARG BINARY
 WORKDIR /

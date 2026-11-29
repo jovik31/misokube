@@ -1,4 +1,7 @@
 #include "common.h"
+#ifdef MISOKUBE_SERVICE_REPLIES
+#include "service_reply.h"
+#endif
 
 volatile const char my_tenant[64];
 
@@ -48,6 +51,7 @@ static __always_inline int redirect_offnode_neigh(struct __sk_buff *skb,
     return bpf_redirect_neigh(*vxlan_ifindex, NULL, 0, 0);
 }
 
+#ifndef MISOKUBE_SERVICE_REPLIES
 static __always_inline int is_default_tenant(char *name)
 {
     if (!name)
@@ -62,6 +66,7 @@ static __always_inline int is_default_tenant(char *name)
     if (name[7] != '\0') return 0;
     return 1;
 }
+#endif
 
 static __always_inline int redirect_local_peer(struct __sk_buff *skb, __u32 dst_ifindex)
 {
@@ -93,8 +98,11 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
 
     // Parse L4
     __u16 src_port = 0, dst_port = 0;
-    if (parse_l4(data, data_end, iph, &src_port, &dst_port) < 0)
+    int l4_valid = parse_l4(data, data_end, iph, &src_port, &dst_port) == 0;
+#ifndef MISOKUBE_SERVICE_REPLIES
+    if (!l4_valid)
         return TC_ACT_OK;
+#endif
 
     __u32 pkt_len = data_end - data;
 
@@ -112,7 +120,38 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
 
     struct veth_tenant *dst_info = bpf_map_lookup_elem(&tc_podIDs, &iph->daddr);
 
+#ifdef MISOKUBE_SERVICE_REPLIES
+    // Local Service replies go through the client's conntrack entry. Require
+    // the assigned source address to have arrived on its own host-side veth.
+    struct veth_tenant *src_info = bpf_map_lookup_elem(&tc_podIDs, &iph->saddr);
+    if (dst_info && dst_info->veth_ifindex != (__u32)-1 &&
+        src_info && src_info->veth_ifindex == skb->ifindex &&
+        l4_valid && is_authorized_service_reply(skb, iph, src_port, dst_port))
+        return TC_ACT_OK;
+
+    // DNS requests must use the VIP and the host Service guard. tc_router sees
+    // the VIP before DNAT, so a CoreDNS Pod address here is a direct request.
+    if (is_dns_backend(iph->daddr))
+        return drop_service_traffic(stats);
+
+    if (dst_info && is_dns_backend(iph->saddr)) {
+        // A remote CoreDNS reply has no Service conntrack entry on the backend
+        // node. The client node requires its authorized reply mark on ingress.
+        if (src_info && src_info->veth_ifindex == skb->ifindex &&
+            is_service_default_tenant(src_info->tenant) &&
+            dst_info->veth_ifindex == (__u32)-1 && l4_valid && is_dns_port(iph, src_port))
+            return redirect_offnode_neigh(skb, iph);
+        return drop_service_traffic(stats);
+    }
+#endif
+
     if (dst_info) {
+#ifdef MISOKUBE_SERVICE_REPLIES
+        if (!same_service_tenant(my_tenant, dst_info->tenant))
+            return drop_service_traffic(stats);
+        if (!l4_valid)
+            return TC_ACT_OK;
+#else
         if (!is_default_tenant((char *)my_tenant) && !is_default_tenant(dst_info->tenant)) {
             for (int i = 0; i < 64; i++) {
                 if (dst_info->tenant[i] != my_tenant[i]) {
@@ -124,6 +163,7 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
                     break;
             }
         }
+#endif
         if (dst_info->veth_ifindex == (__u32)-1) {
             return redirect_offnode_neigh(skb, iph);
         }

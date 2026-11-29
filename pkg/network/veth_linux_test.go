@@ -18,7 +18,7 @@ import (
 type fakeNetNS struct{}
 
 func (fakeNetNS) Do(fn func(ns.NetNS) error) error {
-	return fn(nil)
+	return fn(fakeNetNS{})
 }
 
 func (fakeNetNS) Set() error   { return nil }
@@ -33,6 +33,7 @@ type networkHooks struct {
 	addrAdd       func(netlink.Link, *netlink.Addr) error
 	addrReplace   func(netlink.Link, *netlink.Addr) error
 	addrList      func(netlink.Link, int) ([]netlink.Addr, error)
+	linkSetGroup  func(netlink.Link, int) error
 	linkSetMTU    func(netlink.Link, int) error
 	linkSetUp     func(netlink.Link) error
 	linkDelete    func(netlink.Link) error
@@ -49,6 +50,7 @@ func saveNetworkHooks() networkHooks {
 		addrAdd:       addrAdd,
 		addrReplace:   addrReplace,
 		addrList:      addrList,
+		linkSetGroup:  linkSetGroup,
 		linkSetMTU:    linkSetMTU,
 		linkSetUp:     linkSetUp,
 		linkDelete:    linkDelete,
@@ -65,6 +67,7 @@ func restoreNetworkHooks(h networkHooks) {
 	addrAdd = h.addrAdd
 	addrReplace = h.addrReplace
 	addrList = h.addrList
+	linkSetGroup = h.linkSetGroup
 	linkSetMTU = h.linkSetMTU
 	linkSetUp = h.linkSetUp
 	linkDelete = h.linkDelete
@@ -113,6 +116,12 @@ func TestSetupVethValidation(t *testing.T) {
 }
 
 func TestSetupVethReturnsHostIfIndex(t *testing.T) {
+	t.Run("unconfigured group", func(t *testing.T) { testSetupVeth(t, 0) })
+	t.Run("configured group", func(t *testing.T) { testSetupVeth(t, 100) })
+}
+
+func testSetupVeth(t *testing.T, group uint32) {
+	t.Helper()
 	hooks := saveNetworkHooks()
 	defer restoreNetworkHooks(hooks)
 
@@ -144,8 +153,20 @@ func TestSetupVethReturnsHostIfIndex(t *testing.T) {
 		}
 	}
 
+	marked := false
+	linkSetGroup = func(link netlink.Link, got int) error {
+		if group == 0 || marked || link != hostLink || got != int(group) {
+			t.Fatalf("unexpected host group update: %s, %d", link.Attrs().Name, got)
+		}
+		marked = true
+		return nil
+	}
+
 	var podAddress string
 	addrAdd = func(_ netlink.Link, addr *netlink.Addr) error {
+		if group != 0 && !marked {
+			t.Fatal("Pod IP configured before host veth classification")
+		}
 		podAddress = addr.IPNet.String()
 		return nil
 	}
@@ -187,7 +208,9 @@ func TestSetupVethReturnsHostIfIndex(t *testing.T) {
 		return nil
 	}
 
-	got, err := NewLinux().SetupVeth(
+	network := NewLinux()
+	network.SetPodInterfaceGroup(group)
+	got, err := network.SetupVeth(
 		"/fake/netns",
 		"eth0",
 		netip.MustParseAddr("10.244.0.10"),
@@ -219,6 +242,12 @@ func TestSetupVethReturnsHostIfIndex(t *testing.T) {
 }
 
 func TestSetupVethCleansUpPartialVeth(t *testing.T) {
+	t.Run("Pod address", func(t *testing.T) { testSetupVethCleanup(t, 0) })
+	t.Run("host group", func(t *testing.T) { testSetupVethCleanup(t, 100) })
+}
+
+func testSetupVethCleanup(t *testing.T, group uint32) {
+	t.Helper()
 	hooks := saveNetworkHooks()
 	defer restoreNetworkHooks(hooks)
 
@@ -243,8 +272,17 @@ func TestSetupVethCleansUpPartialVeth(t *testing.T) {
 		}
 	}
 
-	setupErr := errors.New("address setup failed")
+	setupErr := errors.New("veth setup failed")
 	addrAdd = func(netlink.Link, *netlink.Addr) error {
+		if group != 0 {
+			t.Fatal("Pod IP configuration ran after host group update failed")
+		}
+		return setupErr
+	}
+	linkSetGroup = func(link netlink.Link, got int) error {
+		if group == 0 || link != hostLink || got != int(group) {
+			t.Fatalf("unexpected host group update: %s, %d", link.Attrs().Name, got)
+		}
 		return setupErr
 	}
 
@@ -254,7 +292,9 @@ func TestSetupVethCleansUpPartialVeth(t *testing.T) {
 		return nil
 	}
 
-	_, err := NewLinux().SetupVeth(
+	network := NewLinux()
+	network.SetPodInterfaceGroup(group)
+	_, err := network.SetupVeth(
 		"/fake/netns",
 		"eth0",
 		netip.MustParseAddr("10.244.0.10"),

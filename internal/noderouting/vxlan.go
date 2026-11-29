@@ -16,10 +16,11 @@ const (
 
 // Config configures the one node-wide MIsoKube VXLAN interface.
 type Config struct {
-	InterfaceName string
-	VNI           int
-	Port          int
-	MTU           int
+	InterfaceName  string
+	VNI            int
+	Port           int
+	MTU            int
+	ServiceReplies bool
 }
 
 // DefaultConfig returns the local node-routing configuration used by the
