@@ -3,6 +3,8 @@ A tenant orchestrator for k8s environments that ensures network isolation betwee
 
 IN ACTIVE DEVELOPMENT
 
+For installations that used an older admission webhook, check the cluster's CA bundle for the historical public key. [Webhook credential exposure and recovery](docs/webhook-credential-exposure.md)
+
 The misokube project is an upgrade of the following project [TenantCNI](https://github.com/jovik31/TenantCNI).
 
 

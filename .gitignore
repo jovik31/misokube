@@ -1,18 +1,13 @@
 bin/
 
-
-# Generated evaluation output
-results/
-test-results/
-benchmark-results/
-artifacts/
-coverage/
-*.log
-*.pcap
-*.prof
-*.out
-*.cover
-coverage.*
+# Cluster credentials generated locally
+kubeconfig
+kubeconfig.yaml
+kubeconfig.yml
+**/.kube/config
+**/serving-certs/
+tls.key
+tenant-api/tenant-api/deploy/auth-secret.yaml
 
 # Generated evaluation output
 results/

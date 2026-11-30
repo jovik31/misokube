@@ -1,0 +1,19 @@
+# The root image needs the Go modules, source trees and embedded eBPF objects.
+*
+!go.mod
+!go.sum
+!cmd
+!internal
+!pkg
+
+# Also exclude local credentials created inside a source tree.
+**/.git
+**/.kube
+**/.aws
+**/.env
+**/.env.*
+**/kubeconfig*
+**/serving-certs
+**/*.key
+**/*.pem
+**/auth-secret.yaml
