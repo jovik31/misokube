@@ -41,6 +41,13 @@ rules:
   - watch
 - apiGroups:
   - networking.k8s.io
+  resources:
+  - ipaddresses
+  verbs:
+  - list
+  - watch
+- apiGroups:
+  - networking.k8s.io
   resourceNames:
   - kubernetes
   resources:

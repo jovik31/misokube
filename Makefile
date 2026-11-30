@@ -294,6 +294,10 @@ kind-service-policy-test: kind-cluster-check ## Test tenant-aware IPv4 Services 
 kind-service-revocation-test: kind-cluster-check ## Test delayed Service replies after tenant grant withdrawal
 	python3 hack/e2e/service-policy.py --context $(KIND_CONTEXT) --reply-revocation
 
+.PHONY: kind-service-vip-reuse-test
+kind-service-vip-reuse-test: kind-cluster-check ## Test tenant and flow isolation when a Service ClusterIP is reused
+	python3 hack/e2e/service-policy.py --context $(KIND_CONTEXT) --vip-reuse
+
 .PHONY: kind-e2e-test
 kind-e2e-test: ## Recreate the cluster, deploy MIsoKube and fixtures, then run the E2E test battery
 	-$(MAKE) kind-cluster-delete

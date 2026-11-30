@@ -6,6 +6,7 @@ import json
 import subprocess
 import time
 import uuid
+from textwrap import indent
 
 ECHO = '''
 import socket
@@ -58,6 +59,41 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
             held = None
 '''
 
+VIP_REUSE_ECHO = f'''
+from pathlib import Path
+import socket
+import threading
+import time
+
+def held_udp_echo():
+{indent(HELD_ECHO.strip(), "    ")}
+
+def tcp_echo(connection):
+    with connection:
+        connection.settimeout(24)
+        message = connection.recv(256)
+        if not message.startswith(b"hold:"):
+            print(message.decode(), flush=True)
+            connection.sendall(message)
+            return
+        print(f"held {{message.decode()}}", flush=True)
+        release = Path("/tmp/misokube-udp-release")
+        deadline = time.monotonic() + 24
+        while time.monotonic() < deadline:
+            if release.exists() and release.read_bytes() == message:
+                release.unlink()
+                connection.sendall(message)
+                print(f"released {{message.decode()}}", flush=True)
+                return
+            time.sleep(0.1)
+
+threading.Thread(target=held_udp_echo, daemon=True).start()
+with socket.create_server(("0.0.0.0", 18080)) as server:
+    while True:
+        connection, _ = server.accept()
+        threading.Thread(target=tcp_echo, args=(connection,), daemon=True).start()
+'''
+
 RELEASE = '''
 from pathlib import Path
 import sys
@@ -90,6 +126,7 @@ except TimeoutError:
 '''
 
 TENANT_LABEL = "misokube.com/tenant"
+E2E_RUN_LABEL = "misokube.com/service-e2e-run"
 BACKENDS = ("local", "remote")
 PROTOCOLS = ("TCP", "UDP")
 
@@ -98,14 +135,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--context", required=True)
     parser.add_argument("--namespace-prefix", default="misokube-service-e2e")
-    parser.add_argument("--reply-revocation", action="store_true",
-                        help="hold UDP replies across withdrawal of a test namespace grant")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--reply-revocation", action="store_true",
+                       help="hold UDP replies across withdrawal of a test namespace grant")
+    modes.add_argument("--vip-reuse", action="store_true",
+                       help="check old and new flows when test Services reuse a ClusterIP")
     args = parser.parse_args()
+    run_id = uuid.uuid4().hex[:10]
     prefix = args.namespace_prefix + ("-revocation" if args.reply_revocation else "")
+    if args.vip_reuse:
+        prefix = f"{prefix}-reuse-{run_id[:6]}"
     apps = f"{prefix}-apps"
     same = f"{prefix}-tenant-a"
     other = f"{prefix}-tenant-b"
-    run_id = uuid.uuid4().hex[:10]
     contexts = ["kubectl", "--context", args.context]
 
     def kube(*commands, **kwargs):
@@ -199,6 +241,91 @@ def main():
                         kube("label", "namespace", same, f"{TENANT_LABEL}=tenant-a", "--overwrite", timeout=4)
         probe(vip, 8080, True, time.monotonic() + 10)
 
+    def check_vip_reuse(backend):
+        def create_service(namespace, vip=None, witness=False):
+            ports = [{"name": protocol.lower(), "protocol": protocol,
+                      "port": 8080, "targetPort": 18080} for protocol in PROTOCOLS]
+            if witness:
+                ports.append({"name": "udp-witness", "protocol": "UDP", "port": 8081, "targetPort": 18080})
+            spec = {"selector": {"app": backend}, "ports": ports}
+            if vip:
+                spec["clusterIP"] = vip
+            service = {"apiVersion": "v1", "kind": "Service",
+                       "metadata": {"name": backend, "namespace": namespace}, "spec": spec}
+            created = json.loads(kube("create", "-f", "-", "-o", "json",
+                                      input=json.dumps(service), timeout=5))
+            return created["metadata"]["uid"], created["spec"]["clusterIP"]
+
+        def delete_service(namespace):
+            kube("-n", namespace, "delete", "service", backend, "--timeout=5s", timeout=6)
+
+        def logs(namespace):
+            return kube("-n", namespace, "logs", backend, timeout=4).splitlines()
+
+        def wait_for_log(message, deadline):
+            while time.monotonic() < deadline:
+                if message in logs(apps):
+                    return
+                time.sleep(0.2)
+            raise RuntimeError(f"{backend} did not log {message!r}")
+
+        def probe(source, protocol, vip, port, expected_backend, deadline):
+            while time.monotonic() < deadline:
+                token = f"{run_id}-{uuid.uuid4().hex[:10]}"
+                reply = kube(*client_command(source, protocol, vip, port, token, 0.75), timeout=4).strip()
+                received = [namespace for namespace in (apps, other) if token in logs(namespace)]
+                if expected_backend is None:
+                    if reply != "no reply" or received:
+                        raise RuntimeError(f"{backend} denied {source} {protocol} got {reply!r}, backend logs {received}")
+                    return
+                if received == [expected_backend] and reply == f"{vip}:{port} {token}":
+                    return
+                if received and received != [expected_backend]:
+                    raise RuntimeError(f"{backend} {source} {protocol} reached wrong backend {received}")
+                time.sleep(0.2)
+            raise RuntimeError(f"{backend} {source} {protocol} did not reach the expected state for {vip}:{port}")
+
+        for replacement, owner, protocol in ((other, other, "TCP"), (apps, same, "UDP")):
+            same_tenant = replacement == apps
+            phase = "same-tenant" if same_tenant else "cross-tenant"
+            old_uid, vip = create_service(apps)
+            probe(same, protocol, vip, 8080, apps, time.monotonic() + 15)
+            token = f"hold:{run_id}-{backend}-{phase}"
+            # Keep the hold below the normal 30-second unreturned UDP lifetime.
+            release_deadline = time.monotonic() + 18
+            with subprocess.Popen(
+                [*contexts, *client_command(same, protocol, vip, 8080, token, 24)],
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as client:
+                try:
+                    wait_for_log(f"held {token}", time.monotonic() + 5)
+                    delete_service(apps)
+                    new_uid, reused = create_service(replacement, vip, witness=same_tenant)
+                    if new_uid == old_uid or reused != vip:
+                        raise RuntimeError(f"{backend} did not reuse {vip} for a different Service UID")
+
+                    # In the same-tenant case, the replacement-only frontend port
+                    # proves the new grant is installed without changing the held tuple.
+                    probe(owner, protocol, vip, 8081 if same_tenant else 8080, replacement, release_deadline)
+                    if time.monotonic() >= release_deadline or client.poll() is not None:
+                        raise RuntimeError(f"{backend} {phase} reply missed its release window")
+                    kube("-n", apps, "exec", backend, "--", "python", "-c", RELEASE, token, timeout=4)
+                    wait_for_log(f"released {token}", release_deadline)
+                    reply, error = client.communicate(timeout=25)
+                    if client.returncode or reply.strip() != "no reply":
+                        raise RuntimeError(f"{backend} {phase} old {protocol} reply: {(error or reply).strip()!r}")
+                finally:
+                    if client.poll() is None:
+                        client.kill()
+
+            denied = other if same_tenant else same
+            for transport in PROTOCOLS:
+                probe(owner, transport, vip, 8080, replacement, time.monotonic() + 10)
+                probe(denied, transport, vip, 8080, None, time.monotonic() + 5)
+            print(f"{backend} {phase} reused {vip} from {old_uid} to {new_uid}: "
+                  f"old {protocol} reply denied; fresh TCP and UDP allowed only for current tenant", flush=True)
+            delete_service(replacement)
+
     nodes = get("nodes", "-l", f"{TENANT_LABEL}.tenant-a=true,{TENANT_LABEL}.tenant-b=true")
     workers = sorted(item["metadata"]["name"] for item in nodes["items"])
     if len(workers) < 2:
@@ -208,6 +335,8 @@ def main():
     namespaces = [(apps, "tenant-a"), (same, "tenant-a")]
     service_groups = [(apps, "tenant-a", same, other)]
     program = HELD_ECHO if args.reply_revocation else ECHO
+    if args.vip_reuse:
+        program = VIP_REUSE_ECHO
     pods = [("client", same, "tenant-a", workers[0], "import time; time.sleep(3600)")]
     if not args.reply_revocation:
         namespaces.append((other, "tenant-b"))
@@ -217,8 +346,11 @@ def main():
         for backend, node in zip(BACKENDS, workers):
             pods.append((backend, namespace, tenant, node, program))
     for name, tenant in namespaces:
+        labels = {TENANT_LABEL: tenant}
+        if args.vip_reuse:
+            labels[E2E_RUN_LABEL] = run_id
         fixtures.append({"apiVersion": "v1", "kind": "Namespace",
-                         "metadata": {"name": name, "labels": {TENANT_LABEL: tenant}}})
+                         "metadata": {"name": name, "labels": labels}})
     for name, namespace, tenant, node, program in pods:
         fixtures.append({
             "apiVersion": "v1", "kind": "Pod",
@@ -228,7 +360,7 @@ def main():
                 "name": "probe", "image": "python:3.12-alpine", "command": ["python", "-u", "-c", program],
             }]},
         })
-    dns_namespaces = () if args.reply_revocation else ((same, "tenant-a"), (other, "tenant-b"))
+    dns_namespaces = () if args.reply_revocation or args.vip_reuse else ((same, "tenant-a"), (other, "tenant-b"))
     for namespace, tenant in dns_namespaces:
         for index, node in enumerate(workers[:2]):
             fixtures.append({
@@ -239,6 +371,22 @@ def main():
                     "name": "dnsutils", "image": "registry.k8s.io/e2e-test-images/agnhost:2.39",
                 }]},
             })
+    def start_fixtures(action):
+        manifest = {"kind": "List", "apiVersion": "v1", "items": fixtures}
+        print(kube(action, "-f", "-", input=json.dumps(manifest)), flush=True)
+        for namespace, _ in namespaces:
+            print(kube("-n", namespace, "wait", "--for=condition=Ready", "pod", "--all", "--timeout=90s"), flush=True)
+
+    if args.vip_reuse:
+        try:
+            start_fixtures("create")
+            for backend in BACKENDS:
+                check_vip_reuse(backend)
+        finally:
+            kube("delete", "namespace", "-l", f"{E2E_RUN_LABEL}={run_id}",
+                 "--ignore-not-found=true", "--wait=false", timeout=15)
+        return
+
     protocols = ("UDP",) if args.reply_revocation else PROTOCOLS
     for namespace, _, _, _ in service_groups:
         for backend in BACKENDS:
@@ -256,9 +404,7 @@ def main():
                     "metadata": {"namespace": namespace, "name": f"{backend}-headless"},
                     "spec": {**spec, "clusterIP": "None"},
                 })
-    print(kube("apply", "-f", "-", input=json.dumps({"kind": "List", "apiVersion": "v1", "items": fixtures})), flush=True)
-    for namespace, _ in namespaces:
-        print(kube("-n", namespace, "wait", "--for=condition=Ready", "pod", "--all", "--timeout=90s"), flush=True)
+    start_fixtures("apply")
 
     def check_backend(backend_namespace, owner, outsider, backend):
         pod_ip = get("pod", backend, "-n", backend_namespace)["status"]["podIP"]

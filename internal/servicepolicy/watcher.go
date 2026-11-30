@@ -9,9 +9,11 @@ import (
 	"time"
 
 	tenantinformers "github/misokube/pkg/generated/informers/externalversions/misokube.com/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	discoveryinformers "k8s.io/client-go/informers/discovery/v1"
+	networkinginformers "k8s.io/client-go/informers/networking/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
@@ -26,6 +28,7 @@ type Watcher struct {
 	services    coreinformers.ServiceInformer
 	pods        coreinformers.PodInformer
 	slices      discoveryinformers.EndpointSliceInformer
+	addresses   networkinginformers.IPAddressInformer
 	localPods   func() []LocalPod
 	replace     func(context.Context, []TenantPolicy) error
 	replaceDNS  func([]netip.Addr) error
@@ -41,12 +44,13 @@ func NewWatcher(logger klog.Logger, serviceCIDR netip.Prefix,
 	tenants tenantinformers.TenantInformer,
 	namespaces coreinformers.NamespaceInformer, services coreinformers.ServiceInformer,
 	pods coreinformers.PodInformer, slices discoveryinformers.EndpointSliceInformer,
+	addresses networkinginformers.IPAddressInformer,
 	localPods func() []LocalPod, replace func(context.Context, []TenantPolicy) error,
 	replaceDNS func([]netip.Addr) error,
 ) (*Watcher, error) {
 	w := &Watcher{
 		logger: logger.WithName("service-policy"), serviceCIDR: serviceCIDR,
-		tenants: tenants, namespaces: namespaces, services: services, pods: pods, slices: slices,
+		tenants: tenants, namespaces: namespaces, services: services, pods: pods, slices: slices, addresses: addresses,
 		localPods: localPods, replace: replace, replaceDNS: replaceDNS, ready: make(chan struct{}),
 		queue: workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[struct{}]()),
 	}
@@ -55,9 +59,13 @@ func NewWatcher(logger klog.Logger, serviceCIDR netip.Prefix,
 		UpdateFunc: func(_, _ any) { w.queue.Add(struct{}{}) },
 		DeleteFunc: func(_ any) { w.queue.Add(struct{}{}) },
 	}
-	for _, informer := range []cache.SharedIndexInformer{
+	informers := []cache.SharedIndexInformer{
 		tenants.Informer(), namespaces.Informer(), services.Informer(), pods.Informer(), slices.Informer(),
-	} {
+	}
+	if addresses != nil {
+		informers = append(informers, addresses.Informer())
+	}
+	for _, informer := range informers {
 		if _, err := informer.AddEventHandler(handlers); err != nil {
 			w.queue.ShutDown()
 			return nil, fmt.Errorf("register Service policy handler: %w", err)
@@ -73,8 +81,12 @@ func (w *Watcher) Ready() <-chan struct{} { return w.ready }
 // changes that can complete independently of an informer notification.
 func (w *Watcher) Run(ctx context.Context) error {
 	defer w.queue.ShutDown()
-	if !cache.WaitForCacheSync(ctx.Done(), w.tenants.Informer().HasSynced, w.namespaces.Informer().HasSynced,
-		w.services.Informer().HasSynced, w.pods.Informer().HasSynced, w.slices.Informer().HasSynced) {
+	synced := []cache.InformerSynced{w.tenants.Informer().HasSynced, w.namespaces.Informer().HasSynced,
+		w.services.Informer().HasSynced, w.pods.Informer().HasSynced, w.slices.Informer().HasSynced}
+	if w.addresses != nil {
+		synced = append(synced, w.addresses.Informer().HasSynced)
+	}
+	if !cache.WaitForCacheSync(ctx.Done(), synced...) {
 		return fmt.Errorf("sync Service policy informer caches: %w", ctx.Err())
 	}
 	if err := w.reconcile(ctx); err != nil {
@@ -148,9 +160,21 @@ func (w *Watcher) apply(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list Pods: %w", err)
 	}
+	var allocations map[string]*networkingv1.IPAddress
+	if w.addresses != nil {
+		addresses, err := w.addresses.Lister().List(all)
+		if err != nil {
+			return fmt.Errorf("list Service IP addresses: %w", err)
+		}
+		allocations = indexAddressAllocations(addresses)
+	}
 	local := w.localPods()
 	policies := Compile(w.serviceCIDR, tenants, namespaces, services, slices, pods, local)
 	dns := CompileDNS(w.serviceCIDR, tenants, namespaces, services, slices, pods, local)
+	servicesByIP, _, _ := indexServices(services)
+	tenantsByName, _ := indexOwnership(tenants, nil)
+	policies = bindAllocations(policies, servicesByIP, tenantsByName, allocations)
+	dns.Policies = bindAllocations(dns.Policies, servicesByIP, tenantsByName, allocations)
 	combined := append(policies, dns.Policies...)
 	dnsChanged := !w.installed || !reflect.DeepEqual(w.lastDNS, dns.Backends)
 	if !dnsChanged && reflect.DeepEqual(w.last, combined) {

@@ -23,8 +23,10 @@ import (
 	filestore "github/misokube/pkg/store/file"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/informers"
+	networkinginformers "k8s.io/client-go/informers/networking/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 )
@@ -128,7 +130,7 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 			return err
 		}
 	}
-	serviceGuard, err := servicepolicy.NewGuard(serviceCIDR, servicePodInterfaceGroup)
+	serviceGuard, err := servicepolicy.NewGuard(serviceCIDR, servicePodInterfaceGroup, stateStore)
 	if err != nil {
 		return fmt.Errorf("create Service guard: %w", err)
 	}
@@ -179,6 +181,14 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 	)
 	podInformer := coreFactory.Core().V1().Pods()
 	nodeInformer := coreFactory.Core().V1().Nodes()
+	var addressInformer networkinginformers.IPAddressInformer
+	if _, err := kubeClient.NetworkingV1().IPAddresses().List(ctx, metav1.ListOptions{Limit: 1}); err == nil {
+		addressInformer = coreFactory.Networking().V1().IPAddresses()
+	} else if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("discover Service IP allocation API: %w", err)
+	} else {
+		logger.Info("Service IPAddress API unavailable, tracking allocations by Service UID")
+	}
 
 	remotePodWatcher, err := podwatcher.New(
 		logger,
@@ -225,7 +235,7 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 	serviceWatcher, err := servicepolicy.NewWatcher(
 		logger, serviceCIDR, tenantFactory.MIsoKube().V1().Tenants(), coreFactory.Core().V1().Namespaces(),
 		coreFactory.Core().V1().Services(), podInformer,
-		coreFactory.Discovery().V1().EndpointSlices(),
+		coreFactory.Discovery().V1().EndpointSlices(), addressInformer,
 		datapath.LocalServicePods, serviceGuard.Replace, loader.ReplaceDNSBackends,
 	)
 	if err != nil {

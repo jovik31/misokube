@@ -38,6 +38,7 @@ type Backend struct {
 	Port       uint16
 	IP         netip.Addr
 	TargetPort uint16
+	allocation allocationIdentity
 }
 
 // TenantPolicy pairs local sources with the Service backends they may reach.

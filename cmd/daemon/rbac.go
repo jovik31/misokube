@@ -5,4 +5,5 @@ package main
 // +kubebuilder:rbac:groups="",resources=namespaces;services,verbs=get;list;watch
 // +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch
 // +kubebuilder:rbac:groups=misokube.com,resources=tenants,verbs=get;list;watch
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=ipaddresses,verbs=list;watch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=servicecidrs,resourceNames=kubernetes,verbs=get

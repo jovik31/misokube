@@ -11,12 +11,16 @@ import (
 )
 
 const (
-	guardTable     = "misokube_service"
-	guardPreroute  = "prerouting"
-	guardAuthorize = "authorize"
-	guardReplies   = "authorize_reply"
+	guardTable      = "misokube_service"
+	guardPreroute   = "prerouting"
+	guardAuthorize  = "authorize"
+	guardReplies    = "authorize_reply"
+	guardGeneration = "authorize_generation"
+	generationMap   = "service_generations"
 	// Keep this bit in sync with SERVICE_CONNTRACK_MARK in service_reply.h.
 	serviceConntrackMark uint32 = 1 << 30
+	// Bits 16–29 carry the allocation generation. Leave the low bits and bit 31 alone.
+	serviceGenerationMask = serviceConntrackMark | maxGeneration<<generationShift
 )
 
 // Guard authorizes incoming Service packets after kube-proxy selects a backend.
@@ -25,26 +29,50 @@ type Guard struct {
 	nft               knftables.Interface
 	serviceCIDR       netip.Prefix
 	podInterfaceGroup uint32
+	generations       generationStorage
 }
 
-func NewGuard(serviceCIDR netip.Prefix, podInterfaceGroup uint32) (*Guard, error) {
+func NewGuard(serviceCIDR netip.Prefix, podInterfaceGroup uint32, generations generationStorage) (*Guard, error) {
 	if !serviceCIDR.IsValid() || !serviceCIDR.Addr().Is4() {
 		return nil, fmt.Errorf("service guard: Service CIDR must be IPv4")
 	}
 	if podInterfaceGroup == 0 {
 		return nil, fmt.Errorf("service guard: Pod interface group must be nonzero")
 	}
+	if generations == nil {
+		return nil, fmt.Errorf("service guard: generation storage is required")
+	}
 	nft, err := knftables.New(knftables.IPv4Family, guardTable)
 	if err != nil {
 		return nil, fmt.Errorf("service guard: initialize nftables: %w", err)
 	}
-	return &Guard{nft: nft, serviceCIDR: serviceCIDR.Masked(), podInterfaceGroup: podInterfaceGroup}, nil
+	return &Guard{nft: nft, serviceCIDR: serviceCIDR.Masked(), podInterfaceGroup: podInterfaceGroup, generations: generations}, nil
 }
 
 // Replace installs the complete current snapshot in one nftables transaction.
 // An empty snapshot denies managed Pod access to Service frontends and drops
 // tracked Service replies until the Kubernetes caches have reconciled.
 func (g *Guard) Replace(ctx context.Context, policies []TenantPolicy) error {
+	allocations := make(map[netip.Addr]allocationIdentity)
+	for _, policy := range policies {
+		if len(policy.Sources) == 0 {
+			continue
+		}
+		for _, backend := range policy.Backends {
+			if backend.allocation.ServiceUID == "" {
+				return fmt.Errorf("service guard: missing allocation identity for %s", backend.VIP)
+			}
+			if previous, exists := allocations[backend.VIP]; exists && previous != backend.allocation {
+				return fmt.Errorf("service guard: conflicting allocation identities for %s", backend.VIP)
+			}
+			allocations[backend.VIP] = backend.allocation
+		}
+	}
+	generations, err := serviceGenerations(ctx, g.generations, allocations)
+	if err != nil {
+		return fmt.Errorf("service guard: prepare allocation generations: %w", err)
+	}
+
 	tx := g.nft.NewTransaction()
 	// Ensure the table exists before deleting it, then recreate it in the same
 	// transaction so withdrawn sets and elements cannot survive a reconciliation.
@@ -59,6 +87,7 @@ func (g *Guard) Replace(ctx context.Context, policies []TenantPolicy) error {
 	})
 	tx.Add(&knftables.Chain{Name: guardAuthorize})
 	tx.Add(&knftables.Chain{Name: guardReplies})
+	addGenerationPolicy(tx, generations)
 	tx.Add(&knftables.Rule{
 		Chain: guardPreroute,
 		Rule:  fmt.Sprintf("ct direction reply ct status dnat ct mark & %#x != 0 jump %s", serviceConntrackMark, guardReplies),
@@ -93,6 +122,38 @@ func (g *Guard) Replace(ctx context.Context, policies []TenantPolicy) error {
 		return fmt.Errorf("service guard: replace nftables policy: %w", err)
 	}
 	return nil
+}
+
+func addGenerationPolicy(tx *knftables.Transaction, generations map[netip.Addr]uint16) {
+	tx.Add(&knftables.Chain{Name: guardGeneration})
+	tx.Add(&knftables.Map{Name: generationMap, Type: "ipv4_addr : verdict"})
+	tx.Add(&knftables.Rule{Chain: guardGeneration, Rule: "ct original ip daddr vmap @" + generationMap})
+	tx.Add(&knftables.Rule{Chain: guardGeneration, Rule: "counter drop"})
+	added := make(map[uint16]bool)
+	for vip, generation := range generations {
+		chain := fmt.Sprintf("generation_%d", generation)
+		if !added[generation] {
+			addGenerationChain(tx, chain, serviceConntrackMark|uint32(generation)<<generationShift)
+			added[generation] = true
+		}
+		tx.Add(&knftables.Element{Map: generationMap, Key: []string{vip.String()}, Value: []string{"goto " + chain}})
+	}
+}
+
+func addGenerationChain(tx *knftables.Transaction, chain string, mark uint32) {
+	tx.Add(&knftables.Chain{Name: chain})
+	tx.Add(&knftables.Rule{
+		Chain: chain,
+		Rule:  fmt.Sprintf("ct mark & %#x == %#x counter return", serviceGenerationMask, mark),
+	})
+	// A previous mark or a confirmed entry cannot receive a new allocation tag.
+	// In particular, unacknowledged UDP can remain in ct state new across reuse.
+	tx.Add(&knftables.Rule{
+		Chain: chain,
+		Rule: fmt.Sprintf("ct direction original ct status & confirmed == 0 ct mark & %#x == 0 "+
+			"ct mark set ct mark | %#x counter return", serviceGenerationMask, mark),
+	})
+	tx.Add(&knftables.Rule{Chain: chain, Rule: "counter drop"})
 }
 
 func (g *Guard) addTenantPolicy(tx *knftables.Transaction, index int, policy TenantPolicy) {
@@ -135,12 +196,12 @@ func (g *Guard) addTenantPolicy(tx *knftables.Transaction, index int, policy Ten
 		Chain: guardAuthorize,
 		Rule: fmt.Sprintf("ct direction original ct status dnat meta l4proto { tcp, udp } "+
 			"iif . ip saddr @%s ct original ip daddr . meta l4proto . ct original proto-dst . ip daddr . th dport @%s "+
-			"ct mark set ct mark | %#x counter return", sources, backends, serviceConntrackMark),
+			"goto %s", sources, backends, guardGeneration),
 	})
 	tx.Add(&knftables.Rule{
 		Chain: guardReplies,
 		Rule: fmt.Sprintf("meta l4proto { tcp, udp } ct original ip saddr @%s "+
-			"ct original ip daddr . meta l4proto . ct original proto-dst . ct reply ip saddr . ct reply proto-src @%s counter return",
-			replySources, backends),
+			"ct original ip daddr . meta l4proto . ct original proto-dst . ct reply ip saddr . ct reply proto-src @%s goto %s",
+			replySources, backends, guardGeneration),
 	})
 }
