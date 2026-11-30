@@ -1,0 +1,209 @@
+# MisoKube ClusterIP and CoreDNS Architecture and Implementation
+
+MisoKube now supports TCP and UDP access from managed Pods to selector-backed IPv4 ClusterIP Services owned by the same tenant. kube-proxy selects the backend and programs address translation. MisoKube checks tenant access on the translated request and steers replies through Linux so clients see the Service address. The standard CoreDNS Service has a narrow shared grant across tenants.
+
+Review commit `2cbe5dcf87d11652d39702bd539f397defc3d053` on `jovik31/ebpf-services` against `960f6e6`, tagged `thesis-evaluation-final`. The live results below are from a disposable kind cluster with Kubernetes 1.33.1, one control plane, two workers, and kube-proxy in iptables mode. [Feature commit](https://github.com/jovik31/misokube/commit/2cbe5dcf87d11652d39702bd539f397defc3d053)
+
+The companion [Service findings and IEEE review response](service-review-findings.md) maps the implementation and test evidence to the review comments.
+
+## Why CoreDNS failed
+
+Two connections had to work. CoreDNS needed to reach the Kubernetes API to initialize its view of Services and endpoints. Workload Pods then needed a working round trip through the `kube-dns` Service to query the resolver.
+
+| Connection | Baseline observation |
+| --- | --- |
+| CoreDNS to `default/kubernetes` | CoreDNS reported timeouts connecting to the API Service address, and its readiness checks failed. A diagnostic run pointed CoreDNS at a control-plane node address while keeping its existing TLS and service account setup. One replica became ready. |
+| Workload Pod to `kube-system/kube-dns` | Once that replica was ready, a query to its Pod IP returned the expected headless Service records. A query through the `kube-dns` ClusterIP still timed out. This isolated a separate workload-to-DNS Service path failure. |
+
+On the tagged baseline, Pod TC let unknown IPv4 destinations enter Linux, including Service VIPs. The ordinary Service probes demonstrated that kube-proxy could translate requests and deliver them to a backend. TCP through the VIP timed out, and UDP replies arrived with the backend Pod IP as the source. The local Pod-veth and VXLAN fast paths could redirect replies straight to the client Pod, skipping the Linux processing required to reverse Service NAT. The backend also logged cross-tenant UDP requests even though the foreign client timed out. The revision therefore had to fix both reply delivery and request authorization. [Baseline and diagnostic observations](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/docs/service-implementation-plan.md#observed-baseline)
+
+The kind manifest also had a separate configuration mismatch. It set `CLUSTER_POD_CIDR` to `10.200.0.0/16`, while the cluster allocated Pods from `10.244.0.0/16`. MisoKube's masquerade rule matches that configured source CIDR for destinations outside it, so actual Pod sources missed that rule. With the Service changes deployed and the lab CIDR corrected, both CoreDNS replicas reached readiness through the API VIP. This result establishes that the combined configuration works in the lab. The workload-to-DNS VIP failure was observed separately with a ready resolver. [Lab manifest](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/config/cluster/local_daemon.yaml#L172) · [Masquerade rule](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/network/masquerade_linux.go#L20)
+
+## Architecture and responsibilities
+
+The Service design uses the client worker as the enforcement point. The NodeAgent compiles source and backend grants from Kubernetes state. kube-proxy chooses a backend and programs destination NAT. MisoKube's nftables guard can then compare the requested VIP with the backend kube-proxy actually selected before Linux decides where to route the packet. Linux conntrack stores the flow's original and reply tuples. MisoKube's TC programs use the conntrack mark to steer replies back through the guard and reverse NAT. This places Service authorization where both tuples are available and keeps the existing Linux routes and VXLAN overlay for delivery. [Service guard](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/guard.go#L44) · [Remote routes](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/noderouting/routing.go#L111) · [Conntrack lookup](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/ebpf/bpf/service_reply.h#L66)
+
+```mermaid
+flowchart LR
+    K8s[Kubernetes objects] --> Watch[NodeAgent Service watcher]
+    Local[Local Pod UID and interface] --> Watch
+    Watch --> Sets[nftables source and backend sets]
+    Watch --> DNS[Pinned CoreDNS backend map]
+    Proxy[kube-proxy] --> NAT[Linux Service NAT and conntrack]
+    Sets --> Guard[Request and reply authorization]
+    DNS --> TC[Pod veth and VXLAN TC]
+    NAT --> Guard
+    NAT --> TC
+```
+
+MisoKube's responsibility is network reachability. It controls which managed sources can open a connection to a Service and which translated backends can receive it. CoreDNS still supplies the records it serves. For an application such as a shared logging or storage API, the service's own authorization controls which data an allowed caller may read or write. The built-in infrastructure grants cover standard CoreDNS queries and CoreDNS API bootstrap. Ordinary tenant-owned add-ons can use the same-tenant rule when deployed as supported ClusterIP Services. The compiler excludes `kube-system` from ordinary tenant ownership, so other shared add-ons receive no built-in grant. Node-side CSI volume mounts and host-originated traffic use separate paths. [Tenant ownership rules](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/policy.go#L241) · [Infrastructure grants](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/dns.go#L64)
+
+### Network topology
+
+```mermaid
+flowchart LR
+    subgraph A["Worker A · client worker"]
+        Client["Client Pod"] --> Veth["Client host veth · TC ingress"]
+        Veth --> Linux["Linux NAT, routing and conntrack<br/>MisoKube nftables guard"]
+        Linux --> Local["Local backend Pod"]
+        Linux --> VA["VXLAN interface · TC ingress for replies"]
+    end
+    subgraph B["Worker B · remote backend worker"]
+        VB["VXLAN interface · TC ingress for requests"] --> Remote["Remote backend Pod"]
+    end
+    VA <-->|"VXLAN over the node network"| VB
+```
+
+The lab used separate single-backend Services to exercise each placement. The client sends to a virtual IP and Linux looks up the corresponding NAT rules on Worker A. After authorization, the request goes to a local Pod host route or crosses the node network via VXLAN. Each worker has one shared VXLAN interface. [Kind topology](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/config/cluster/kind_cluster_deployment.yaml) · [VXLAN configuration](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/noderouting/vxlan.go#L12) · [Service fixture](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/hack/e2e/service-policy.py#L235)
+
+### Direct Pod traffic
+
+For a known destination Pod IP, the host-veth TC path compares its tenant identity with the source veth's configured tenant. Ordinary same-tenant traffic can follow the direct path, using a local veth peer or the VXLAN interface for a remote destination. This path supports the direct same-tenant Pod pings verified in kind. A VIP in the separate Service CIDR has no Pod identity entry, so the request enters Linux for Service NAT and the new guard. The scoped CoreDNS backend rule and marked reply handling run before ordinary Pod forwarding. [Pod TC decision](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/ebpf/bpf/tc_router.c#L121) · [ICMP parsing](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/ebpf/bpf/common.h#L131)
+
+## Service request and reply processing
+
+1. **Compile the grants.** The NodeAgent watches Tenants, Namespaces, Services, EndpointSlices and Pods. The source must match the managed Pod's UID, IPv4 address and host interface. The compiler uses the administrator-owned `misokube.com/tenant` Namespace label and a live Tenant to group sources and Services. For an ordinary Service, it checks EndpointSlice ownership, backend Pod identity, selector membership, readiness and the frontend-to-target port mapping. [Policy compiler](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/policy.go#L53) · [Local Pod identity](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/ebpfmanager/servicepods.go#L11)
+2. **Authorize the request after translation.** The IPv4 nftables filter runs at PREROUTING priority `-90`, after kube-proxy destination NAT and before the routing decision. A managed source must match its host interface and source IP, the original VIP, protocol and Service port, and the selected backend IP and port. An authorized request sets reserved conntrack bit `0x40000000`. The guard drops managed requests with unapproved DNAT or Service destinations. [Request rules](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/guard.go#L47)
+3. **Deliver and recheck the reply.** On a same-node reply, backend Pod-veth TC uses the source's assigned interface and looks up the marked reply in Linux conntrack. For a cross-node reply, that lookup occurs at VXLAN ingress on the client worker. TC sends matching replies through Linux for a fresh nftables grant check and reverse NAT. Withdrawn grants leave the mark in place so the guard continues to see and drop replies while the conntrack entry exists. [Pod TC](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/ebpf/bpf/tc_router.c#L123) · [VXLAN TC](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/ebpf/bpf/node_router.c#L76) · [Reply rule](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/guard.go#L140)
+
+### Eligibility and policy state
+
+- **Source identity.** The compiler joins the local datapath snapshot to API Pods by UID and IP. It checks that both the IPv4 address and the host ifindex identify a unique managed source. It derives tenant ownership from a live Namespace and Tenant. The kernel receive path matches the ingress interface and source IPv4 address from that verified snapshot. Direct Pod forwarding uses the tenant identity already attached to the veth and recorded in the Pod map. [Compiler identity checks](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/policy.go#L151) · [Request match](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/guard.go#L134) · [Remote Pod identity](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/podwatcher/reconcile.go#L225)
+- **Backend identity.** The supported ordinary Service has a single IPv4 ClusterIP and a selector. Associated EndpointSlices must have the matching Service controller owner and expected Kubernetes controller label. For each eligible ready endpoint, the Pod's UID, IP, namespace and labels must match the endpoint and selector. The compiled frontend port and backend target port must agree with the Service, EndpointSlice and Pod. An inconsistent slice or port mapping prevents compilation of the relevant Service grant. [ClusterIP and backend validation](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/policy.go#L270)
+- **Policy representation.** The `misokube_service` nftables table uses one source set keyed by host ifindex and IPv4 address for each compiled policy, plus a reply-source set keyed by the conntrack original client IPv4 address. Its backend set contains the original VIP, transport protocol, Service port, backend IPv4 address and target port. Both directions use the same backend tuple set. The reply chain uses conntrack's original and reply tuples to recover the authorized address pair even when the reply arrived through another interface. [Set schema and matching](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/guard.go#L98)
+
+### Local and remote forwarding
+
+After the guard authorizes the request, Linux forwards a local backend through its existing Pod host route. A remote backend is reached through the existing remote Pod CIDR route and VXLAN neighbor and forwarding database entries. The receiving worker sees the translated Pod destination. Ordinary cross-node Service enforcement relies on the origin worker having applied the guard. On return, the client worker handles Service identity and reverse NAT, so the same flow can use a local backend or a remote backend without changing the source address the client sees. [Local Pod networking](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/network/veth_linux.go) · [Remote route reconciliation](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/noderouting/routing.go#L111) · [VXLAN program](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/ebpf/bpf/node_router.c#L74)
+
+#### Same-node Service packet flow
+
+```mermaid
+sequenceDiagram
+    participant C as Client Pod
+    participant H as Worker A Linux
+    participant G as nftables guard
+    participant T as Backend host veth TC
+    participant B as Backend Pod
+    C->>H: Send to Service VIP port 8080 via client veth TC
+    H->>G: After kube-proxy DNAT, check original VIP and selected backend
+    alt Tenant and backend grant matches
+        G-->>H: Allow request and mark the conntrack entry
+        H->>B: Deliver to backend Pod IP port 18080
+        B->>T: Reply from backend Pod IP port 18080
+        T->>H: Pass marked reply into Linux
+        H->>G: Recheck grant using conntrack tuples
+        alt Grant is current
+            G-->>H: Allow reply
+            H-->>C: Reverse NAT to source VIP port 8080
+        else Grant withdrawn
+            G--xH: Drop reply
+        end
+    else Cross-tenant or otherwise unapproved request
+        G--xH: Drop before backend delivery
+    end
+```
+
+In the lab, a Tenant A request to the local Service at `10.96.25.112:8080` translated to Pod `10.244.1.17:18080`. The application received the request on port `18080`, and the client received the reply from `10.96.25.112:8080`. A Tenant B request to the same VIP and port was denied before reaching the application. [Fixture ports and assertions](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/hack/e2e/service-policy.py#L240) · [Two-tenant results](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/docs/service-implementation-plan.md#observed-baseline)
+
+#### Cross-node Service packet flow
+
+```mermaid
+sequenceDiagram
+    participant C as Client Pod on A
+    participant H as Worker A Linux
+    participant G as Worker A nftables guard
+    participant V as Worker A VXLAN ingress TC
+    participant W as Worker B VXLAN ingress TC
+    participant B as Backend Pod on B
+    C->>H: Send to Service VIP port 8080 via client veth TC
+    H->>G: DNAT selects remote Pod IP port 18080
+    G-->>H: Authorize tuple and mark the conntrack entry
+    H->>W: Route translated request over VXLAN
+    W->>B: Deliver to the local Pod peer
+    B->>V: Return via backend host veth TC and VXLAN
+    V->>H: Look up the marked reply and pass it to Linux
+    H->>G: Recheck the current grant using conntrack tuples
+    G-->>H: Allow reply
+    H-->>C: Reverse NAT to source VIP port 8080
+```
+
+The diagram shows the successful round trip. Worker A drops an unapproved request before it can enter VXLAN. Worker B receives a packet already addressed to the backend Pod, and the marked Service connection remains on Worker A. On VXLAN ingress, Worker A can identify the reply and send it through the same guard and reverse NAT path as a local reply. [Request and reply guard](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/guard.go#L62) · [VXLAN ingress lookup](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/ebpf/bpf/node_router.c#L74)
+
+## Shared CoreDNS policy
+
+```mermaid
+flowchart LR
+    P["Managed Pods in either tenant"]
+    D["kube-dns Service VIP"]
+    C["Verified CoreDNS Pods"]
+    A["Kubernetes API Service VIP"]
+    P -->|"Query TCP or UDP 53"| D
+    D -->|"DNAT and DNS grant"| C
+    C -->|"Separate TCP 443 bootstrap and watch connection"| A
+    P -.->|"Direct Pod-IP query blocked"| C
+    P -.->|"Tenant access to API VIP blocked"| A
+```
+
+The API connection is made by CoreDNS for Kubernetes data. The Pod's DNS request and reply follow the Service packet flows above, with port 53 and the dedicated DNS grant. The API grant includes verified CoreDNS Pods before readiness, while DNS queries go to eligible ready backends. [CoreDNS and API grants](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/dns.go#L64)
+
+**Workloads to DNS.** The compiler recognizes `kube-system/kube-dns` and validates its selector and EndpointSlices against CoreDNS Pods using the `coredns` ServiceAccount. Eligible clients use the VIP on TCP or UDP port 53, and eligible ready backends serve those requests. The Pod-veth program uses verified DNS backend addresses to reject direct Pod-IP access. The service-aware Pod TC variant replaces the earlier broad `default`-tenant exemption with an ordinary tenant match and the scoped DNS paths. [DNS compiler](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/dns.go#L34) · [Backend verification](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/dns.go#L131) · [Pod TC checks](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/ebpf/bpf/tc_router.c#L132)
+
+**CoreDNS to the API.** A separate grant permits verified CoreDNS Pods to reach the standard `default/kubernetes` VIP on TCP 443 and validates the published API endpoint. It includes eligible CoreDNS Pods that are still unready so they can bootstrap. In a separate live check, both tenant client Pods resolved the API Service to `10.96.0.1`, and both TCP connections to port 443 timed out. API authentication and RBAC still apply to clients that establish a connection. [API grant](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/dns.go#L74) · [API endpoint checks](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/dns.go#L154)
+
+**DNS across nodes.** The client worker first validates the VIP and backend in nftables. After VXLAN decapsulation, the backend worker checks for a known remote source and a verified local CoreDNS destination on TCP or UDP port 53. The Pod watcher includes the remote tenant identities that a worker hosting CoreDNS needs for the request and return paths. At the client worker, a DNS reply must match the marked conntrack flow before it is passed to Linux. The receiving worker trusts the origin worker's Service check because it sees the translated packet. [Remote DNS handling](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/ebpf/bpf/node_router.c#L76) · [Remote identity reconciliation](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/podwatcher/reconcile.go#L200)
+
+**Record visibility.** CoreDNS retains a cluster-wide view of Service records. Tenant A successfully resolved known Tenant B names for regular Services and headless Services, then failed to reach those returned VIPs and Pod IPs over TCP and UDP. That is evidence for application traffic isolation in the tested paths. DNS metadata remains visible across tenants. [Two-tenant results](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/docs/service-implementation-plan.md#observed-baseline)
+
+## eBPF programs and maps
+
+| Component | Implementation |
+| --- | --- |
+| TC program variants | `tcFirewallService` and `nodeRouterService` are generated from `tc_router.c` and `node_router.c` with `MISOKUBE_SERVICE_REPLIES`. The NodeAgent selects them by default at the existing Pod-veth and VXLAN ingress enforcement hooks. The generated Go bindings embed their compiled eBPF objects. [Build definitions](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/ebpf/loader/gen.go#L15) · [Pod attachment](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/ebpf/loader/loader.go#L679) · [VXLAN attachment](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/ebpf/loader/loader.go#L778) |
+| Shared eBPF map | `tc_dns_backends` is the one new pinned map. Both TC variants share the per-node hash at `/sys/fs/bpf/misokube/tc/tc_dns_backends`. It uses a four-byte IPv4 key and a one-byte membership value and supports up to 4,096 entries. The existing `tc_podIDs` and `tc_vxlan_ifindex` maps supply Pod and routing state. [Map declaration](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/ebpf/bpf/service_reply.h#L7) · [Pinning and loader](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/ebpf/loader/dns_backends.go#L13) |
+| Conntrack integration | The programs call `bpf_skb_ct_lookup` and `bpf_ct_release` to read Linux's connection state. They check the reply direction and reserved mark bit. Service grants live in nftables and the DNS map records membership. [Reply identification](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/ebpf/bpf/service_reply.h#L66) |
+
+## NodeAgent startup and policy updates
+
+1. **Discover the network configuration.** The daemon reads the IPv4 range from `ServiceCIDR/kubernetes` or uses the `--service-cidr` or `SERVICE_CIDR` override. It rejects a range that overlaps the node's Pod CIDR or the configured cluster Pod CIDR. Runtime images add nftables. Daemon RBAC adds read access for Namespaces, Services, EndpointSlices and Tenants, plus GET on the named ServiceCIDR. [CIDR validation](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/cmd/daemon/service.go#L15) · [RBAC](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/cmd/daemon/rbac.go) · [Runtime image](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/Dockerfile)
+2. **Start with an empty grant snapshot.** The NodeAgent installs a deny-only guard and clears the pinned DNS identities before recovering existing Pod networking. Both new Pod veths and host veths found during recovery receive the reserved interface group. The daemon waits for initial Service, Pod and node routing reconciliation before serving CNI requests. [Startup and recovery](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/cmd/daemon/run.go#L131) · [CNI readiness](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/cmd/daemon/run.go#L254) · [New veth](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/network/veth_linux.go#L105) · [Recovered veth](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/network/podveth_linux.go#L129)
+3. **Reconcile grants from the current snapshot.** One work queue coalesces add, update and delete events. A 15-second rescan picks up local CNI state changes that can complete independently of the watches. The watcher skips an unchanged result and replaces the nftables rules atomically. For a DNS backend change it removes old shared grants, updates pinned DNS membership, then installs the new grants. The DNS map and nftables table update in separate steps. [Watcher loop and ordering](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/watcher.go#L53)
+4. **Retry failed updates.** An initial reconcile error prevents CNI startup. After startup, the watcher attempts to replace the guard with the deny-only snapshot and clear DNS membership, then retries with rate limiting. If the fallback writes fail, the watcher reports the original and fallback errors. Verification during partial kernel write failures remains open. [Reconcile failure handling](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/watcher.go#L112)
+
+The tested setup used `10.96.0.0/16` for Services and `10.244.0.0/16` for Pods. The TC reply path requires Linux kernel BTF, the conntrack lookup functions and conntrack mark support. Reserve the interface group `0x4d4b` and mark bit `0x40000000` on participating workers. [Interface group](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/cmd/daemon/service.go#L12) · [Conntrack mark](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/guard.go#L20)
+
+## Verification results
+
+| Scenario | Observed result |
+| --- | --- |
+| Ordinary IPv4 ClusterIP | Both tenants reached their own Services over TCP and UDP with same-node and cross-node backends. Tenant A also used a Service in a different namespace owned by Tenant A. Replies came from the Service VIP and port. |
+| Cross-tenant ClusterIP | Denied in both directions over TCP and UDP on both placements. Clients timed out and backend logs contained zero matching requests. |
+| DNS transport | Both tenants resolved records through the `kube-dns` VIP over TCP and UDP from both workers. A run with one pinned CoreDNS replica exercised local and remote resolution. Direct CoreDNS Pod-IP queries failed over both transports. |
+| Foreign DNS records | Tenant A learned Tenant B's regular Service VIPs and the Pod IPs behind its headless Services. The TCP and UDP probes to those addresses timed out without reaching the backends. |
+| Delayed UDP reply revocation | With an active grant a held reply arrived from the VIP. After Namespace grant withdrawal, fresh requests were denied and a reply already held by the backend was dropped on release. This passed on both placements. Direct Pod-IP UDP still worked, and restoring the label restored Service access. |
+| Direct Pods and external smoke | Direct same-tenant Pod pings passed. Cross-tenant pings failed in both directions on both placements. External-IP pings passed, and the subsequent Internet HTTP check failed to resolve `example.com`. |
+
+The full Go test suite also passed. [Recorded Service and DNS evidence](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/docs/service-implementation-plan.md#observed-baseline) · [Service fixtures](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/hack/e2e/service-policy.py) · [Connectivity smoke](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/hack/e2e/connectivity.sh)
+
+## Reproducing the checked-in tests
+
+Use a disposable kind cluster on a Linux host with Docker, kind, kubectl, Go, Clang and Python 3. The repository's default kind configuration uses one control plane, two workers, and iptables kube-proxy. Use the daemon from the feature commit and retain the manifest's correct cluster-wide Pod CIDR. Install Metrics Server before assigning the tenant fixtures. The lab used Metrics Server v0.8.0 with host networking and `ClusterFirstWithHostNet`, a serving port of `4443`, and the lab-only `--kubelet-insecure-tls` flag. Verify that `kubectl top nodes` works before creating the fixtures. [Kind configuration](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/config/cluster/kind_cluster_deployment.yaml) · [Make targets](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/Makefile#L260)
+
+```bash
+make test
+make KIND_CLUSTER_NAME=misokube-services-review kind-e2e
+# Install Metrics Server in kind-misokube-services-review before continuing.
+kubectl --context kind-misokube-services-review top nodes
+make KIND_CLUSTER_NAME=misokube-services-review kind-e2e-fixtures
+make KIND_CLUSTER_NAME=misokube-services-review kind-service-policy-test
+make KIND_CLUSTER_NAME=misokube-services-review kind-service-revocation-test
+```
+
+The Service test checks exact reply addresses and uses unique payloads to check backend delivery independently of client timeouts. The revocation test uses separate namespaces and restores the tenant binding after each withdrawal. The pinned CoreDNS placement and tenant API VIP probes were separate lab runs. [Test implementation](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/hack/e2e/service-policy.py)
+
+## Trust assumptions and open validation
+
+- **Ownership.** The guard assumes administrator-controlled Namespace bindings and trusted EndpointSlice writers. The compiler checks stored object identity and ownership before compiling a tuple. Kubernetes admission and RBAC determine who can write those objects. [Backend validation](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/policy.go#L323)
+- **Workers and overlay.** The Service path assumes trusted origin workers and the existing VXLAN underlay. The receiving worker has the translated tuple. For remote CoreDNS requests it checks source and destination Pod membership and the DNS port. Broader overlay validation remains open. [VXLAN receive path](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/ebpf/bpf/node_router.c#L76)
+- **State and lifecycle.** Grants apply once the watcher installs them. The reply check uses IP tuples from conntrack, while the compiler uses current Pod UIDs. Service VIP or Pod IP reuse, delayed convergence and TCP reply revocation remain open. [Reply revalidation](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/guard.go#L140)
+- **Traffic classes.** Direct control-plane addresses, host networking, NodePort and LoadBalancer ingress, Service aliases, IPv6 and hairpin traffic need separate validation. The external HTTP result leaves external DNS and general egress open. The [Service findings and IEEE review response](service-review-findings.md) records the review coverage and remaining benchmark work.
