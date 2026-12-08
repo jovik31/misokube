@@ -1,5 +1,7 @@
 # MIsoKube Orchestrator: Cluster Architecture Overview
 
+> Historical design notes for the NodeStore architecture. See the [current vCluster Service architecture](vcluster-service-specification.md) and [host installation guide](production-install.md) for the release design.
+
 This document summarizes the multi-component design for orchestrating tenant networking across the cluster. It distinguishes responsibilities between the single Orchestrator (cluster-scoped) and Daemons (node-scoped), and explains data/control flows, operators, actors, and runtime services.
 
 ## Components

@@ -9,7 +9,6 @@ import (
 	"sync"
 
 	"github.com/cilium/ebpf"
-	"github.com/cilium/ebpf/link"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -20,9 +19,6 @@ const (
 	tcPodIDsMapPath              = tcPinRoot + "/tc_podIDs"
 	tcVXLANIfIndexMapPath        = tcPinRoot + "/tc_vxlan_ifindex"
 	tcPodIDsMaxEntries    uint32 = 4096
-	ActionDrop            uint32 = 0
-	ActionAllow           uint32 = 1
-	ActionLog             uint32 = 2
 	tcFlagConntrack       uint32 = 1 << 0
 	tcPodIDsValueSize     uint32 = 68
 	defaultTenantName            = "default"
@@ -31,85 +27,6 @@ const (
 type tcPodIDValue struct {
 	Tenant      [64]byte
 	VethIfindex uint32
-}
-
-// Rule represents a firewall rule that can be inserted into the BPF maps.
-type Rule struct {
-	SrcIP     net.IP
-	DstIP     net.IP
-	SrcPort   uint16
-	DstPort   uint16
-	Protocol  uint8
-	SrcPrefix uint8
-	DstPrefix uint8
-	Action    uint32
-}
-
-// ruleKeyHash is the concrete key type used for tracking installed rules.
-type ruleKeyHash struct {
-	SrcIp     uint32
-	DstIp     uint32
-	SrcPort   uint16
-	DstPort   uint16
-	Protocol  uint8
-	SrcPrefix uint8
-	DstPrefix uint8
-	Pad       uint8
-}
-
-type lpmV4Key struct {
-	Prefixlen uint32
-	Addr      uint32
-}
-
-func isSrcCIDRRule(r Rule) bool {
-	return r.SrcIP != nil && r.SrcPrefix > 0 && r.SrcPrefix < 32 && r.DstIP == nil && r.DstPort == 0 && r.SrcPort == 0 && r.Protocol == 0
-}
-
-func isDstCIDRRule(r Rule) bool {
-	return r.DstIP != nil && r.DstPrefix > 0 && r.DstPrefix < 32 && r.SrcIP == nil && r.DstPort == 0 && r.SrcPort == 0 && r.Protocol == 0
-}
-
-func maskIPv4(addr uint32, prefix uint8) uint32 {
-	if prefix == 0 {
-		return 0
-	}
-	if prefix >= 32 {
-		return addr
-	}
-	buf := make([]byte, 4)
-	binary.NativeEndian.PutUint32(buf, addr)
-	remaining := int(prefix)
-	for i := 0; i < len(buf); i++ {
-		switch {
-		case remaining >= 8:
-			remaining -= 8
-		case remaining > 0:
-			buf[i] &= byte(0xff << (8 - remaining))
-			remaining = 0
-		default:
-			buf[i] = 0
-		}
-	}
-	return binary.NativeEndian.Uint32(buf)
-}
-
-func srcCIDRKey(r Rule) lpmV4Key {
-	addr := maskIPv4(ipToU32(r.SrcIP), r.SrcPrefix)
-	return lpmV4Key{Prefixlen: uint32(r.SrcPrefix), Addr: addr}
-}
-
-func dstCIDRKey(r Rule) lpmV4Key {
-	addr := maskIPv4(ipToU32(r.DstIP), r.DstPrefix)
-	return lpmV4Key{Prefixlen: uint32(r.DstPrefix), Addr: addr}
-}
-
-// XDPFirewall manages the XDP firewall program lifecycle.
-type XDPFirewall struct {
-	objs  xdpFirewallObjects
-	link  link.Link
-	iface string
-	rules map[ruleKeyHash]uint32
 }
 
 // TCFirewall manages the Pod TC ingress program lifecycle.
@@ -123,7 +40,6 @@ type TCFirewall struct {
 	ingressFilter *netlink.BpfFilter
 
 	iface string
-	rules map[ruleKeyHash]uint32
 
 	closeOnce sync.Once
 	closeErr  error
@@ -140,7 +56,6 @@ type NodeRouter struct {
 	ingressFilter *netlink.BpfFilter
 
 	iface string
-	rules map[ruleKeyHash]uint32
 
 	closeOnce sync.Once
 	closeErr  error
@@ -478,117 +393,6 @@ func loadPreparedNodeRouterObjects(
 	return spec.LoadAndAssign(obj, opts)
 }
 
-// NewXDPFirewall loads and attaches the XDP firewall to the given interface.
-func NewXDPFirewall(ifaceName string) (*XDPFirewall, error) {
-	iface, err := net.InterfaceByName(ifaceName)
-	if err != nil {
-		return nil, fmt.Errorf("lookup interface %q: %w", ifaceName, err)
-	}
-
-	var objs xdpFirewallObjects
-	if err := loadXdpFirewallObjects(&objs, nil); err != nil {
-		return nil, fmt.Errorf("load XDP objects: %w", err)
-	}
-
-	l, err := link.AttachXDP(link.XDPOptions{
-		Program:   objs.XdpFirewall,
-		Interface: iface.Index,
-	})
-	if err != nil {
-		objs.Close()
-		return nil, fmt.Errorf("attach XDP to %q: %w", ifaceName, err)
-	}
-
-	return &XDPFirewall{
-		objs:  objs,
-		link:  l,
-		iface: ifaceName,
-		rules: make(map[ruleKeyHash]uint32),
-	}, nil
-}
-
-/* AddRule inserts a firewall rule into the XDP BPF map.
-func (fw *XDPFirewall) AddRule(r Rule) error {
-	key := fwRuleKey(r)
-	val := xdpFirewallFwRuleVal{
-		Action: r.Action,
-	}
-	switch {
-	case isSrcCIDRRule(r):
-		if err := fw.objs.XdpFwRulesCIDR_src.Update(srcCIDRKey(r), val, ebpf.UpdateAny); err != nil {
-			return err
-		}
-	case isDstCIDRRule(r):
-		if err := fw.objs.XdpFwRulesCIDR_dst.Update(dstCIDRKey(r), val, ebpf.UpdateAny); err != nil {
-			return err
-		}
-	default:
-		if err := fw.objs.XdpFwRules.Update(key, val, ebpf.UpdateAny); err != nil {
-			return err
-		}
-	}
-	fw.rules[key] = r.Action
-	return nil
-}
-
-// DeleteRule removes a firewall rule from the XDP BPF map.
-func (fw *XDPFirewall) DeleteRule(r Rule) error {
-	key := fwRuleKey(r)
-	switch {
-	case isSrcCIDRRule(r):
-		if err := fw.objs.XdpFwRulesCIDR_src.Delete(srcCIDRKey(r)); err != nil {
-			return err
-		}
-	case isDstCIDRRule(r):
-		if err := fw.objs.XdpFwRulesCIDR_dst.Delete(dstCIDRKey(r)); err != nil {
-			return err
-		}
-	default:
-		if err := fw.objs.XdpFwRules.Delete(key); err != nil {
-			return err
-		}
-	}
-	delete(fw.rules, key)
-	return nil
-}
-
-// SyncRules reconciles the BPF map with newRules without restarting.
-func (fw *XDPFirewall) SyncRules(newRules []Rule) error {
-	for key, action := range fw.rules {
-		if err := fw.DeleteRule(ruleFromKeyHash(key, action)); err != nil {
-			return fmt.Errorf("delete old rule: %w", err)
-		}
-	}
-	for _, r := range newRules {
-		if err := fw.AddRule(r); err != nil {
-			return fmt.Errorf("sync rule: %w", err)
-		}
-	}
-	return nil
-}
-
-// SetDefaultAction configures the default action (allow/drop) when no rule matches.
-func (fw *XDPFirewall) SetDefaultAction(action uint32) error {
-	key := uint32(0)
-	val := xdpFirewallIfaceConfig{
-		DefaultAction: action,
-	}
-	return fw.objs.XdpIfaceCfg.Update(key, val, ebpf.UpdateAny)
-}*/
-
-// GetStats returns aggregated packet statistics.
-func (fw *XDPFirewall) GetStats() (*PktStats, error) {
-	return getPercpuStats(fw.objs.XdpStats, 0)
-}
-
-// Close detaches the XDP program and releases resources.
-func (fw *XDPFirewall) Close() error {
-	if fw.link != nil {
-		fw.link.Close()
-	}
-	return fw.objs.Close()
-}
-
 // NewTCFirewall loads and attaches the Pod TC program to ingress on the given
 // host-side veth.
 //
@@ -697,7 +501,6 @@ func newTCFirewall(ifaceName, tenant string, serviceReplies bool) (*TCFirewall, 
 		objs:          objs,
 		ingressFilter: ingressFilter,
 		iface:         ifaceName,
-		rules:         make(map[ruleKeyHash]uint32),
 	}, nil
 }
 
@@ -815,7 +618,6 @@ func newNodeRouter(ifaceName string, serviceReplies bool) (*NodeRouter, error) {
 		peerVTEPs:     peerVTEPs,
 		ingressFilter: ingressFilter,
 		iface:         ifaceName,
-		rules:         make(map[ruleKeyHash]uint32),
 	}, nil
 }
 
@@ -1068,66 +870,6 @@ func openTcPodIDsMap() (*ebpf.Map, error) {
 	return openOrCreateSharedTcPodIDsMap()
 }
 
-/* AddRule inserts a firewall rule into the TC BPF map.
-func (fw *TCFirewall) AddRule(r Rule) error {
-	key := fwRuleKey(r)
-	val := tcFirewallFwRuleVal{
-		Action: r.Action,
-	}
-	switch {
-	case isSrcCIDRRule(r):
-		if err := fw.objs.TcFwRulesCIDR_src.Update(srcCIDRKey(r), val, ebpf.UpdateAny); err != nil {
-			return err
-		}
-	case isDstCIDRRule(r):
-		if err := fw.objs.TcFwRulesCIDR_dst.Update(dstCIDRKey(r), val, ebpf.UpdateAny); err != nil {
-			return err
-		}
-	default:
-		if err := fw.objs.TcFwRules.Update(key, val, ebpf.UpdateAny); err != nil {
-			return err
-		}
-	}
-	fw.rules[key] = r.Action
-	return nil
-}
-
-// DeleteRule removes a firewall rule from the TC BPF map.
-func (fw *TCFirewall) DeleteRule(r Rule) error {
-	key := fwRuleKey(r)
-	switch {
-	case isSrcCIDRRule(r):
-		if err := fw.objs.TcFwRulesCIDR_src.Delete(srcCIDRKey(r)); err != nil {
-			return err
-		}
-	case isDstCIDRRule(r):
-		if err := fw.objs.TcFwRulesCIDR_dst.Delete(dstCIDRKey(r)); err != nil {
-			return err
-		}
-	default:
-		if err := fw.objs.TcFwRules.Delete(key); err != nil {
-			return err
-		}
-	}
-	delete(fw.rules, key)
-	return nil
-}
-
-// SyncRules reconciles the BPF map with newRules without restarting.
-func (fw *TCFirewall) SyncRules(newRules []Rule) error {
-	for key, action := range fw.rules {
-		if err := fw.DeleteRule(ruleFromKeyHash(key, action)); err != nil {
-			return fmt.Errorf("delete old rule: %w", err)
-		}
-	}
-	for _, r := range newRules {
-		if err := fw.AddRule(r); err != nil {
-			return fmt.Errorf("sync rule: %w", err)
-		}
-	}
-	return nil
-}*/
-
 // SetDefaultAction sets the default policy (allow/drop).
 func (fw *TCFirewall) SetDefaultAction(action uint32, conntrackEnabled bool) error {
 	key := uint32(0)
@@ -1251,29 +993,6 @@ type PktStats struct {
 	Dropped   uint64
 }
 
-func fwRuleKey(r Rule) ruleKeyHash {
-	srcIP := ipToU32(r.SrcIP)
-	dstIP := ipToU32(r.DstIP)
-	srcPrefix := r.SrcPrefix
-	dstPrefix := r.DstPrefix
-	if srcPrefix == 0 && srcIP != 0 {
-		srcPrefix = 32
-	}
-	if dstPrefix == 0 && dstIP != 0 {
-		dstPrefix = 32
-	}
-
-	return ruleKeyHash{
-		SrcIp:     srcIP,
-		DstIp:     dstIP,
-		SrcPort:   r.SrcPort,
-		DstPort:   r.DstPort,
-		Protocol:  r.Protocol,
-		SrcPrefix: srcPrefix,
-		DstPrefix: dstPrefix,
-	}
-}
-
 func ipToU32(ip net.IP) uint32 {
 	if ip == nil {
 		return 0
@@ -1293,26 +1012,8 @@ func u32ToIP(v uint32) net.IP {
 	return net.IPv4(buf[0], buf[1], buf[2], buf[3])
 }
 
-func ruleFromKeyHash(key ruleKeyHash, action uint32) Rule {
-	r := Rule{
-		SrcPort:   key.SrcPort,
-		DstPort:   key.DstPort,
-		Protocol:  key.Protocol,
-		SrcPrefix: key.SrcPrefix,
-		DstPrefix: key.DstPrefix,
-		Action:    action,
-	}
-	if key.SrcIp != 0 {
-		r.SrcIP = u32ToIP(key.SrcIp)
-	}
-	if key.DstIp != 0 {
-		r.DstIP = u32ToIP(key.DstIp)
-	}
-	return r
-}
-
 func getPercpuStats(m *ebpf.Map, key uint32) (*PktStats, error) {
-	var values []xdpFirewallPktStats
+	var values []tcFirewallPktStats
 	if err := m.Lookup(key, &values); err != nil {
 		return nil, fmt.Errorf("lookup stats: %w", err)
 	}

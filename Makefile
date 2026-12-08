@@ -71,7 +71,7 @@ help: ## Show available make targets
 ##@ eBPF
 
 .PHONY: bpf-generate
-bpf-generate: ## Generate Go bindings for TC/XDP eBPF programs
+bpf-generate: ## Generate Go bindings for TC eBPF programs
 	$(GO) generate ./pkg/ebpf/loader
 
 
