@@ -2,94 +2,74 @@ package k8s
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"hash/fnv"
 	"log"
+	"net/netip"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
-	"sync"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
-	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
-	"k8s.io/client-go/util/retry"
 )
 
-const (
-	nodePortFirst = int32(30000)
-	nodePortLast  = int32(32767)
-)
+const vclusterChartDir = "/usr/local/share/vcluster"
 
-var nodePortAllocationMu sync.Mutex
+var ErrVClusterUpgrade = errors.New("unsupported vCluster upgrade")
 
-// VClusterExternalHost is the address written into returned kubeconfigs.
-func VClusterExternalHost() string {
-	if host := strings.TrimSpace(os.Getenv("VCLUSTER_EXTERNAL_HOST")); host != "" {
-		return host
+// VClusterEndpoints returns the client-facing host and the host API address.
+func VClusterEndpoints() (string, string, error) {
+	external := strings.TrimSpace(os.Getenv("VCLUSTER_EXTERNAL_HOST"))
+	if problems := validation.IsDNS1123Subdomain(external); len(problems) != 0 {
+		return "", "", fmt.Errorf("set VCLUSTER_EXTERNAL_HOST to a DNS name or IPv4 address")
 	}
-	return "192.168.1.84"
+	hostAPI := strings.TrimSpace(os.Getenv("VCLUSTER_HOST_API_IP"))
+	if hostAPI == "" {
+		hostAPI = external
+	}
+	ip, err := netip.ParseAddr(hostAPI)
+	if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() {
+		return "", "", fmt.Errorf("set VCLUSTER_HOST_API_IP to the host API's reachable IPv4 address")
+	}
+	return external, ip.String(), nil
 }
 
-// AllocateVClusterNodePort chooses a stable free NodePort. Existing vClusters
-// keep their current port so repeated requests are idempotent.
-func AllocateVClusterNodePort(
-	ctx context.Context,
-	client *kubernetes.Clientset,
-	name,
-	namespace string,
-) (int32, error) {
-	nodePortAllocationMu.Lock()
-	defer nodePortAllocationMu.Unlock()
-
+// VClusterNodePort returns the HTTPS port assigned by the host API. Zero for a
+// new release leaves allocation to Kubernetes. Upgrades keep the existing port.
+func VClusterNodePort(ctx context.Context, client kubernetes.Interface, name, namespace string) (int32, error) {
 	service, err := client.CoreV1().Services(namespace).Get(ctx, name, metav1.GetOptions{})
-	if err == nil {
-		for _, port := range service.Spec.Ports {
-			if port.NodePort != 0 && (port.Port == 443 || port.Name == "https") {
-				return port.NodePort, nil
-			}
-		}
-	} else if !apierrors.IsNotFound(err) {
-		return 0, fmt.Errorf("get existing vCluster service %s/%s: %w", namespace, name, err)
+	if apierrors.IsNotFound(err) {
+		return 0, nil
 	}
-
-	services, err := client.CoreV1().Services("").List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return 0, fmt.Errorf("list Services for NodePort allocation: %w", err)
+		return 0, fmt.Errorf("get existing vCluster Service %s/%s: %w", namespace, name, err)
 	}
-	used := make(map[int32]struct{})
-	for _, item := range services.Items {
-		for _, port := range item.Spec.Ports {
-			if port.NodePort != 0 {
-				used[port.NodePort] = struct{}{}
-			}
+	for _, port := range service.Spec.Ports {
+		if port.Port == 443 && port.Name == "https" {
+			return port.NodePort, nil
 		}
 	}
-
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(name))
-	rangeSize := int32(nodePortLast - nodePortFirst + 1)
-	start := nodePortFirst + int32(h.Sum32()%uint32(rangeSize))
-	for offset := int32(0); offset < rangeSize; offset++ {
-		candidate := nodePortFirst + ((start - nodePortFirst + offset) % rangeSize)
-		if _, exists := used[candidate]; !exists {
-			return candidate, nil
-		}
-	}
-	return 0, fmt.Errorf("no free NodePort in range %d-%d", nodePortFirst, nodePortLast)
+	return 0, fmt.Errorf("vCluster Service %s/%s is missing the HTTPS port", namespace, name)
 }
 
-func CreateVClusterCLI(
+func InstallVCluster(
 	ctx context.Context,
-	name,
-	namespace,
-	externalHost string,
+	name, namespace, externalHost, hostAPI string,
 	nodePort int32,
 ) error {
+	if err := CheckVClusterUpgrade(ctx, name, namespace); err != nil {
+		return err
+	}
 	values, err := os.CreateTemp("", "vcluster-values-*.yaml")
 	if err != nil {
 		return fmt.Errorf("create temporary vCluster values: %w", err)
@@ -106,16 +86,22 @@ func CreateVClusterCLI(
     spec:
       type: NodePort
   statefulSet:
-    pods:
-      labels:
-        misokube.com/tenant: "default"
+    dnsPolicy: ClusterFirst
+    env:
+      - name: KUBERNETES_SERVICE_HOST
+        value: %q
+      - name: KUBERNETES_SERVICE_PORT
+        value: "6443"
+      - name: KUBERNETES_SERVICE_PORT_HTTPS
+        value: "6443"
     scheduling:
       nodeSelector:
         %q: "true"
     persistence:
       volumeClaim:
-        enabled: false
-`, externalHost, nodePort, "misokube.com/tenant."+name)
+        enabled: true
+        retentionPolicy: Retain
+`, externalHost, nodePort, hostAPI, "misokube.com/tenant."+name)
 	if _, err := values.WriteString(config); err != nil {
 		_ = values.Close()
 		return fmt.Errorf("write temporary vCluster values: %w", err)
@@ -128,78 +114,102 @@ func CreateVClusterCLI(
 	defer cancel()
 	cmd := exec.CommandContext(
 		commandCtx,
-		"vcluster", "create", name,
-		"-n", namespace,
-		"--upgrade",
-		"--connect=false",
+		"helm", "upgrade", "--install", name, vclusterChartDir+"/chart.tgz",
+		"--namespace", namespace,
+		"--values", vclusterChartDir+"/chart-values.yaml",
 		"--values", valuesPath,
 	)
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		if commandCtx.Err() != nil {
-			return fmt.Errorf("vcluster create timed out: %w", commandCtx.Err())
+			return fmt.Errorf("vCluster installation stopped: %w", commandCtx.Err())
 		}
-		return fmt.Errorf("vcluster create failed: %v, output: %s", err, string(output))
+		log.Printf("Helm provisioning failed for %s/%s: %v: %s", namespace, name, err, output)
+		return fmt.Errorf("install vCluster %s/%s: %w", namespace, name, err)
 	}
 
-	log.Println("vCluster created:", string(output))
+	log.Printf("installed vCluster %s/%s", namespace, name)
 	return nil
 }
 
-// ConfigureVClusterHostNetwork bypasses the Kubernetes Service path for the
-// trusted vCluster control plane. MIsoKube's current eBPF data plane does not
-// implement ClusterIP forwarding, so the syncer must contact the host API
-// directly through the node network.
-func ConfigureVClusterHostNetwork(
-	ctx context.Context,
-	client *kubernetes.Clientset,
-	name,
-	namespace,
-	hostAPIAddress string,
-) error {
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		deployment, err := client.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
-		if err != nil {
-			return fmt.Errorf("get vCluster Deployment %s/%s: %w", namespace, name, err)
-		}
-
-		deployment.Spec.Strategy.Type = appsv1.RecreateDeploymentStrategyType
-		deployment.Spec.Strategy.RollingUpdate = nil
-		deployment.Spec.Template.Spec.HostNetwork = true
-		deployment.Spec.Template.Spec.DNSPolicy = corev1.DNSClusterFirstWithHostNet
-
-		for index := range deployment.Spec.Template.Spec.Containers {
-			container := &deployment.Spec.Template.Spec.Containers[index]
-			if container.Name != "syncer" {
-				continue
-			}
-			setContainerEnv(container, "KUBERNETES_SERVICE_HOST", hostAPIAddress)
-			setContainerEnv(container, "KUBERNETES_SERVICE_PORT", "6443")
-			setContainerEnv(container, "KUBERNETES_SERVICE_PORT_HTTPS", "6443")
-		}
-
-		if _, err := client.AppsV1().Deployments(namespace).Update(ctx, deployment, metav1.UpdateOptions{}); err != nil {
-			return fmt.Errorf("update vCluster Deployment %s/%s for host networking: %w", namespace, name, err)
-		}
-		return nil
-	})
+// CheckVClusterUpgrade compares the bundled chart with the latest Helm release
+// revision, including a failed upgrade that may already have changed the PVC.
+func CheckVClusterUpgrade(ctx context.Context, name, namespace string) error {
+	bundled, err := os.ReadFile(vclusterChartDir + "/chart-version")
+	if err != nil {
+		return fmt.Errorf("read bundled vCluster chart version: %w", err)
+	}
+	commandCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	args := []string{"list", "--namespace", namespace, "--filter", "^" + regexp.QuoteMeta(name) + "$", "--output", "json"}
+	output, err := exec.CommandContext(commandCtx, "helm", append(args, "--all")...).Output()
+	var exitErr *exec.ExitError
+	// Helm 3 needs --all to include pending revisions. Helm 4 includes every status by default.
+	if errors.As(err, &exitErr) && strings.TrimSpace(string(exitErr.Stderr)) == "Error: unknown flag: --all" {
+		output, err = exec.CommandContext(commandCtx, "helm", args...).Output()
+	}
+	if err != nil {
+		return fmt.Errorf("list Helm release %s/%s: %w", namespace, name, err)
+	}
+	return checkVClusterReleaseVersion(output, name, string(bundled))
 }
 
-func setContainerEnv(container *corev1.Container, name, value string) {
-	for index := range container.Env {
-		if container.Env[index].Name == name {
-			container.Env[index].Value = value
-			container.Env[index].ValueFrom = nil
-			return
-		}
+func checkVClusterReleaseVersion(output []byte, name, bundled string) error {
+	next, err := version.ParseSemantic(strings.TrimSpace(bundled))
+	if err != nil {
+		return fmt.Errorf("parse bundled vCluster chart version: %w", err)
 	}
-	container.Env = append(container.Env, corev1.EnvVar{Name: name, Value: value})
+	var releases []struct {
+		Name  string `json:"name"`
+		Chart string `json:"chart"`
+	}
+	if err := json.Unmarshal(output, &releases); err != nil {
+		return fmt.Errorf("parse Helm release list: %w", err)
+	}
+	if len(releases) == 0 {
+		return nil
+	}
+	if len(releases) != 1 || releases[0].Name != name {
+		return fmt.Errorf("unexpected Helm release list for %s", name)
+	}
+	installed, ok := strings.CutPrefix(releases[0].Chart, "vcluster-")
+	if !ok {
+		return fmt.Errorf("%w: release %s uses chart %q", ErrVClusterUpgrade, name, releases[0].Chart)
+	}
+	current, err := version.ParseSemantic(installed)
+	if err != nil {
+		return fmt.Errorf("%w: cannot identify the installed vCluster chart version for %s", ErrVClusterUpgrade, name)
+	}
+	switch {
+	case next.LessThan(current):
+		return fmt.Errorf("%w: cannot downgrade %s from %s to %s", ErrVClusterUpgrade, name, current, next)
+	case next.Major() != current.Major() || next.Minor()-current.Minor() > 1:
+		return fmt.Errorf("%w: upgrade %s from %s to %s one minor at a time", ErrVClusterUpgrade, name, current, next)
+	case next.Major() == 0 && next.Minor() == 38 && current.Minor() < 38:
+		return fmt.Errorf("%w: vCluster 0.38 is reserved for fresh deployments", ErrVClusterUpgrade)
+	default:
+		return nil
+	}
+}
+
+// CheckVClusterStorage protects legacy releases from replacing a Deployment
+// whose control-plane data may still live on an emptyDir.
+func CheckVClusterStorage(ctx context.Context, client kubernetes.Interface, name, namespace string) error {
+	_, err := client.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil
+	case err != nil:
+		return fmt.Errorf("check existing vCluster storage: %w", err)
+	default:
+		return fmt.Errorf("vCluster %s/%s is Deployment-backed; export its state and migrate it before provisioning with persistent storage", namespace, name)
+	}
 }
 
 func WaitVClusterReady(
 	ctx context.Context,
-	client *kubernetes.Clientset,
+	client kubernetes.Interface,
 	name,
 	namespace string,
 	timeout time.Duration,
@@ -211,18 +221,25 @@ func WaitVClusterReady(
 
 	var lastState string
 	for {
-		deployment, err := client.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
+		statefulSet, err := client.AppsV1().StatefulSets(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err == nil {
-			desired := int32(0)
-			if deployment.Spec.Replicas != nil {
-				desired = *deployment.Spec.Replicas
-			}
-			lastState = fmt.Sprintf("ready=%d available=%d desired=%d", deployment.Status.ReadyReplicas, deployment.Status.AvailableReplicas, desired)
-			if deployment.Status.AvailableReplicas >= 1 {
-				return nil
+			status := statefulSet.Status
+			lastState = fmt.Sprintf("ready=%d revision=%s update=%s", status.ReadyReplicas, status.CurrentRevision, status.UpdateRevision)
+			if status.ReadyReplicas >= 1 && status.ObservedGeneration >= statefulSet.Generation &&
+				status.CurrentRevision == status.UpdateRevision {
+				slices, err := client.DiscoveryV1().EndpointSlices(namespace).List(ctx, metav1.ListOptions{
+					LabelSelector: labels.Set{discoveryv1.LabelServiceName: name}.String(),
+				})
+				if err != nil {
+					return fmt.Errorf("list vCluster API EndpointSlices %s/%s: %w", namespace, name, err)
+				}
+				if hasReadyVClusterEndpoint(slices.Items) {
+					return nil
+				}
+				lastState += " waiting for a ready HTTPS endpoint"
 			}
 		} else if !apierrors.IsNotFound(err) {
-			return fmt.Errorf("get vCluster Deployment %s/%s: %w", namespace, name, err)
+			return fmt.Errorf("get vCluster StatefulSet %s/%s: %w", namespace, name, err)
 		}
 
 		select {
@@ -233,6 +250,22 @@ func WaitVClusterReady(
 		case <-ticker.C:
 		}
 	}
+}
+
+func hasReadyVClusterEndpoint(slices []discoveryv1.EndpointSlice) bool {
+	for _, slice := range slices {
+		for _, port := range slice.Ports {
+			if port.Name == nil || *port.Name != "https" {
+				continue
+			}
+			for _, endpoint := range slice.Endpoints {
+				if endpoint.Conditions.Ready != nil && *endpoint.Conditions.Ready && len(endpoint.Addresses) != 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // GetVClusterKubeconfig retrieves the generated kubeconfig and writes the

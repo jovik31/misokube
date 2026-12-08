@@ -2,15 +2,68 @@ package servicepolicy
 
 import (
 	"context"
+	"encoding/json"
 	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github/misokube/pkg/store"
 	filestore "github/misokube/pkg/store/file"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/knftables"
 )
+
+func TestGuardWithholdsOnlyTheExhaustedVIP(t *testing.T) {
+	ctx := context.Background()
+	state, err := filestore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = state.Close() })
+	retired := netip.MustParseAddr("10.96.0.42")
+	active := netip.MustParseAddr("10.96.0.43")
+	old, err := json.Marshal(generationRecord{Allocation: allocationIdentity{ServiceUID: "old"}, Number: maxGeneration})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Update(ctx, func(tx store.WriteTx) error {
+		return tx.Put([]byte(generationKeyPrefix+retired.String()), old)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nft := knftables.NewFake(knftables.IPv4Family, guardTable)
+	guard := &Guard{nft: nft, serviceCIDR: netip.MustParsePrefix("10.96.0.0/16"), podInterfaceGroup: 42,
+		vxlanInterface: "misokube-vxlan0", generations: state}
+	source := Source{IP: netip.MustParseAddr("10.244.0.5"), IfIndex: 12, IfName: "veth-client"}
+	backend := Backend{
+		VIP: retired, IP: netip.MustParseAddr("10.244.0.8"), Protocol: corev1.ProtocolTCP,
+		Port: 80, TargetPort: 8080, allocation: allocationIdentity{ServiceUID: "replacement"},
+		localIfIndex: 15, localIfName: "veth-backend",
+	}
+	other := backend
+	other.VIP = active
+	other.allocation = allocationIdentity{ServiceUID: "other-service"}
+	policy := Policy{
+		Sources:  []Source{source},
+		Services: []TenantPolicy{{Sources: []Source{source}, Backends: []Backend{backend, other}}},
+	}
+	withheld, err := guard.Replace(ctx, policy)
+	if err != nil || !reflect.DeepEqual(withheld, map[string]struct{}{retired.String(): {}}) {
+		t.Fatalf("withheld VIPs = %v, error = %v", withheld, err)
+	}
+	for _, entry := range []struct{ kind, name string }{
+		{"map", generationMap}, {"set", localBackends}, {"set", "backends_0"},
+	} {
+		elements, err := nft.ListElements(ctx, entry.kind, entry.name)
+		if err != nil || len(elements) != 1 || elements[0].Key[0] != active.String() {
+			t.Errorf("%s elements = %v, %v", entry.name, elements, err)
+		}
+	}
+	if len(policy.Services[0].Backends) != 2 || policy.Services[0].Backends[0] != backend {
+		t.Fatal("filtering changed the watcher's policy snapshot")
+	}
+}
 
 func TestGuardInstallsTenantServicePolicy(t *testing.T) {
 	ctx := context.Background()
@@ -20,25 +73,29 @@ func TestGuardInstallsTenantServicePolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = state.Close() })
-	guard := &Guard{nft: nft, serviceCIDR: netip.MustParsePrefix("10.96.0.0/16"), podInterfaceGroup: 42, generations: state}
+	guard := &Guard{nft: nft, serviceCIDR: netip.MustParsePrefix("10.96.0.0/16"), podInterfaceGroup: 42,
+		vxlanInterface: "misokube-vxlan0", generations: state}
 	allocation := allocationIdentity{ServiceUID: "blue-service", AddressUID: "old-address", Tenant: "blue"}
 	policy := TenantPolicy{
 		Tenant: "blue",
 		Sources: []Source{
-			{IfIndex: 12, IP: netip.MustParseAddr("10.244.0.5")},
+			{IfIndex: 12, IfName: "veth-client", IP: netip.MustParseAddr("10.244.0.5")},
 		},
 		Backends: []Backend{
 			{
 				VIP: netip.MustParseAddr("10.96.0.42"), Protocol: corev1.ProtocolTCP, Port: 80,
 				IP: netip.MustParseAddr("10.244.1.5"), TargetPort: 8080, allocation: allocation,
+				PodUID: "backend-pod", localIfIndex: 15, localIfName: "veth-backend",
 			},
 			{
 				VIP: netip.MustParseAddr("10.96.0.42"), Protocol: corev1.ProtocolUDP, Port: 5353,
 				IP: netip.MustParseAddr("10.244.1.5"), TargetPort: 53, allocation: allocation,
+				PodUID: "backend-pod", localIfIndex: 15, localIfName: "veth-backend",
 			},
 		},
 	}
-	if err := guard.Replace(ctx, []TenantPolicy{policy}); err != nil {
+	snapshot := Policy{Services: []TenantPolicy{policy}, Sources: policy.Sources}
+	if _, err := guard.Replace(ctx, snapshot); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := nft.ListElements(ctx, "set", "sources_0"); err != nil || len(got) != 1 || !reflect.DeepEqual(got[0].Key, []string{"12", "10.244.0.5"}) {
@@ -46,6 +103,14 @@ func TestGuardInstallsTenantServicePolicy(t *testing.T) {
 	}
 	if got, err := nft.ListElements(ctx, "set", "reply_sources_0"); err != nil || len(got) != 1 || !reflect.DeepEqual(got[0].Key, []string{"10.244.0.5"}) {
 		t.Fatalf("reply source elements = %v, %v", got, err)
+	}
+	if got, err := nft.ListElements(ctx, "set", localClients); err != nil || len(got) != 1 ||
+		!reflect.DeepEqual(got[0].Key, []string{"10.244.0.5", "12", `"veth-client"`}) {
+		t.Fatalf("local client elements = %v, %v", got, err)
+	}
+	if got, err := nft.ListElements(ctx, "set", localBackends); err != nil || len(got) != 1 ||
+		!reflect.DeepEqual(got[0].Key, []string{"10.96.0.42", "10.244.1.5", "15", `"veth-backend"`}) {
+		t.Fatalf("local backend elements = %v, %v", got, err)
 	}
 	backends, err := nft.ListElements(ctx, "set", "backends_0")
 	if err != nil || len(backends) != 2 {
@@ -61,6 +126,14 @@ func TestGuardInstallsTenantServicePolicy(t *testing.T) {
 		"type filter hook prerouting priority -90",
 		"ct direction reply ct status dnat ct mark & 0x40000000 != 0 jump authorize_reply",
 		"meta iifgroup 42 jump authorize",
+		"type filter hook forward priority -90",
+		"meta iifgroup 42 meta oifgroup 42 ct direction original ct status dnat ct mark & 0x40000000 != 0 ct original ip daddr . ip daddr . oif . oifname @local_backends goto authorize_generation",
+		"meta iifgroup 42 meta oifgroup 42 ct direction original ct status dnat counter drop",
+		"ct direction reply ct status dnat ct mark & 0x40000000 != 0 ct original ip saddr . oif . oifname @local_clients goto authorize_generation",
+		"meta iifgroup 42 jump local_reply_check",
+		"ct original ip daddr . ip saddr . iif . iifname @local_backends return",
+		"ip saddr != @fresh_sources counter drop",
+		"ct original ip saddr != @fresh_sources counter drop",
 		"ct direction reply return",
 		"ct direction original ct status dnat meta l4proto { tcp, udp } iif . ip saddr @sources_0 ct original ip daddr . meta l4proto . ct original proto-dst . ip daddr . th dport @backends_0 goto authorize_generation",
 		"meta l4proto { tcp, udp } ct original ip saddr @reply_sources_0 ct original ip daddr . meta l4proto . ct original proto-dst . ct reply ip saddr . ct reply proto-src @backends_0 goto authorize_generation",
@@ -71,28 +144,34 @@ func TestGuardInstallsTenantServicePolicy(t *testing.T) {
 		"ip daddr 10.96.0.0/16 counter drop",
 		"ct direction original ct original ip daddr 10.96.0.0/16 counter drop",
 		"ct direction original ct status dnat counter drop",
+		"ct state { new, established } meta mark & 0x20000000 != 0 counter return",
+		`meta mark & 0x20000000 != 0 ip daddr . oif . oifname @local_clients meta mark set meta mark & 0xdfffffff counter return`,
+		`meta mark & 0x20000000 != 0 meta iifgroup 42 oifname "misokube-vxlan0" meta mark set meta mark & 0xdfffffff counter return`,
+		"meta mark & 0x20000000 != 0 counter drop",
 	} {
 		if !strings.Contains(dump, want) {
 			t.Errorf("missing %q in nftables policy:\n%s", want, dump)
 		}
 	}
-	if err := guard.Replace(ctx, nil); err != nil {
+	if _, err := guard.Replace(ctx, Policy{}); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := nft.List(ctx, "set"); err != nil || len(got) != 0 {
-		t.Fatalf("withdrawn policy left sets %v, %v", got, err)
+	for _, name := range []string{"sources_0", "reply_sources_0", "backends_0"} {
+		if got, err := nft.ListElements(ctx, "set", name); err == nil {
+			t.Fatalf("withdrawn policy left %s: %v", name, got)
+		}
 	}
 	if !strings.Contains(nft.Dump(), "ip daddr 10.96.0.0/16 counter drop") {
 		t.Fatal("empty policy did not keep Service CIDR deny")
 	}
 	replyRules := nft.Table.Chains[guardReplies].Rules
-	if len(replyRules) != 1 || replyRules[0].Rule != "counter drop" {
+	if len(replyRules) != 3 || replyRules[2].Rule != "counter drop" {
 		t.Fatalf("empty policy left stale Service replies authorized: %v", replyRules)
 	}
 	for i := range policy.Backends {
 		policy.Backends[i].allocation.AddressUID = "reused-address"
 	}
-	if err := guard.Replace(ctx, []TenantPolicy{policy}); err != nil {
+	if _, err := guard.Replace(ctx, snapshot); err != nil {
 		t.Fatal(err)
 	}
 	if dump := nft.Dump(); strings.Contains(dump, "0x40010000") || !strings.Contains(dump, "0x40020000") {

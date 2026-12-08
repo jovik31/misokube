@@ -41,14 +41,18 @@ func TestEnsureMutatingWebhookConfiguration(
 		t.Fatal(err)
 	}
 
-	if len(config.Webhooks) != 1 {
+	if len(config.Webhooks) != 2 {
 		t.Fatalf(
-			"got %d webhooks, want 1",
+			"got %d webhooks, want 2",
 			len(config.Webhooks),
 		)
 	}
 
 	got := config.Webhooks[0]
+	bound := config.Webhooks[1]
+	if bound.ObjectSelector != nil || bound.NamespaceSelector.MatchExpressions[0].Operator != metav1.LabelSelectorOpExists {
+		t.Fatal("bound Namespace hook must include unlabelled Pods")
+	}
 
 	if got.ClientConfig.Service == nil {
 		t.Fatal(

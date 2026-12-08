@@ -1,10 +1,14 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"tenant-api/k8s"
@@ -17,6 +21,8 @@ type CreateTenantRequest struct {
 	Name  string `json:"name"`
 	Zones int    `json:"zones"`
 }
+
+var provisioning sync.Map
 
 func HealthHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
@@ -40,12 +46,28 @@ func CreateTenantHandler(c *gin.Context) {
 		})
 		return
 	}
+	if len(req.Name) > 53 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "name must contain at most 53 characters for its Helm release"})
+		return
+	}
 	if req.Zones < 1 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "zones must be at least 1"})
 		return
 	}
 	if req.Name == "default" || strings.HasPrefix(req.Name, "kube-") {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "this tenant name is reserved"})
+		return
+	}
+	if _, inProgress := provisioning.LoadOrStore(req.Name, struct{}{}); inProgress {
+		c.JSON(http.StatusConflict, gin.H{"error": "this tenant is already being provisioned"})
+		return
+	}
+	defer provisioning.Delete(req.Name)
+
+	externalHost, hostAPI, err := k8s.VClusterEndpoints()
+	if err != nil {
+		log.Println("Tenant API endpoints:", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "vCluster endpoints are misconfigured"})
 		return
 	}
 
@@ -63,6 +85,24 @@ func CreateTenantHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error": fmt.Sprintf("generated namespace is invalid: %s", strings.Join(errors, "; ")),
 		})
+		return
+	}
+	if err := k8s.CheckNamespace(c.Request.Context(), client, namespace, req.Name); err != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	}
+
+	if err := k8s.CheckVClusterStorage(c.Request.Context(), client, req.Name, namespace); err != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	}
+	if err := k8s.CheckVClusterUpgrade(c.Request.Context(), req.Name, namespace); err != nil {
+		if errors.Is(err, k8s.ErrVClusterUpgrade) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
+		log.Println("vCluster version check:", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "could not verify the vCluster chart version"})
 		return
 	}
 
@@ -86,29 +126,20 @@ func CreateTenantHandler(c *gin.Context) {
 		return
 	}
 
-	if err := k8s.EnsureNamespace(c.Request.Context(), client, namespace, req.Name); err != nil {
-		log.Println("Namespace Error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-
-	externalHost := k8s.VClusterExternalHost()
-	nodePort, err := k8s.AllocateVClusterNodePort(c.Request.Context(), client, req.Name, namespace)
+	nodePort, err := k8s.VClusterNodePort(c.Request.Context(), client, req.Name, namespace)
 	if err != nil {
 		log.Println("NodePort allocation error:", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
-	err = k8s.CreateVClusterCLI(c.Request.Context(), req.Name, namespace, externalHost, nodePort)
+	err = k8s.InstallVCluster(c.Request.Context(), req.Name, namespace, externalHost, hostAPI, nodePort)
 	if err != nil {
+		if errors.Is(err, k8s.ErrVClusterUpgrade) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
 		log.Println("vCluster creation error:", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-
-	if err := k8s.ConfigureVClusterHostNetwork(c.Request.Context(), client, req.Name, namespace, externalHost); err != nil {
-		log.Println("vCluster host-network configuration error:", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -119,7 +150,13 @@ func CreateTenantHandler(c *gin.Context) {
 		return
 	}
 
-	endpoint := fmt.Sprintf("https://%s:%d", externalHost, nodePort)
+	nodePort, err = k8s.VClusterNodePort(c.Request.Context(), client, req.Name, namespace)
+	if err != nil || nodePort == 0 {
+		log.Printf("vCluster %s/%s HTTPS NodePort: port=%d, error=%v", namespace, req.Name, nodePort, err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "the vCluster Service has no assigned HTTPS NodePort"})
+		return
+	}
+	endpoint := "https://" + net.JoinHostPort(externalHost, strconv.Itoa(int(nodePort)))
 	kubeconfig, err := k8s.GetVClusterKubeconfig(c.Request.Context(), client, req.Name, namespace, endpoint)
 	if err != nil {
 		log.Println("vCluster kubeconfig error:", err)

@@ -84,6 +84,7 @@ type tcFirewallServiceProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type tcFirewallServiceMapSpecs struct {
+	TcDirectIds    *ebpf.MapSpec `ebpf:"tc_direct_ids"`
 	TcDnsBackends  *ebpf.MapSpec `ebpf:"tc_dns_backends"`
 	TcIfaceCfg     *ebpf.MapSpec `ebpf:"tc_iface_cfg"`
 	TcPodIDs       *ebpf.MapSpec `ebpf:"tc_podIDs"`
@@ -118,6 +119,7 @@ func (o *tcFirewallServiceObjects) Close() error {
 //
 // It can be passed to loadTcFirewallServiceObjects or ebpf.CollectionSpec.LoadAndAssign.
 type tcFirewallServiceMaps struct {
+	TcDirectIds    *ebpf.Map `ebpf:"tc_direct_ids"`
 	TcDnsBackends  *ebpf.Map `ebpf:"tc_dns_backends"`
 	TcIfaceCfg     *ebpf.Map `ebpf:"tc_iface_cfg"`
 	TcPodIDs       *ebpf.Map `ebpf:"tc_podIDs"`
@@ -127,6 +129,7 @@ type tcFirewallServiceMaps struct {
 
 func (m *tcFirewallServiceMaps) Close() error {
 	return _TcFirewallServiceClose(
+		m.TcDirectIds,
 		m.TcDnsBackends,
 		m.TcIfaceCfg,
 		m.TcPodIDs,

@@ -42,6 +42,7 @@ type networkOps interface {
 
 type nodeProgram interface {
 	Close() error
+	ReplacePeerVTEPs(map[netip.Addr][6]byte) error
 }
 
 type nodeProgramAttacher func(string) (nodeProgram, error)
@@ -131,6 +132,15 @@ func (r *Routing) ReconcileRemoteNodes(ctx context.Context, desired []RemoteNode
 	nodes, err := normalizeRemoteNodes(desired)
 	if err != nil {
 		return err
+	}
+	if r.config.ServiceReplies {
+		peers := make(map[netip.Addr][6]byte, len(nodes))
+		for _, node := range nodes {
+			peers[node.VTEPIP] = [6]byte(node.VTEPMAC)
+		}
+		if err := r.program.ReplacePeerVTEPs(peers); err != nil {
+			return fmt.Errorf("noderouting: reconcile peer VTEPs: %w", err)
+		}
 	}
 
 	ifIndex := r.local.IfIndex

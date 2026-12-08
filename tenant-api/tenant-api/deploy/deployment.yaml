@@ -22,16 +22,27 @@ spec:
       serviceAccountName: tenant-api
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
+      securityContext:
+        fsGroup: 10001
       nodeSelector:
         node-role.kubernetes.io/control-plane: ""
       tolerations:
         - key: node-role.kubernetes.io/control-plane
           operator: Exists
           effect: NoSchedule
+      volumes:
+        - name: tenant-api-tls
+          secret:
+            secretName: tenant-api-tls
+            defaultMode: 0440
       containers:
         - name: tenant-api
           image: tenant-api:ebpf-refactor-v2
           imagePullPolicy: Never
+          volumeMounts:
+            - name: tenant-api-tls
+              mountPath: /var/run/misokube/tenant-api-tls
+              readOnly: true
           env:
             - name: TENANT_API_TOKEN
               valueFrom:
@@ -39,18 +50,31 @@ spec:
                   name: tenant-api-auth
                   key: token
             - name: VCLUSTER_EXTERNAL_HOST
-              value: "192.168.1.84"
+              valueFrom:
+                configMapKeyRef:
+                  name: tenant-api-endpoints
+                  key: VCLUSTER_EXTERNAL_HOST
+            - name: VCLUSTER_HOST_API_IP
+              valueFrom:
+                configMapKeyRef:
+                  name: tenant-api-endpoints
+                  key: VCLUSTER_HOST_API_IP
+                  optional: true
           ports:
             - containerPort: 8080
-              name: http
+              name: https
           readinessProbe:
             httpGet:
+              host: 127.0.0.1
+              scheme: HTTPS
               path: /health
               port: 8080
             initialDelaySeconds: 5
             periodSeconds: 10
           livenessProbe:
             httpGet:
+              host: 127.0.0.1
+              scheme: HTTPS
               path: /health
               port: 8080
             initialDelaySeconds: 10

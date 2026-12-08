@@ -64,7 +64,7 @@ func (c *Controller) onNodeUpdate(oldObj, newObj any) {
 	// fields that can affect assignment change:
 	//   - schedulability
 	//   - Ready state
-	//   - MIsoKube tenant membership labels
+	//   - MisoKube VTEP readiness, blocking taints and tenant labels
 	if nodeAssignmentStateChanged(oldNode, newNode) {
 		c.enqueueAllTenants()
 	}
@@ -139,6 +139,10 @@ func nodeAssignmentStateChanged(oldNode, newNode *corev1.Node) bool {
 	}
 
 	if nodeReady(oldNode) != nodeReady(newNode) {
+		return true
+	}
+	if oldNode.Labels[tenantmeta.NodeVTEPReadyLabel] != newNode.Labels[tenantmeta.NodeVTEPReadyLabel] ||
+		hasBlockingTaint(oldNode) != hasBlockingTaint(newNode) {
 		return true
 	}
 

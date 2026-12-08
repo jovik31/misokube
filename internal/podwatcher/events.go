@@ -69,6 +69,17 @@ func (w *Watcher) onNodeDelete(_ any) {
 	w.queue.Add(fullSyncKey)
 }
 
+func (w *Watcher) onNamespaceUpdate(oldObj, newObj any) {
+	old := oldObj.(*corev1.Namespace)
+	current := newObj.(*corev1.Namespace)
+	if old.Labels[tenantmeta.NamespaceTenantLabel] != current.Labels[tenantmeta.NamespaceTenantLabel] ||
+		old.Annotations[tenantmeta.VClusterAnnotation] != current.Annotations[tenantmeta.VClusterAnnotation] ||
+		(old.DeletionTimestamp == nil) != (current.DeletionTimestamp == nil) ||
+		old.Status.Phase != current.Status.Phase {
+		w.queue.Add(fullSyncKey)
+	}
+}
+
 func (w *Watcher) enqueuePod(obj any) {
 	pod, ok := podFromObject(obj)
 	if !ok {

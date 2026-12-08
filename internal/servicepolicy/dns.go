@@ -62,7 +62,8 @@ func CompileDNS(
 	}
 
 	dnsRows := map[Backend]struct{}{}
-	for _, backend := range serviceBackends(dns, dnsVIP, dnsSlices, podsByUID, podsByIP) {
+	backends, _ := serviceBackends(dns, dnsVIP, dnsSlices, podsByUID, podsByIP)
+	for _, backend := range backends {
 		if backend.Port == dnsPort && backend.TargetPort == dnsPort {
 			dnsRows[backend] = struct{}{}
 		}
@@ -81,7 +82,13 @@ func CompileDNS(
 		if !liveNamespace(ns) {
 			continue
 		}
-		if _, bound := ns.Labels[namespaceTenantLabel]; !bound || tenantOf(ns, byTenant) != "" {
+		_, bound := ns.Labels[namespaceTenantLabel]
+		tenant := tenantOf(ns, byTenant)
+		_, registered := ns.Annotations[tenantmeta.VClusterAnnotation]
+		legacy := !registered && (!bound || tenant != "")
+		optedIn := registered && tenant != "" && tenantmeta.RegisteredVCluster(ns) == tenant &&
+			ns.Annotations[tenantmeta.AllowHostDNSAnnotation] == "true"
+		if legacy || optedIn {
 			dnsGrant.Sources = append(dnsGrant.Sources, source)
 		}
 		if verifiedDNS[source.IP] == pod {

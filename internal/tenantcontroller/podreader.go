@@ -8,7 +8,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -28,13 +27,16 @@ func newKubePodReader(kube kubernetes.Interface) *kubePodReader {
 }
 
 func (r *kubePodReader) ActiveTenantPodNodes(ctx context.Context, tenant string) (map[string]struct{}, error) {
-	selector := labels.SelectorFromSet(labels.Set{
-		tenantmeta.PodTenantLabel: tenant,
-	}).String()
-
-	pods, err := r.kube.CoreV1().Pods("").List(ctx, metav1.ListOptions{
-		LabelSelector: selector,
-	})
+	namespaces, err := r.kube.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("list Namespaces for tenant %q: %w", tenant, err)
+	}
+	byName := make(map[string]*corev1.Namespace, len(namespaces.Items))
+	for i := range namespaces.Items {
+		namespace := &namespaces.Items[i]
+		byName[namespace.Name] = namespace
+	}
+	pods, err := r.kube.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("list pods for tenant %q: %w", tenant, err)
 	}
@@ -43,6 +45,13 @@ func (r *kubePodReader) ActiveTenantPodNodes(ctx context.Context, tenant string)
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		if pod.Spec.NodeName == "" || podTerminal(pod) {
+			continue
+		}
+		owner, err := tenantmeta.TenantForPod(pod, byName[pod.Namespace])
+		if err != nil {
+			return nil, err
+		}
+		if owner != tenant {
 			continue
 		}
 		nodes[pod.Spec.NodeName] = struct{}{}

@@ -17,6 +17,7 @@ func (m *Manager) LocalServicePods() []servicepolicy.LocalPod {
 		pods = append(pods, servicepolicy.LocalPod{
 			IP:      ip,
 			IfIndex: state.pod.HostVethIfIndex,
+			IfName:  state.pod.HostVethName,
 			UID:     types.UID(state.pod.PodUID),
 		})
 	}

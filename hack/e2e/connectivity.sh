@@ -181,6 +181,11 @@ expect_ping_deny() {
         fail "$label: traffic was allowed"
     fi
 
+    if ! [[ "$output" =~ 2\ packets\ transmitted,\ 0\ (packets\ )?received ]]; then
+        printf '%s\n' "$output" >&2
+        fail "$label: ping did not report two unanswered probes"
+    fi
+
     pass "$label"
 }
 
@@ -204,20 +209,25 @@ expect_exec_allow() {
     fail "$label"
 }
 
-expect_exec_deny() {
+expect_dns_timeout() {
     local label="$1"
     local pod="$2"
+    local server="$3"
     local output
 
-    shift 2
-
     if output="$(
-        k exec "$pod" -- "$@" \
+        k exec "$pod" -- nslookup -timeout=3 -retry=1 kubernetes.default.svc.cluster.local "$server" \
             2>&1
     )"; then
         printf '%s\n' "$output" >&2
 
         fail "$label: traffic was allowed"
+    fi
+
+    if [[ "$output" != *"connection timed out; no servers could be reached"* ||
+          "$output" == *"nslookup:"* ]]; then
+        printf '%s\n' "$output" >&2
+        fail "$label: nslookup did not report a DNS timeout"
     fi
 
     pass "$label"
@@ -416,18 +426,14 @@ DNS_POD_IP="$(
     fail \
         "CoreDNS Pod IP is empty"
 
-expect_exec_deny \
+expect_dns_timeout \
     "$TENANT_A -> CoreDNS Pod IP" \
     "${A_PODS[0]}" \
-    timeout 5 nslookup \
-    kubernetes.default.svc.cluster.local \
     "$DNS_POD_IP"
 
-expect_exec_deny \
+expect_dns_timeout \
     "$TENANT_B -> CoreDNS Pod IP" \
     "${B_PODS[0]}" \
-    timeout 5 nslookup \
-    kubernetes.default.svc.cluster.local \
     "$DNS_POD_IP"
 
 log "Tenant-backed Service isolation"

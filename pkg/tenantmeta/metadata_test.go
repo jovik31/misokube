@@ -5,7 +5,33 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+func TestRegisteredNamespaceRequiresConsistentTenantBinding(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "tenant-namespace", Labels: map[string]string{PodTenantLabel: "other"},
+	}}
+	for _, test := range []struct {
+		name   string
+		labels map[string]string
+	}{
+		{name: "missing"},
+		{name: "different live tenant", labels: map[string]string{NamespaceTenantLabel: "other"}},
+		{name: "default identity", labels: map[string]string{NamespaceTenantLabel: DefaultTenant}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+				Name: pod.Namespace, Labels: test.labels, Annotations: map[string]string{VClusterAnnotation: "registered"},
+			}}
+			if tenant, err := TenantForPod(pod, namespace); err == nil || tenant != "" {
+				t.Fatalf("got tenant %q, err %v; want an invalid registration error", tenant, err)
+			}
+		})
+	}
+}
 
 func TestResolvePodTenant(t *testing.T) {
 	tests := []struct {

@@ -4,7 +4,14 @@
 // Keep this bit in sync with serviceConntrackMark in the NodeAgent guard.
 #define SERVICE_CONNTRACK_MARK (1U << 30)
 #define SERVICE_CONNTRACK_REPLY 1
+// Keep this packet mark in sync with podForwardMark in the NodeAgent guard.
+#define POD_FORWARD_MARK (1U << 29)
 #define DNS_BACKEND_MAX_ENTRIES 4096
+
+static __always_inline int is_tcp_or_udp(const struct iphdr *ip)
+{
+    return ip->protocol == IPPROTO_TCP || ip->protocol == IPPROTO_UDP;
+}
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -20,7 +27,7 @@ static __always_inline int is_dns_backend(__be32 ip)
 
 static __always_inline int is_dns_port(const struct iphdr *ip, __u16 port)
 {
-    return port == 53 && (ip->protocol == IPPROTO_TCP || ip->protocol == IPPROTO_UDP) &&
+    return port == 53 && is_tcp_or_udp(ip) &&
            !(bpf_ntohs(ip->frag_off) & 0x3fff);
 }
 
@@ -42,6 +49,39 @@ static __always_inline int same_service_tenant(const volatile char *a,
             return 1;
     }
     return 1;
+}
+
+struct direct_identity {
+    char tenant[64];
+    __u64 expires;
+};
+
+struct direct_identities {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 4096);
+    __type(key, __be32);
+    __uint(value_size, sizeof(struct direct_identity));
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __array(values, struct direct_identities);
+} tc_direct_ids SEC(".maps");
+
+static __always_inline int is_current_direct_pair(struct iphdr *ip,
+                                                  const volatile char *tenant)
+{
+    const __u32 zero = 0;
+    void *identities = bpf_map_lookup_elem(&tc_direct_ids, &zero);
+    if (!identities)
+        return 0;
+    const struct direct_identity *src = bpf_map_lookup_elem(identities, &ip->saddr);
+    const struct direct_identity *dst = bpf_map_lookup_elem(identities, &ip->daddr);
+    __u64 now = bpf_ktime_get_boot_ns();
+    return src && dst && now < src->expires && now < dst->expires &&
+           same_service_tenant(src->tenant, tenant) && same_service_tenant(dst->tenant, tenant);
 }
 
 static __always_inline int drop_service_traffic(struct pkt_stats *stats)
@@ -74,7 +114,7 @@ static __always_inline int is_authorized_service_reply(struct __sk_buff *skb,
                                                         struct iphdr *ip,
                                                         __u16 src_port, __u16 dst_port)
 {
-    if (ip->protocol != IPPROTO_TCP && ip->protocol != IPPROTO_UDP)
+    if (!is_tcp_or_udp(ip))
         return 0;
     if (!src_port || !dst_port || (bpf_ntohs(ip->frag_off) & 0x3fff))
         return 0;

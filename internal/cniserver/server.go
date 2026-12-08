@@ -33,9 +33,15 @@ type Server struct {
 	socketPath        string
 	nodeName          string
 	pods              corev1listers.PodLister
+	namespaces        corev1listers.NamespaceLister
 	nodes             corev1listers.NodeLister
 	podNetwork        podNetwork
 	defaultCNIVersion string
+}
+
+// SetNamespaceLister configures the authoritative binding lookup before Run.
+func (s *Server) SetNamespaceLister(namespaces corev1listers.NamespaceLister) {
+	s.namespaces = namespaces
 }
 
 // New creates a CNI server.

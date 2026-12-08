@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    printf '%s\n' 'Usage: production.sh render | bootstrap CONTEXT | apply CONTEXT' >&2
+    exit 2
+}
+
+mode=${1:-}
+case "$mode" in
+    render) [[ $# == 1 ]] || usage ;;
+    bootstrap|apply) [[ $# == 2 && -n "$2" ]] || usage ;;
+    *) usage ;;
+esac
+
+root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
+crd="$root/config/crd/bases/misokube.com_tenants.yaml"
+tenant_api="$root/tenant-api/tenant-api/deploy"
+
+if [[ "$mode" != render ]]; then
+    legacy_daemon=$(kubectl --context "$2" -n default get daemonset daemon --ignore-not-found \
+        -o 'jsonpath={.spec.template.spec.serviceAccountName}')
+    if [[ "$legacy_daemon" == daemon-service-account ]]; then
+        printf '%s\n' 'Migrate the existing MIsoKube installation in default before installing in misokube-system.' >&2
+        exit 1
+    fi
+fi
+
+bootstrap() {
+    local context=$1
+    kubectl --context "$context" apply -f "$root/config/production/namespace.yaml" -f "$crd"
+    kubectl --context "$context" wait --for=condition=Established crd/tenants.misokube.com --timeout=90s
+    kubectl --context "$context" apply -f "$tenant_api/default-tenant.yaml"
+}
+
+if [[ "$mode" == bootstrap ]]; then
+    bootstrap "$2"
+    exit 0
+fi
+
+for variable in MISOKUBE_DAEMON_IMAGE MISOKUBE_ORCHESTRATOR_IMAGE MISOKUBE_CNI_IMAGE MISOKUBE_TENANT_API_IMAGE; do
+    if ! [[ ${!variable:-} =~ ^[a-zA-Z0-9._:/-]+@sha256:[a-f0-9]{64}$ ]]; then
+        printf '%s must specify an image by SHA-256 digest\n' "$variable" >&2
+        exit 2
+    fi
+done
+
+export MISOKUBE_POD_CIDR VCLUSTER_HOST_API_IP VCLUSTER_EXTERNAL_HOST
+python3 - <<'PY'
+import ipaddress
+import os
+import re
+import sys
+
+external = os.environ.get("VCLUSTER_EXTERNAL_HOST", "")
+label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+if len(external) > 253 or not all(re.fullmatch(label, part) for part in external.split(".")):
+    sys.exit("VCLUSTER_EXTERNAL_HOST must be a DNS name or IPv4 address")
+
+try:
+    ipaddress.IPv4Network(os.environ.get("MISOKUBE_POD_CIDR", ""))
+except ValueError:
+    sys.exit("MISOKUBE_POD_CIDR must specify the cluster-wide IPv4 Pod CIDR")
+
+try:
+    host_api = ipaddress.IPv4Address(os.environ.get("VCLUSTER_HOST_API_IP", ""))
+    if host_api.is_loopback or host_api.is_link_local or host_api.is_multicast or host_api.is_unspecified:
+        raise ValueError
+except ValueError:
+    sys.exit("VCLUSTER_HOST_API_IP must specify the reachable IPv4 address of the host API")
+PY
+
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+
+cp "$root/config/production/namespace.yaml" "$stage/namespace.yaml"
+cp "$crd" "$stage/tenants.yaml"
+cp "$root/config/rbac/daemon/role.yaml" "$stage/daemon-rbac.yaml"
+cp "$root/config/rbac/orchestrator/role.yaml" "$stage/orchestrator-rbac.yaml"
+cp "$root/config/cluster/local_daemon.yaml" "$stage/runtime.yaml"
+cp "$tenant_api/rbac.yaml" "$stage/tenant-api-rbac.yaml"
+cp "$tenant_api/deployment.yaml" "$stage/tenant-api.yaml"
+cp "$tenant_api/service.yaml" "$stage/tenant-api-service.yaml"
+
+cat > "$stage/kustomization.yaml" <<EOF
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: misokube-system
+resources:
+  - namespace.yaml
+  - tenants.yaml
+  - daemon-rbac.yaml
+  - orchestrator-rbac.yaml
+  - runtime.yaml
+  - tenant-api-rbac.yaml
+  - tenant-api.yaml
+  - tenant-api-service.yaml
+images:
+  - name: joaoribeiro0406/misokube-daemon
+    newName: "${MISOKUBE_DAEMON_IMAGE%@*}"
+    digest: "${MISOKUBE_DAEMON_IMAGE##*@}"
+  - name: joaoribeiro0406/misokube-orchestrator
+    newName: "${MISOKUBE_ORCHESTRATOR_IMAGE%@*}"
+    digest: "${MISOKUBE_ORCHESTRATOR_IMAGE##*@}"
+  - name: joaoribeiro0406/misokube-cni
+    newName: "${MISOKUBE_CNI_IMAGE%@*}"
+    digest: "${MISOKUBE_CNI_IMAGE##*@}"
+  - name: tenant-api
+    newName: "${MISOKUBE_TENANT_API_IMAGE%@*}"
+    digest: "${MISOKUBE_TENANT_API_IMAGE##*@}"
+configMapGenerator:
+  - name: tenant-api-endpoints
+    literals:
+      - VCLUSTER_EXTERNAL_HOST=$VCLUSTER_EXTERNAL_HOST
+      - VCLUSTER_HOST_API_IP=$VCLUSTER_HOST_API_IP
+patches:
+  - patch: |
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: daemon
+      spec:
+        template:
+          spec:
+            containers:
+              - name: daemon
+                env:
+                  - name: CLUSTER_POD_CIDR
+                    value: "$MISOKUBE_POD_CIDR"
+  - patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: tenant-api
+      spec:
+        template:
+          spec:
+            containers:
+              - name: tenant-api
+                imagePullPolicy: IfNotPresent
+EOF
+
+# Keep cluster-scoped kinds that are unknown to older Kustomize versions out of
+# its namespace transformer.
+{
+    kubectl kustomize "$stage"
+    for manifest in "$root/config/admission/vcluster-namespace.yaml" \
+        "$root/config/admission/vcluster-services.yaml" "$tenant_api/default-tenant.yaml"; do
+        printf '%s\n' '---'
+        cat "$manifest"
+    done
+} > "$stage/rendered.yaml"
+if [[ "$mode" == render ]]; then
+    cat "$stage/rendered.yaml"
+else
+    bash "$root/hack/install/preflight.sh" "$2" "$MISOKUBE_POD_CIDR"
+    kubectl --context "$2" -n misokube-system get secret \
+        misokube-webhook-tls tenant-api-tls tenant-api-auth -o name >&2
+    bootstrap "$2"
+    kubectl --context "$2" apply -f "$stage/rendered.yaml"
+fi

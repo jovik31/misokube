@@ -2,35 +2,36 @@ package k8s
 
 import (
 	"context"
+	"fmt"
 
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 )
 
-func EnsureNamespace(
-	ctx context.Context,
-	client *kubernetes.Clientset,
-	name string,
-	tenant string,
-) error {
+const (
+	namespaceTenantLabel = "misokube.com/tenant"
+	vclusterAnnotation   = "misokube.com/vcluster"
+	podSecurityEnforce   = "pod-security.kubernetes.io/enforce"
+)
 
-	ns := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: name,
-			Labels: map[string]string{
-				"misokube.com/tenant": tenant,
-			},
-		},
+// CheckNamespace requires the platform operator's registration before provisioning.
+func CheckNamespace(ctx context.Context, client kubernetes.Interface, name, tenant string) error {
+	namespace, err := client.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return fmt.Errorf("namespace %q must be registered by a platform operator", name)
 	}
-
-	_, err := client.CoreV1().
-		Namespaces().
-		Create(ctx, ns, metav1.CreateOptions{})
-	if apierrors.IsAlreadyExists(err) {
-		return nil
+	if err != nil {
+		return err
 	}
-
-	return err
+	if namespace.DeletionTimestamp != nil {
+		return fmt.Errorf("namespace %q is terminating", name)
+	}
+	if namespace.Labels[namespaceTenantLabel] != tenant || namespace.Annotations[vclusterAnnotation] != tenant {
+		return fmt.Errorf("namespace %q must register tenant %q", name, tenant)
+	}
+	if level := namespace.Labels[podSecurityEnforce]; level != "baseline" && level != "restricted" {
+		return fmt.Errorf("namespace %q requires Baseline or Restricted Pod Security", name)
+	}
+	return nil
 }

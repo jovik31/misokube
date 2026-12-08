@@ -136,6 +136,21 @@ func (n *Linux) FindPodVeth(podIP netip.Addr) (Veth, error) {
 	}, nil
 }
 
+// DisablePodVeth revokes a recovered veth without releasing or deleting it.
+func (n *Linux) DisablePodVeth(veth Veth) error {
+	link, err := linkByName(veth.HostName)
+	if errors.As(err, new(netlink.LinkNotFoundError)) || errors.Is(err, syscall.ENODEV) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if link.Type() != "veth" || link.Attrs().Index != veth.HostIfIndex {
+		return fmt.Errorf("Pod veth %q changed since discovery", veth.HostName)
+	}
+	return netlink.LinkSetDown(link)
+}
+
 func isLocalPodHostRoute(
 	route netlink.Route,
 	podIP netip.Addr,

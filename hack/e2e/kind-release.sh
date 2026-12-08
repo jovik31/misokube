@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+if [[ $# != 1 || -z "$1" ]]; then
+    printf '%s\n' 'Usage: kind-release.sh NEW_ARTIFACT_DIRECTORY' >&2
+    exit 2
+fi
+
+mkdir -- "$1"
+artifacts=$(cd -- "$1" && pwd)
+cd -- "$(dirname -- "$0")/../.."
+workspace=$(mktemp -d)
+cluster="misokube-release-$(openssl rand -hex 4)"
+context="kind-$cluster"
+platform=misokube-system
+export KUBECONFIG="$workspace/host.kubeconfig"
+export PYTHONDONTWRITEBYTECODE=1
+
+k() { kubectl --context "$context" "$@"; }
+cleanup() {
+    local failed=0
+    kind delete cluster --name "$cluster" --kubeconfig "$KUBECONFIG" || failed=1
+    rm -rf -- "$workspace"
+    return "$failed"
+}
+trap cleanup EXIT
+
+kind create cluster --config config/cluster/kind_cluster_release.yaml --name "$cluster" --kubeconfig "$KUBECONFIG"
+k get nodes -o wide > "$artifacts/nodes-before-cni.txt"
+k -n kube-system get pods -l k8s-app=kube-dns -o wide > "$artifacts/dns-before-cni.txt"
+for node in $(kind get nodes --name "$cluster"); do
+    docker exec "$node" sh -ec 'test ! -x /opt/cni/bin/tenantcni; test -z "$(find /etc/cni/net.d -maxdepth 1 -type f -print 2>/dev/null)"'
+done
+bash hack/e2e/kind-release-registry.sh "$cluster"
+
+export MISOKUBE_POD_CIDR=10.244.0.0/16
+api_ipv4=$(k -n default get endpointslice -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[0].endpoints[0].addresses[0]}')
+external_ipv4=$(k get node "$cluster-worker" -o 'jsonpath={.status.addresses[?(@.type=="InternalIP")].address}')
+bash hack/install/preflight.sh "$context" "$MISOKUBE_POD_CIDR"
+
+for image in daemon orchestrator cni tenant-api; do
+    tag="localhost:5005/misokube/$image:$cluster"
+    if [[ "$image" == tenant-api ]]; then
+        docker build -f tenant-api/tenant-api/deploy/Dockerfile -t "$tag" tenant-api/tenant-api > "$artifacts/$image-build.txt" 2>&1
+    else
+        docker build --build-arg "BINARY=$image" -t "$tag" . > "$artifacts/$image-build.txt" 2>&1
+    fi
+    docker push "$tag" > "$artifacts/$image-push.txt" 2>&1
+    docker image inspect "$tag" --format '{{range .RepoDigests}}{{println .}}{{end}}' |
+        awk -v image="localhost:5005/misokube/$image@sha256:" 'index($0, image) == 1' > "$artifacts/$image.ref"
+    test "$(wc -l < "$artifacts/$image.ref")" -eq 1
+done
+
+make bootstrap-production PRODUCTION_CONTEXT="$context"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc -days 2 -subj '/CN=MisoKube release rehearsal CA' \
+    -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+    -keyout "$workspace/ca.key" -out "$workspace/ca.crt"
+for name in misokube-webhook tenant-api; do
+    dns="$name.$platform.svc"
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc -subj "/CN=$dns" \
+        -keyout "$workspace/$name.key" -out "$workspace/$name.csr"
+    printf 'subjectAltName=DNS:%s,DNS:%s.cluster.local\nextendedKeyUsage=serverAuth\n' "$dns" "$dns" > "$workspace/$name.ext"
+    openssl x509 -req -in "$workspace/$name.csr" -CA "$workspace/ca.crt" -CAkey "$workspace/ca.key" \
+        -days 1 -extfile "$workspace/$name.ext" -out "$workspace/$name.crt"
+done
+k -n "$platform" create secret generic misokube-webhook-tls --from-file=ca.crt="$workspace/ca.crt" \
+    --from-file=tls.crt="$workspace/misokube-webhook.crt" --from-file=tls.key="$workspace/misokube-webhook.key"
+k -n "$platform" create secret tls tenant-api-tls --cert="$workspace/tenant-api.crt" --key="$workspace/tenant-api.key"
+printf '%s' "$(openssl rand -hex 32)" > "$workspace/token"
+k -n "$platform" create secret generic tenant-api-auth --from-file=token="$workspace/token"
+
+bash hack/install/package-chart.sh "$artifacts"
+charts=("$artifacts"/misokube-*.tgz)
+test "${#charts[@]}" -eq 1
+helm --kube-context "$context" upgrade --install misokube "${charts[0]}" --namespace "$platform" --skip-crds --wait --timeout 5m \
+    --set-string images.daemon="$(cat "$artifacts/daemon.ref")" --set-string images.orchestrator="$(cat "$artifacts/orchestrator.ref")" \
+    --set-string images.cni="$(cat "$artifacts/cni.ref")" --set-string images.tenantAPI="$(cat "$artifacts/tenant-api.ref")" \
+    --set-string network.podCIDR="$MISOKUBE_POD_CIDR" --set-string network.hostAPIIPv4="$api_ipv4" \
+    --set-string network.vclusterExternalHost="$external_ipv4"
+
+bash hack/e2e/kind-storage-api.sh "$context"
+k apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.8.0/components.yaml
+k -n kube-system patch deployment metrics-server --type=json -p '[{"op":"add","path":"/spec/template/spec/hostNetwork","value":true},{"op":"replace","path":"/spec/template/spec/containers/0/args","value":["--cert-dir=/tmp","--secure-port=4443","--kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname","--kubelet-use-node-status-port","--metric-resolution=15s","--kubelet-insecure-tls"]},{"op":"replace","path":"/spec/template/spec/containers/0/ports/0/containerPort","value":4443}]'
+k -n kube-system rollout status deployment/metrics-server --timeout=180s
+bash hack/install/verify-production.sh "$context"
+bash hack/e2e/kind-release-provision.sh "$context" "$platform" "$workspace/ca.crt" "$workspace/token" "$workspace/tenants" release-a release-b release-c
+helm --kube-context "$context" --namespace misokube-release-a list --output json > "$artifacts/vcluster-release.json"
+python3 hack/e2e/vcluster-scale.py --context "$context" --platform-namespace "$platform" --replicas-per-worker 1 \
+    --tenant "release-a=$workspace/tenants/release-a.kubeconfig" --tenant "release-b=$workspace/tenants/release-b.kubeconfig" \
+    --tenant "release-c=$workspace/tenants/release-c.kubeconfig" --artifacts "$artifacts/traffic"
+python3 hack/e2e/vcluster-service.py --context "$context" --platform-namespace "$platform" --lifecycle --cases D1 D5 L2 \
+    --blue-vcluster release-a --red-vcluster release-b --blue-kubeconfig "$workspace/tenants/release-a.kubeconfig" \
+    --red-kubeconfig "$workspace/tenants/release-b.kubeconfig" --artifacts "$artifacts/partition"
+for mode in graceful abrupt; do
+    python3 hack/e2e/kind-worker-lifecycle.py --context "$context" --platform-namespace "$platform" --mode "$mode" \
+        --tenant "release-a=$workspace/tenants/release-a.kubeconfig" --tenant "release-b=$workspace/tenants/release-b.kubeconfig" \
+        --tenant "release-c=$workspace/tenants/release-c.kubeconfig" --artifacts "$artifacts/worker-$mode"
+done
+bash hack/e2e/kind-vcluster-restore.sh "$context" release-c "$workspace/tenants/release-c.kubeconfig" > "$artifacts/restore.log" 2>&1
+kubectl --context "$context" -n "$platform" logs -l app=daemon --prefix --tail=-1 \
+    | awk '/Kubernetes API usage/' > "$artifacts/node-api-usage.log"
+git rev-parse HEAD > "$artifacts/source-commit"
+if [[ -n $(git status --porcelain) ]]; then
+    printf '%s\n' 'working tree contains local changes' > "$artifacts/source-state"
+fi
+(
+    cd -- "$artifacts"
+    sha256sum ./*.tgz ./*.ref > SHA256SUMS
+)

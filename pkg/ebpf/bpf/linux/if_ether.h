@@ -9,6 +9,7 @@
 
 /* EtherType values we care about */
 #define ETH_P_IP  0x0800 /* Internet Protocol packet */
+#define ETH_P_ARP 0x0806 /* Address Resolution packet */
 
 struct ethhdr {
 	unsigned char h_dest[ETH_ALEN];   /* destination eth addr */

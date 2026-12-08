@@ -24,6 +24,7 @@ type Request struct {
 
 // Allocation is one live node-local IP allocation.
 type Allocation struct {
+	retired  bool
 	IP       netip.Addr
 	Owner    Owner
 	PodUID   string

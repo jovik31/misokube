@@ -22,6 +22,7 @@ type allocationRecord struct {
 	IfName      string `json:"if_name"`
 	PodUID      string `json:"pod_uid"`
 	TenantID    string `json:"tenant_id"`
+	Retired     bool   `json:"retired,omitempty"`
 }
 
 type repository struct {
@@ -132,6 +133,7 @@ func encodeAllocation(allocation Allocation) ([]byte, error) {
 		IfName:      allocation.Owner.IfName,
 		PodUID:      allocation.PodUID,
 		TenantID:    allocation.TenantID,
+		Retired:     allocation.retired,
 	}
 	value, err := json.Marshal(record)
 	if err != nil {
@@ -163,6 +165,7 @@ func decodeAllocation(addr netip.Addr, value []byte) (Allocation, error) {
 		},
 		PodUID:   record.PodUID,
 		TenantID: record.TenantID,
+		retired:  record.Retired,
 	}
 	if err := allocation.validate(); err != nil {
 		return Allocation{}, err

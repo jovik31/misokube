@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"sort"
 	"sync"
+	"time"
 
 	"github/misokube/pkg/store"
 )
@@ -39,6 +40,13 @@ type Manager struct {
 
 	restored bool
 	byOwner  map[Owner]Allocation
+	retired  map[netip.Addr]retiredAddress
+}
+
+type retiredAddress struct {
+	uid       string
+	retiredAt time.Time
+	safeSince time.Time
 }
 
 // New creates a node-local IPAM manager.
@@ -54,6 +62,7 @@ func New(a allocator, s storage) (*Manager, error) {
 		allocator: a,
 		repo:      newRepository(s),
 		byOwner:   make(map[Owner]Allocation),
+		retired:   make(map[netip.Addr]retiredAddress),
 	}, nil
 }
 
@@ -116,6 +125,31 @@ func (m *Manager) Allocate(ctx context.Context, req Request) (Allocation, error)
 	return allocation, nil
 }
 
+// RebindTenant updates an existing attachment without releasing its address.
+func (m *Manager) RebindTenant(ctx context.Context, owner Owner, podUID, tenant string) error {
+	if err := (Request{Owner: owner, PodUID: podUID, TenantID: tenant}).validate(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.restored {
+		return ErrNotRestored
+	}
+	allocation, ok := m.byOwner[owner]
+	if !ok || allocation.PodUID != podUID {
+		return ErrOwnerConflict
+	}
+	if allocation.TenantID == tenant {
+		return nil
+	}
+	allocation.TenantID = tenant
+	if err := m.repo.put(ctx, allocation); err != nil {
+		return err
+	}
+	m.byOwner[owner] = allocation
+	return nil
+}
+
 // Release gives an address back. Release is idempotent for an unknown owner.
 // The caller must remove the pod network and datapath state before it calls
 // Release.
@@ -139,25 +173,90 @@ func (m *Manager) Release(ctx context.Context, owner Owner) error {
 		return nil
 	}
 
+	if err := m.free(ctx, allocation.IP); err != nil {
+		return err
+	}
+	delete(m.byOwner, owner)
+	return nil
+}
+
+// Retire removes an attachment while keeping its address reserved on disk.
+// Callers remove the route, interface and conntrack state first.
+func (m *Manager) Retire(ctx context.Context, owner Owner) error {
+	if err := owner.validate(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.restored {
+		return ErrNotRestored
+	}
+	allocation, ok := m.byOwner[owner]
+	if !ok {
+		return nil
+	}
+	allocation.retired = true
+	if err := m.repo.put(ctx, allocation); err != nil {
+		return fmt.Errorf("retire address %s: %w", allocation.IP, err)
+	}
+	delete(m.byOwner, owner)
+	m.retired[allocation.IP] = retiredAddress{uid: allocation.PodUID, retiredAt: time.Now()}
+	return nil
+}
+
+// ReapRetired releases addresses only after an authoritative Pod read that
+// began after retirement proved the old UID gone or terminating, followed by
+// a full policy lifetime. On restart the observation and wait are repeated.
+func (m *Manager) ReapRetired(ctx context.Context, readStarted time.Time, liveUIDs map[string]bool, delay time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	for ip, retired := range m.retired {
+		if !readStarted.After(retired.retiredAt) {
+			continue
+		}
+		if liveUIDs[retired.uid] {
+			retired.safeSince = time.Time{}
+			m.retired[ip] = retired
+			continue
+		}
+		if retired.safeSince.IsZero() {
+			retired.safeSince = now
+			m.retired[ip] = retired
+			continue
+		}
+		if now.Sub(retired.safeSince) >= delay {
+			if err := m.free(ctx, ip); err != nil {
+				return err
+			}
+			delete(m.retired, ip)
+		}
+	}
+	return nil
+}
+
+func (m *Manager) free(ctx context.Context, ip netip.Addr) error {
 	// Free the in-memory address first. The manager lock prevents another ADD
 	// from using it until the durable delete completes. If the delete fails, put
 	// the address back into the allocator.
-	if err := m.allocator.Release(allocation.IP); err != nil {
-		return fmt.Errorf("release address %s: %w", allocation.IP, err)
+	if err := m.allocator.Release(ip); err != nil {
+		return fmt.Errorf("release address %s: %w", ip, err)
 	}
 
-	if err := m.repo.delete(ctx, allocation.IP); err != nil {
-		rollbackErr := m.allocator.AllocateSpecific(allocation.IP)
+	if err := m.repo.delete(ctx, ip); err != nil {
+		rollbackErr := m.allocator.AllocateSpecific(ip)
 		if rollbackErr != nil {
 			return errors.Join(
-				fmt.Errorf("delete allocation %s: %w", allocation.IP, err),
-				fmt.Errorf("rollback release %s: %w", allocation.IP, rollbackErr),
+				fmt.Errorf("delete allocation %s: %w", ip, err),
+				fmt.Errorf("rollback release %s: %w", ip, rollbackErr),
 			)
 		}
-		return fmt.Errorf("delete allocation %s: %w", allocation.IP, err)
+		return fmt.Errorf("delete allocation %s: %w", ip, err)
 	}
 
-	delete(m.byOwner, owner)
 	return nil
 }
 

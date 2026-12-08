@@ -17,6 +17,7 @@ const (
 )
 
 type config struct {
+	checkReady bool
 	kubeconfig string
 	nodeName   string
 
@@ -84,6 +85,7 @@ func parseConfig() config {
 		"shared informer resync period; 0 disables periodic resync",
 	)
 
+	flag.BoolVar(&cfg.checkReady, "check-ready", false, "check the CNI request socket and exit")
 	flag.Parse()
 	return cfg
 }

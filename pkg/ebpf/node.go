@@ -2,6 +2,7 @@ package ebpf
 
 import (
 	"fmt"
+	"net/netip"
 	"strings"
 	"sync"
 
@@ -10,8 +11,7 @@ import (
 
 // NodeProgram is the MIsoKube TC program attached to a node-level interface.
 //
-// The node program has no tenant identity.
-// Pod programs enforce tenant isolation.
+// The service-aware node program rechecks tenant identity on VXLAN ingress.
 type NodeProgram struct {
 	closeOnce sync.Once
 	closeErr  error
@@ -42,6 +42,11 @@ func AttachServiceNodeProgram(ifName string) (*NodeProgram, error) {
 	})
 }
 
+// ReplacePeerVTEPs updates the registered worker identities used on VXLAN ingress.
+func (p *NodeProgram) ReplacePeerVTEPs(peers map[netip.Addr][6]byte) error {
+	return p.handle.ReplacePeerVTEPs(peers)
+}
+
 // Close detaches the node TC program and releases its eBPF resources.
 //
 // It is safe to call Close more than once.
@@ -61,6 +66,7 @@ func (p *NodeProgram) Close() error {
 
 type nodeProgramHandle interface {
 	Close() error
+	ReplacePeerVTEPs(map[netip.Addr][6]byte) error
 }
 
 type nodeProgramAttacher func(

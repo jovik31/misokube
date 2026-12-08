@@ -6,13 +6,11 @@ metadata:
   labels:
     app: tenant-api
 spec:
-  type: NodePort
-  externalTrafficPolicy: Local
+  type: ClusterIP
   selector:
     app: tenant-api
   ports:
     - port: 8080
       targetPort: 8080
-      nodePort: 30080
       protocol: TCP
-      name: http
+      name: https

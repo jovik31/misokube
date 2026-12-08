@@ -27,9 +27,9 @@ func TestCompileDNSSeparatesSharedDNSFromAPIBootstrap(t *testing.T) {
 				{IfIndex: 13, IP: netip.MustParseAddr("10.244.1.7")},
 			}, Backends: []Backend{
 				{VIP: netip.MustParseAddr("10.96.0.10"), Protocol: corev1.ProtocolTCP, Port: 53,
-					IP: netip.MustParseAddr("10.244.0.10"), TargetPort: 53},
+					IP: netip.MustParseAddr("10.244.0.10"), TargetPort: 53, PodUID: "dns-remote"},
 				{VIP: netip.MustParseAddr("10.96.0.10"), Protocol: corev1.ProtocolUDP, Port: 53,
-					IP: netip.MustParseAddr("10.244.0.10"), TargetPort: 53},
+					IP: netip.MustParseAddr("10.244.0.10"), TargetPort: 53, PodUID: "dns-remote"},
 			}},
 			{Tenant: "kube-system/coredns-to-apiserver",
 				Sources: []Source{{IfIndex: 12, IP: netip.MustParseAddr("10.244.1.8")}},
@@ -75,6 +75,35 @@ func TestCompileDNSRejectsUnverifiedInfrastructure(t *testing.T) {
 				t.Fatalf("CompileDNS() = %+v, want no DNS identities or grants", got)
 			}
 		})
+	}
+}
+
+func TestVClusterHostDNSRequiresNamespaceOptIn(t *testing.T) {
+	f := newDNSFixture()
+	f.namespaces[0].Annotations = map[string]string{tenantmeta.VClusterAnnotation: "blue"}
+	source := Source{IfIndex: f.locals[0].IfIndex, IP: f.locals[0].IP}
+	hasSource := func(dns DNSPolicy) bool {
+		for _, grant := range dns.Policies {
+			if grant.Tenant == "kube-system/kube-dns" {
+				for _, client := range grant.Sources {
+					if client == source {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	if hasSource(f.compileDNS()) {
+		t.Fatal("vCluster workload received shared DNS without opt-in")
+	}
+	f.namespaces[0].Annotations[tenantmeta.AllowHostDNSAnnotation] = "true"
+	if !hasSource(f.compileDNS()) {
+		t.Fatal("administrator opt-in did not enable shared DNS")
+	}
+	delete(f.namespaces[0].Labels, namespaceTenantLabel)
+	if hasSource(f.compileDNS()) {
+		t.Fatal("a vCluster with a missing tenant binding fell back to legacy DNS")
 	}
 }
 

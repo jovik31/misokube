@@ -9,6 +9,7 @@ import uuid
 from textwrap import indent
 
 ECHO = '''
+import os
 import socket
 import threading
 
@@ -17,7 +18,8 @@ def udp_echo():
         server.bind(("0.0.0.0", 18080))
         while True:
             message, peer = server.recvfrom(256)
-            print(message.decode(), flush=True)
+            # TCP and UDP share stdout. Keep each token and newline in one write.
+            os.write(1, message + b"\\n")
             server.sendto(message, peer)
 
 threading.Thread(target=udp_echo, daemon=True).start()
@@ -26,7 +28,7 @@ with socket.create_server(("0.0.0.0", 18080)) as server:
         connection, peer = server.accept()
         with connection:
             message = connection.recv(256)
-            print(message.decode(), flush=True)
+            os.write(1, message + b"\\n")
             connection.sendall(message)
 '''
 
@@ -59,7 +61,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
             held = None
 '''
 
-VIP_REUSE_ECHO = f'''
+HELD_REPLY_ECHO = f'''
 from pathlib import Path
 import socket
 import threading
@@ -76,6 +78,7 @@ def tcp_echo(connection):
             print(message.decode(), flush=True)
             connection.sendall(message)
             return
+        connection.sendall(message)
         print(f"held {{message.decode()}}", flush=True)
         release = Path("/tmp/misokube-udp-release")
         deadline = time.monotonic() + 24
@@ -110,11 +113,23 @@ import sys
 protocol, ip, port, token, *options = sys.argv[1:]
 timeout = float(options[0]) if options else 2
 address = (ip, int(port))
+timeout_result = "no reply"
 try:
     if protocol == "TCP":
         with socket.create_connection(address, timeout=timeout) as sock:
-            sock.sendall(token.encode())
-            reply, peer = sock.recv(256), sock.getpeername()
+            if not token.startswith("hold:"):
+                timeout_result = "connected without reply"
+            message = token.encode()
+            sock.sendall(message)
+            with sock.makefile("rb") as stream:
+                if token.startswith("hold:"):
+                    try:
+                        if stream.read(len(message)) != message:
+                            raise RuntimeError("TCP connection did not echo before holding the reply")
+                    except TimeoutError as error:
+                        raise RuntimeError("TCP connection did not echo before holding the reply") from error
+                reply = stream.read(len(message))
+            peer = sock.getpeername()
     else:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.settimeout(timeout)
@@ -122,7 +137,7 @@ try:
             reply, peer = sock.recvfrom(256)
     print(f"{peer[0]}:{peer[1]} {reply.decode()}")
 except TimeoutError:
-    print("no reply")
+    print(timeout_result)
 '''
 
 TENANT_LABEL = "misokube.com/tenant"
@@ -137,7 +152,7 @@ def main():
     parser.add_argument("--namespace-prefix", default="misokube-service-e2e")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--reply-revocation", action="store_true",
-                       help="hold UDP replies across withdrawal of a test namespace grant")
+                       help="hold TCP and UDP replies across withdrawal of a test namespace grant")
     modes.add_argument("--vip-reuse", action="store_true",
                        help="check old and new flows when test Services reuse a ClusterIP")
     args = parser.parse_args()
@@ -145,6 +160,8 @@ def main():
     prefix = args.namespace_prefix + ("-revocation" if args.reply_revocation else "")
     if args.vip_reuse:
         prefix = f"{prefix}-reuse-{run_id[:6]}"
+    elif args.reply_revocation:
+        prefix = f"{prefix}-{run_id[:6]}"
     apps = f"{prefix}-apps"
     same = f"{prefix}-tenant-a"
     other = f"{prefix}-tenant-b"
@@ -182,7 +199,7 @@ def main():
             print(f"{namespace} resolved {name} via cluster DNS to {address}", flush=True)
             return address
 
-    def check_reply_revocation(backend, vip, pod_ip):
+    def check_reply_revocation(backend, vip, pod_ip, protocol):
         def backend_logs():
             return kube("-n", apps, "logs", backend, timeout=4).splitlines()
 
@@ -196,22 +213,22 @@ def main():
         def probe(address, port, allowed, deadline):
             while time.monotonic() < deadline:
                 token = f"{run_id}-{uuid.uuid4().hex[:10]}"
-                reply = kube(*client_command(same, "UDP", address, port, token, 0.75), timeout=4).strip()
+                reply = kube(*client_command(same, protocol, address, port, token, 0.75), timeout=4).strip()
                 expected = f"{address}:{port} {token}" if allowed else "no reply"
                 if reply == expected and (token in backend_logs()) == allowed:
                     return
                 time.sleep(0.2)
             state = "reachable" if allowed else "denied"
-            raise RuntimeError(f"{backend} UDP {address}:{port} did not become {state}")
+            raise RuntimeError(f"{backend} {protocol} {address}:{port} did not become {state}")
 
         probe(vip, 8080, True, time.monotonic() + 10)
         for revoke in (False, True):
             phase = "withdrawn" if revoke else "active"
-            token = f"hold:{run_id}-{backend}-{phase}"
+            token = f"hold:{run_id}-{backend}-{protocol}-{phase}"
             # Release well before the 20-second receive timeout and the kind UDP conntrack timeout.
             release_deadline = time.monotonic() + 15
             with subprocess.Popen(
-                [*contexts, *client_command(same, "UDP", vip, 8080, token, 20)],
+                [*contexts, *client_command(same, protocol, vip, 8080, token, 20)],
                 text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             ) as client:
                 try:
@@ -219,19 +236,19 @@ def main():
                     if revoke:
                         kube("label", "namespace", same, f"{TENANT_LABEL}-", timeout=4)
                         probe(vip, 8080, False, release_deadline)
-                        print(f"{backend} fresh UDP Service request denied after grant withdrawal", flush=True)
+                        print(f"{backend} fresh {protocol} Service request denied after grant withdrawal", flush=True)
                     if time.monotonic() >= release_deadline or client.poll() is not None:
-                        raise RuntimeError(f"{backend} held UDP reply missed its release window")
+                        raise RuntimeError(f"{backend} held {protocol} reply missed its release window")
                     kube("-n", apps, "exec", backend, "--", "python", "-c", RELEASE, token, timeout=4)
                     wait_for_log(f"released {token}", release_deadline)
                     if revoke and time.monotonic() >= release_deadline:
-                        raise RuntimeError(f"{backend} could not confirm the UDP release in time")
+                        raise RuntimeError(f"{backend} could not confirm the {protocol} release in time")
                     reply, error = client.communicate(timeout=22)
                     expected = "no reply" if revoke else f"{vip}:8080 {token}"
                     if client.returncode or reply.strip() != expected:
-                        raise RuntimeError(f"{backend} held UDP reply with grant {phase}: {(error or reply).strip()!r}, "
+                        raise RuntimeError(f"{backend} held {protocol} reply with grant {phase}: {(error or reply).strip()!r}, "
                                            f"want {expected!r}")
-                    print(f"{backend} held UDP reply with grant {phase}: {reply.strip()}", flush=True)
+                    print(f"{backend} held {protocol} reply with grant {phase}: {reply.strip()}", flush=True)
                     if revoke:
                         probe(pod_ip, 18080, True, time.monotonic() + 5)
                 finally:
@@ -334,9 +351,7 @@ def main():
     fixtures = []
     namespaces = [(apps, "tenant-a"), (same, "tenant-a")]
     service_groups = [(apps, "tenant-a", same, other)]
-    program = HELD_ECHO if args.reply_revocation else ECHO
-    if args.vip_reuse:
-        program = VIP_REUSE_ECHO
+    program = HELD_REPLY_ECHO if args.reply_revocation or args.vip_reuse else ECHO
     pods = [("client", same, "tenant-a", workers[0], "import time; time.sleep(3600)")]
     if not args.reply_revocation:
         namespaces.append((other, "tenant-b"))
@@ -347,7 +362,7 @@ def main():
             pods.append((backend, namespace, tenant, node, program))
     for name, tenant in namespaces:
         labels = {TENANT_LABEL: tenant}
-        if args.vip_reuse:
+        if args.reply_revocation or args.vip_reuse:
             labels[E2E_RUN_LABEL] = run_id
         fixtures.append({"apiVersion": "v1", "kind": "Namespace",
                          "metadata": {"name": name, "labels": labels}})
@@ -387,12 +402,11 @@ def main():
                  "--ignore-not-found=true", "--wait=false", timeout=15)
         return
 
-    protocols = ("UDP",) if args.reply_revocation else PROTOCOLS
     for namespace, _, _, _ in service_groups:
         for backend in BACKENDS:
             spec = {"selector": {"app": backend}, "ports": [
                 {"name": proto.lower(), "protocol": proto, "port": 8080, "targetPort": 18080}
-                for proto in protocols
+                for proto in PROTOCOLS
             ]}
             fixtures.append({
                 "apiVersion": "v1", "kind": "Service", "metadata": {"namespace": namespace, "name": backend},
@@ -404,8 +418,6 @@ def main():
                     "metadata": {"namespace": namespace, "name": f"{backend}-headless"},
                     "spec": {**spec, "clusterIP": "None"},
                 })
-    start_fixtures("apply")
-
     def check_backend(backend_namespace, owner, outsider, backend):
         pod_ip = get("pod", backend, "-n", backend_namespace)["status"]["podIP"]
         vip = get("service", backend, "-n", backend_namespace)["spec"]["clusterIP"]
@@ -421,7 +433,8 @@ def main():
             raise RuntimeError(f"{backend}.{backend_namespace} has no unique ready Service backend")
 
         if args.reply_revocation:
-            check_reply_revocation(backend, vip, pod_ip)
+            for protocol in PROTOCOLS:
+                check_reply_revocation(backend, vip, pod_ip, protocol)
             return
 
         target = f"{backend}.{backend_namespace}"
@@ -451,9 +464,15 @@ def main():
                 else:
                     raise RuntimeError(f"unexpected result for {namespace} -> {target} {label} {protocol}")
 
-    for namespace, _, owner, outsider in service_groups:
-        for backend in BACKENDS:
-            check_backend(namespace, owner, outsider, backend)
+    try:
+        start_fixtures("create" if args.reply_revocation else "apply")
+        for namespace, _, owner, outsider in service_groups:
+            for backend in BACKENDS:
+                check_backend(namespace, owner, outsider, backend)
+    finally:
+        if args.reply_revocation:
+            kube("delete", "namespace", "-l", f"{E2E_RUN_LABEL}={run_id}",
+                 "--ignore-not-found=true", "--wait=false", timeout=15)
 
     if args.reply_revocation:
         return
@@ -478,9 +497,11 @@ def main():
                     raise RuntimeError(f"{protocol} query returned {result!r}, want {vip!r}")
                 for backend in dns_backends:
                     direct = subprocess.run([*contexts, *commands, f"@{backend}", *query],
-                                            capture_output=True, text=True)
-                    if direct.returncode == 0:
-                        raise RuntimeError(f"{protocol} DNS query reached CoreDNS Pod {backend} directly")
+                                            capture_output=True, text=True, timeout=12)
+                    output = (direct.stdout + direct.stderr).strip()
+                    if direct.returncode != 9 or "timed out" not in output.lower():
+                        raise RuntimeError(f"{protocol} direct query to CoreDNS Pod {backend}: "
+                                           f"expected a DNS timeout, got exit {direct.returncode} and {output!r}")
                 print(f"{namespace} on {node} could not query CoreDNS Pods directly over {protocol}", flush=True)
 
 

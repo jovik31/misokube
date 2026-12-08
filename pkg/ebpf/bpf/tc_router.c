@@ -76,6 +76,9 @@ static __always_inline int redirect_local_peer(struct __sk_buff *skb, __u32 dst_
 
 static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 direction)
 {
+#ifdef MISOKUBE_SERVICE_REPLIES
+    skb->mark &= ~POD_FORWARD_MARK;
+#endif
     void *data     = (void *)(long)skb->data;
     void *data_end = (void *)(long)skb->data_end;
 
@@ -84,9 +87,14 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
     if ((void *)(eth + 1) > data_end)
         return TC_ACT_OK;
 
-    // Only handle IPv4
+    // Managed veths carry IPv4 and its ARP adjacency traffic.
+#ifdef MISOKUBE_SERVICE_REPLIES
+    if (eth->h_proto != bpf_htons(ETH_P_IP))
+        return eth->h_proto == bpf_htons(ETH_P_ARP) ? TC_ACT_OK : TC_ACT_SHOT;
+#else
     if (eth->h_proto != bpf_htons(ETH_P_IP))
         return TC_ACT_OK;
+#endif
 
     // Parse IP header
     struct iphdr *iph = (void *)(eth + 1);
@@ -121,11 +129,15 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
     struct veth_tenant *dst_info = bpf_map_lookup_elem(&tc_podIDs, &iph->daddr);
 
 #ifdef MISOKUBE_SERVICE_REPLIES
+    // Managed veths may only originate their assigned IPv4 address. In
+    // particular, they cannot impersonate a worker's reserved VXLAN address.
+    struct veth_tenant *src_info = bpf_map_lookup_elem(&tc_podIDs, &iph->saddr);
+    if (!src_info || src_info->veth_ifindex != skb->ifindex)
+        return drop_service_traffic(stats);
+
     // Local Service replies go through the client's conntrack entry. Require
     // the assigned source address to have arrived on its own host-side veth.
-    struct veth_tenant *src_info = bpf_map_lookup_elem(&tc_podIDs, &iph->saddr);
     if (dst_info && dst_info->veth_ifindex != (__u32)-1 &&
-        src_info && src_info->veth_ifindex == skb->ifindex &&
         l4_valid && is_authorized_service_reply(skb, iph, src_port, dst_port))
         return TC_ACT_OK;
 
@@ -137,8 +149,7 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
     if (dst_info && is_dns_backend(iph->saddr)) {
         // A remote CoreDNS reply has no Service conntrack entry on the backend
         // node. The client node requires its authorized reply mark on ingress.
-        if (src_info && src_info->veth_ifindex == skb->ifindex &&
-            is_service_default_tenant(src_info->tenant) &&
+        if (is_service_default_tenant(src_info->tenant) &&
             dst_info->veth_ifindex == (__u32)-1 && l4_valid && is_dns_port(iph, src_port))
             return redirect_offnode_neigh(skb, iph);
         return drop_service_traffic(stats);
@@ -147,8 +158,15 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
 
     if (dst_info) {
 #ifdef MISOKUBE_SERVICE_REPLIES
-        if (!same_service_tenant(my_tenant, dst_info->tenant))
+        if (!same_service_tenant(my_tenant, dst_info->tenant) ||
+            !is_current_direct_pair(iph, my_tenant))
             return drop_service_traffic(stats);
+        // Linux must see direct and Service flows for NAT to assign unique
+        // reply tuples when a client reuses a port for the same backend.
+        if (is_tcp_or_udp(iph)) {
+            skb->mark |= POD_FORWARD_MARK;
+            return TC_ACT_OK;
+        }
         if (!l4_valid)
             return TC_ACT_OK;
 #else

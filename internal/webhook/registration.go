@@ -102,9 +102,19 @@ func EnsureMutatingWebhookConfiguration(
 							},
 						},
 					},
+					NamespaceSelector: &metav1.LabelSelector{
+						MatchExpressions: []metav1.LabelSelectorRequirement{{
+							Key: tenantmeta.NamespaceTenantLabel, Operator: metav1.LabelSelectorOpDoesNotExist,
+						}},
+					},
 				},
 			},
 		}
+	boundPods := *desired.Webhooks[0].DeepCopy()
+	boundPods.Name = "tenant-namespace-pods.misokube.com"
+	boundPods.ObjectSelector = nil
+	boundPods.NamespaceSelector.MatchExpressions[0].Operator = metav1.LabelSelectorOpExists
+	desired.Webhooks = append(desired.Webhooks, boundPods)
 
 	client := kubeClient.
 		AdmissionregistrationV1().

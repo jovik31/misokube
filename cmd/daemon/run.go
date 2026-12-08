@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"time"
 
 	"github/misokube/internal/cniserver"
 	"github/misokube/internal/ebpfmanager"
@@ -26,8 +27,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/informers"
-	networkinginformers "k8s.io/client-go/informers/networking/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 )
 
@@ -49,6 +50,7 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 	if err != nil {
 		return err
 	}
+	logAPIUsage(ctx, restConfig, cfg.nodeName, logger)
 
 	kubeClient, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {
@@ -126,20 +128,27 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 				clusterPodCIDR,
 			)
 		}
+		if clusterPodCIDR.Bits() > nodePodCIDR.Bits() || !clusterPodCIDR.Contains(nodePodCIDR.Addr()) {
+			return fmt.Errorf("node Pod CIDR %s is outside cluster Pod CIDR %s", nodePodCIDR, clusterPodCIDR)
+		}
 		if err := networkOps.EnsureIPv4Masquerade(clusterPodCIDR); err != nil {
 			return err
 		}
 	}
-	serviceGuard, err := servicepolicy.NewGuard(serviceCIDR, servicePodInterfaceGroup, stateStore)
+	routingConfig := noderouting.DefaultConfig(cfg.mtu)
+	serviceGuard, err := servicepolicy.NewGuard(serviceCIDR, servicePodInterfaceGroup, routingConfig.InterfaceName, stateStore)
 	if err != nil {
 		return fmt.Errorf("create Service guard: %w", err)
 	}
 	// Replace any rules left by a previous process before restoring Pod veths.
-	if err := serviceGuard.Replace(ctx, nil); err != nil {
+	if _, err := serviceGuard.Replace(ctx, servicepolicy.Policy{}); err != nil {
 		return fmt.Errorf("install deny-only Service guard: %w", err)
 	}
 	if err := loader.ReplaceDNSBackends(nil); err != nil {
 		return fmt.Errorf("clear DNS backend identities: %w", err)
+	}
+	if err := loader.ReplaceDirectIdentities(nil, 0); err != nil {
+		return fmt.Errorf("clear direct Pod identities: %w", err)
 	}
 	networkOps.SetPodInterfaceGroup(servicePodInterfaceGroup)
 	datapath := ebpfmanager.NewWithServiceReplies()
@@ -154,6 +163,9 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 		return fmt.Errorf("create Pod network configurator: %w", err)
 	}
 
+	if err := reconcileAllocationTenants(ctx, kubeClient, cfg.nodeName, ipam, podNetwork); err != nil {
+		return fmt.Errorf("restore Pod tenant identities: %w", err)
+	}
 	recovery, err := podNetwork.Recover(ctx)
 	if err != nil {
 		return fmt.Errorf("recover local Pod networking: %w", err)
@@ -168,7 +180,6 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 		"missingVeth", recovery.MissingVeth,
 	)
 
-	routingConfig := noderouting.DefaultConfig(cfg.mtu)
 	routingConfig.ServiceReplies = true
 	nodeRouting, err := noderouting.New(networkOps, routingConfig)
 	if err != nil {
@@ -181,9 +192,10 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 	)
 	podInformer := coreFactory.Core().V1().Pods()
 	nodeInformer := coreFactory.Core().V1().Nodes()
-	var addressInformer networkinginformers.IPAddressInformer
+	namespaceInformer := coreFactory.Core().V1().Namespaces()
+	var trackAddresses bool
 	if _, err := kubeClient.NetworkingV1().IPAddresses().List(ctx, metav1.ListOptions{Limit: 1}); err == nil {
-		addressInformer = coreFactory.Networking().V1().IPAddresses()
+		trackAddresses = true
 	} else if !apierrors.IsNotFound(err) {
 		return fmt.Errorf("discover Service IP allocation API: %w", err)
 	} else {
@@ -202,6 +214,7 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("create Pod watcher: %w", err)
 	}
+	remotePodWatcher.SetNamespaceInformer(namespaceInformer.Informer(), namespaceInformer.Lister())
 
 	routingWatcher, err := nodewatcher.New(
 		logger,
@@ -227,16 +240,37 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("create CNI server: %w", err)
 	}
+	cniServer.SetNamespaceLister(namespaceInformer.Lister())
 	tenantAPIClient, err := tenantclient.NewForConfig(restConfig)
 	if err != nil {
 		return fmt.Errorf("create Service policy Tenant client: %w", err)
 	}
 	tenantFactory := tenantinformers.NewSharedInformerFactory(tenantAPIClient, cfg.resyncPeriod)
+	policyInformers := []cache.SharedIndexInformer{
+		tenantFactory.MIsoKube().V1().Tenants().Informer(), namespaceInformer.Informer(), podInformer.Informer(),
+		coreFactory.Core().V1().Services().Informer(), coreFactory.Discovery().V1().EndpointSlices().Informer(),
+	}
+	if trackAddresses {
+		policyInformers = append(policyInformers, coreFactory.Networking().V1().IPAddresses().Informer())
+	}
 	serviceWatcher, err := servicepolicy.NewWatcher(
-		logger, serviceCIDR, tenantFactory.MIsoKube().V1().Tenants(), coreFactory.Core().V1().Namespaces(),
-		coreFactory.Core().V1().Services(), podInformer,
-		coreFactory.Discovery().V1().EndpointSlices(), addressInformer,
-		datapath.LocalServicePods, serviceGuard.Replace, loader.ReplaceDNSBackends,
+		logger, serviceCIDR,
+		servicepolicy.SnapshotReader{
+			Kubernetes: kubeClient, Tenants: tenantAPIClient, NodeName: cfg.nodeName, TrackAddresses: trackAddresses,
+			ReconcileAttachments: func(ctx context.Context, began time.Time, pods []*corev1.Pod, namespaces []*corev1.Namespace) error {
+				if err := revokeTerminatingNamespaces(ctx, ipam, podNetwork, pods, namespaces); err != nil {
+					return err
+				}
+				live := make(map[string]bool, len(pods))
+				for _, pod := range pods {
+					if pod.DeletionTimestamp == nil {
+						live[string(pod.UID)] = true
+					}
+				}
+				return ipam.ReapRetired(ctx, began, live, servicepolicy.PodIPReuseDelay)
+			},
+		},
+		policyInformers, datapath.LocalServicePods, serviceGuard, loader.ReplaceDNSBackends, loader.ReplaceDirectIdentities,
 	)
 	if err != nil {
 		return fmt.Errorf("create Service policy watcher: %w", err)

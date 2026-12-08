@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
@@ -15,7 +16,10 @@ const (
 	DefaultTenant = "default"
 
 	// PodTenantLabel identifies the tenant that owns a Pod.
-	PodTenantLabel = "misokube.com/tenant"
+	PodTenantLabel         = "misokube.com/tenant"
+	NamespaceTenantLabel   = PodTenantLabel
+	VClusterAnnotation     = "misokube.com/vcluster"
+	AllowHostDNSAnnotation = "misokube.com/allow-host-dns"
 
 	CoreDNSNamespace   = "kube-system"
 	CoreDNSServiceName = "kube-dns"
@@ -35,6 +39,15 @@ const (
 	// NodeVTEPMACAnnotation stores the node VTEP MAC address.
 	NodeVTEPMACAnnotation = "misokube.com/vtep-mac"
 )
+
+// RegisteredVCluster resolves a release in an administrator-owned host Namespace.
+func RegisteredVCluster(namespace *corev1.Namespace) string {
+	tenant, err := BoundTenant(namespace)
+	if err != nil || tenant == "" || tenant == DefaultTenant || namespace.Annotations[VClusterAnnotation] != tenant {
+		return ""
+	}
+	return tenant
+}
 
 // VTEP contains node-to-node tunnel endpoint metadata published on a Node.
 type VTEP struct {
@@ -57,6 +70,34 @@ func ResolvePodTenant(namespace string, labels map[string]string) string {
 	}
 
 	return DefaultTenant
+}
+
+// BoundTenant reads the administrator-owned Namespace binding. Only an
+// unregistered Namespace can fall back to the legacy Pod-label path.
+func BoundTenant(namespace *corev1.Namespace) (string, error) {
+	if namespace == nil || namespace.Name == CoreDNSNamespace {
+		return "", nil
+	}
+	tenant, exists := namespace.Labels[NamespaceTenantLabel]
+	if release, registered := namespace.Annotations[VClusterAnnotation]; registered &&
+		(!exists || tenant == "" || tenant == DefaultTenant || release != tenant) {
+		return "", fmt.Errorf("Namespace %q has an inconsistent vCluster tenant binding", namespace.Name)
+	}
+	if !exists {
+		return "", nil
+	}
+	if len(tenant) > 63 || len(validation.IsDNS1123Subdomain(tenant)) != 0 {
+		return "", fmt.Errorf("invalid tenant binding on Namespace %q", namespace.Name)
+	}
+	return tenant, nil
+}
+
+func TenantForPod(pod *corev1.Pod, namespace *corev1.Namespace) (string, error) {
+	tenant, err := BoundTenant(namespace)
+	if err != nil || tenant != "" {
+		return tenant, err
+	}
+	return ResolvePodTenant(pod.Namespace, pod.Labels), nil
 }
 
 // NodeTenantLabel returns the Node label key used to represent membership of

@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+
+import argparse
+import importlib.util
+import ipaddress
+import json
+from pathlib import Path
+import shlex
+import subprocess
+import uuid
+
+parser = argparse.ArgumentParser(description="Join and remove a fresh worker in a disposable kind cluster")
+parser.add_argument("--context", required=True)
+parser.add_argument("--platform-namespace", default="misokube-system")
+parser.add_argument("--tenant", action="append", required=True, metavar="RELEASE=KUBECONFIG")
+parser.add_argument("--artifacts", required=True, type=Path)
+parser.add_argument("--mode", choices=("graceful", "abrupt"), default="graceful")
+args = parser.parse_args()
+if not args.context.startswith("kind-"):
+    parser.error("use a disposable kind context")
+configs = {}
+for item in args.tenant:
+    name, separator, path = item.partition("=")
+    if not separator or not name or not path or name in configs or name == "host":
+        parser.error("use a distinct release name and kubeconfig for each tenant")
+    configs[name] = Path(path).resolve()
+if len(configs) < 2:
+    parser.error("provide at least two tenants")
+artifacts = args.artifacts
+artifacts.mkdir(mode=0o700, parents=True)
+spec = importlib.util.spec_from_file_location('vcluster_scale', Path(__file__).with_name('vcluster-scale.py'))
+scale = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(scale)
+review = scale.review
+cluster = args.context.removeprefix("kind-")
+control_plane = f'{cluster}-control-plane'
+test_id = uuid.uuid4().hex[:8]
+joined = f'{cluster}-extra-{test_id}'
+tenants = tuple(configs)
+review.CONTEXT = args.context
+review.PLATFORM_NAMESPACE = args.platform_namespace
+review.CONFIGS = {**configs, "host": None}
+review.RELEASES = {name: name for name in tenants}
+review.HOST_NAMESPACES = {name: f'misokube-{name}' for name in tenants}
+review.TENANTS = {}
+review.NS = f'node-life-{test_id}'
+kube = review.kube
+
+
+def docker(*args):
+    return review.command(('docker', *args), timeout=45)
+
+
+def host_json(*args):
+    return json.loads(kube('host', *args, '-o', 'json'))
+
+
+def check_assignment(tenant, workers, ready=True):
+    item = host_json('get', 'tenant', tenant)
+    status = item.get('status', {})
+    condition = next((entry for entry in status.get('conditions', []) if entry['type'] == 'Assigned'), {})
+    if (condition.get('observedGeneration') != item['metadata']['generation'] or
+            condition.get('status') != ('True' if ready else 'False') or
+            set(status.get('assignedNodes', [])) != set(workers)):
+        raise LookupError(f'{tenant} assignment has not converged')
+    return status
+
+
+def set_zones(workers):
+    for tenant in tenants:
+        kube('host', 'patch', 'tenant', tenant, '--type=merge', '-p', json.dumps({'spec': {'zones': len(workers)}}))
+    return {tenant: review.wait_for(f'{tenant} assignment', lambda: check_assignment(tenant, workers), timeout=120)
+            for tenant in tenants}
+
+
+def peers(workers, cidr, address, present):
+    snapshots = {}
+    for worker in workers:
+        route = json.loads(docker('exec', worker, 'ip', '-j', 'route', 'show', 'dev', 'misokube-vxlan0'))
+        fdb = json.loads(docker('exec', worker, 'bridge', '-j', 'fdb', 'show', 'dev', 'misokube-vxlan0'))
+        if any(item.get('dst') == cidr for item in route) != present:
+            return None
+        if any(item.get('dst') == address for item in fdb) != present:
+            return None
+        snapshots[worker] = {'route': route, 'fdb': fdb}
+    return snapshots
+
+
+def save(name, value):
+    (artifacts / f'{name}.json').write_text(json.dumps(value, indent=2) + '\n')
+
+
+def measure_stage(stage, state, failures):
+    try:
+        scale.run_matrix(artifacts, stage, state, {})
+    except RuntimeError:
+        record = artifacts / f'{stage}.json'
+        if not record.is_file() or not json.loads(record.read_text())['summary']['failures']:
+            raise
+        failures.append(stage)
+        print(f'{stage} traffic probes failed. Continuing the lifecycle checks for evidence.', flush=True)
+
+
+def run():
+    original = review.registered_workers(tenants, worker_count=3)
+    for tenant in tenants:
+        check_assignment(tenant, original)
+    expected = {}
+    image = docker('inspect', '-f', '{{.Config.Image}}', original[0])
+    docker('run', '-d', '--name', joined, '--hostname', joined, '--label', f'io.x-k8s.kind.cluster={cluster}',
+           '--label', 'io.x-k8s.kind.role=worker', '--network', 'kind', '--privileged', '--security-opt',
+           'seccomp=unconfined', '--security-opt', 'apparmor=unconfined', '--security-opt', 'label=disable',
+           '--cgroupns=private', '--tmpfs', '/run', '--tmpfs', '/tmp', '--volume', '/var', '--volume',
+           '/lib/modules:/lib/modules:ro', '--restart', 'on-failure', image)
+    created = []
+    failures = []
+    try:
+        review.wait_for('fresh worker container runtime', lambda: docker('exec', joined, 'sh', '-ec',
+            'systemctl is-active --quiet containerd && test ! -x /opt/cni/bin/tenantcni && echo ready'))
+        helper = Path(__file__).with_name('kind-release-registry.sh')
+        review.command(('bash', helper, cluster, '5005', joined), timeout=75)
+        for tenant in tenants:
+            kube(tenant, 'create', 'namespace', review.NS)
+            created.append((tenant, review.NS))
+            expected[tenant] = scale.create_fixtures(tenant, original, 1)
+        baseline = scale.wait_for_inventory(tenants, original, expected, {})
+        measure_stage('baseline', baseline, failures)
+        lifecycle(original, expected, baseline, created, failures)
+        if failures:
+            raise RuntimeError(f"Worker lifecycle completed with traffic failures in {', '.join(failures)}")
+    except Exception:
+        logs = subprocess.run(('docker', 'logs', '--tail', '150', joined),
+                              text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+        (artifacts / 'worker-startup.log').write_text(logs.stdout)
+        raise
+    finally:
+        docker('rm', '-f', joined)
+        kube('host', 'delete', f'node/{joined}', '--ignore-not-found', '--wait=false')
+        for tenant, namespace in reversed(created):
+            kube(tenant, 'delete', 'namespace', namespace, '--ignore-not-found', '--wait=false')
+        for tenant in tenants:
+            item = host_json('get', 'tenant', tenant)
+            if item['spec']['zones'] != len(original):
+                kube('host', 'patch', 'tenant', tenant, '--type=merge', '-p', json.dumps({'spec': {'zones': len(original)}}))
+
+
+def lifecycle(original, expected, baseline, created, failures):
+    command = shlex.split(docker('exec', control_plane, 'kubeadm', 'token', 'create', '--ttl=5m', '--print-join-command'))
+    token = command[command.index('--token') + 1]
+    try:
+        proc = subprocess.run(['docker', 'exec', '-i', joined, '/bin/sh', '-es'], text=True, capture_output=True,
+                              input=shlex.join(command + ['--node-name', joined]) + '\n', timeout=200)
+        output = (proc.stdout + proc.stderr).replace(token, '[redacted]')
+        (artifacts / 'kubeadm-join.log').write_text(output)
+        if proc.returncode:
+            raise RuntimeError(f'kubeadm join failed, see {artifacts / "kubeadm-join.log"}')
+    finally:
+        docker('exec', control_plane, 'kubeadm', 'token', 'delete', token.split('.')[0])
+    kube('host', 'wait', '--for=condition=Ready', f'node/{joined}', '--timeout=120s', timeout=125)
+    kube('host', '-n', review.PLATFORM_NAMESPACE, 'wait', '--for=condition=Ready', 'pod', '-l', 'app=daemon',
+         '--field-selector', f'spec.nodeName={joined}', '--timeout=120s', timeout=125)
+    review.wait_for('CNI socket', lambda: docker('exec', joined, 'sh', '-ec', 'test -x /opt/cni/bin/tenantcni && test -s /etc/cni/net.d/10-tenantcni.conf && test -S /var/run/misokube/misokube.sock && echo ready'))
+    new_node = host_json('get', 'node', joined)
+    cidr = new_node['spec']['podCIDR']
+    address = next(item['address'] for item in new_node['status']['addresses'] if item['type'] == 'InternalIP')
+    save('joined-node', {'node': joined, 'uid': new_node['metadata']['uid'], 'podCIDR': cidr, 'internalIP': address})
+    save('joined-peers', review.wait_for('peer routes and FDB after join', lambda: peers([control_plane, *original], cidr, address, True)))
+    workers = [*original, joined]
+    save('joined-assignments', set_zones(workers))
+
+    for tenant in tenants:
+        name = 'backend-3-0'
+        backend = review.pod(name, joined, echo=True)
+        backend['metadata']['labels']['group'] = scale.FANOUT
+        review.apply(tenant, [review.pod('client-3', joined), backend, review.service(name, name)])
+        expected[tenant][scale.FANOUT].append(name)
+        expected[tenant][name] = [name]
+    added = scale.wait_for_inventory(tenants, workers, expected, {})
+    for item in added.values():
+        for name in ('client-3', 'backend-3-0'):
+            if ipaddress.ip_address(item['pods'][name]['ip']) not in ipaddress.ip_network(cidr):
+                raise RuntimeError(f'{name} did not receive an IP from the joined worker Pod CIDR')
+    measure_stage('joined', added, failures)
+
+    moving_tenant = tenants[0]
+    move_ns = f'{review.NS}-move'
+    kube(moving_tenant, 'create', 'namespace', move_ns)
+    created.append((moving_tenant, move_ns))
+    kube(moving_tenant, '-n', move_ns, 'create', 'serviceaccount', 'probe')
+    move_labels = {'app': 'moving'}
+    template = review.pod('moving', joined, echo=True)
+    template['spec'].pop('nodeSelector')
+    template['spec']['affinity'] = {'nodeAffinity': {'preferredDuringSchedulingIgnoredDuringExecution': [
+        {'weight': 100, 'preference': {'matchExpressions': [{'key': 'kubernetes.io/hostname', 'operator': 'In', 'values': [joined]}]}}
+    ]}}
+    moving = {'apiVersion': 'apps/v1', 'kind': 'Deployment', 'metadata': {'name': 'moving', 'namespace': move_ns},
+              'spec': {'replicas': 1, 'selector': {'matchLabels': move_labels},
+                       'template': {'metadata': {'labels': move_labels}, 'spec': template['spec']}}}
+    service = review.service('moving', 'moving')
+    service['metadata']['namespace'] = move_ns
+    review.apply(moving_tenant, [moving, service])
+
+    def moving_endpoint(previous_uid=None):
+        host_svc = review.find_host(moving_tenant, 'services', 'moving', move_ns)
+        host_name = host_svc['metadata']['name']
+        slices = review.objects('host', 'endpointslices', review.host_ns(moving_tenant), '-l', f'kubernetes.io/service-name={host_name}')
+        endpoints = [entry for item in slices for entry in (item.get('endpoints') or []) if entry['conditions'].get('ready')]
+        if len(endpoints) != 1:
+            return None
+        target = endpoints[0]
+        uid = target['targetRef']['uid']
+        if previous_uid is None and target['nodeName'] != joined:
+            raise LookupError(f'moving workload scheduled to {target["nodeName"]}, expected {joined}')
+        if previous_uid is not None and (uid == previous_uid or target['nodeName'] not in original):
+            return None
+        return {'podUID': uid, 'worker': target['nodeName'], 'address': target['addresses'][0], 'vip': host_svc['spec']['clusterIP'], 'serviceUID': host_svc['metadata']['uid']}
+
+    def check_moving(vip, value):
+        client = baseline[moving_tenant]['pods']['client-0']['host_name']
+        for protocol in ('TCP', 'UDP'):
+            actual = kube('host', '-n', review.host_ns(moving_tenant), 'exec', client, '--',
+                          'python', '-c', review.fixture.CLIENT, protocol, vip, '8080', value, '3')
+            if actual != f'{vip}:8080 {value}':
+                raise LookupError(f'{protocol} Service probe returned {actual}')
+        return 'TCP and UDP echoed'
+
+    before = review.wait_for('Deployment Service endpoint on added worker', moving_endpoint, timeout=160)
+    print(review.wait_for('Service before drain', lambda: check_moving(before['vip'], 'moving-before')), flush=True)
+    for tenant in tenants:
+        kube(tenant, '-n', review.NS, 'delete', 'pod', 'client-3', 'backend-3-0')
+        kube(tenant, '-n', review.NS, 'delete', 'service', 'backend-3-0')
+        del expected[tenant]['backend-3-0']
+        expected[tenant][scale.FANOUT].remove('backend-3-0')
+    if args.mode == "graceful":
+        drained = kube('host', 'drain', joined, '--ignore-daemonsets', '--delete-emptydir-data', '--timeout=150s', timeout=155)
+        (artifacts / 'drain.log').write_text(drained + '\n')
+        after = review.wait_for('Deployment rescheduled after eviction', lambda: moving_endpoint(before['podUID']), timeout=160)
+        docker('stop', '-t', '12', joined)
+    else:
+        docker('stop', '-t', '0', joined)
+        kube('host', 'wait', '--for=condition=Ready=Unknown', f'node/{joined}', '--timeout=110s', timeout=115)
+        save('unreachable-node', host_json('get', 'node', joined)['status']['conditions'])
+    kube('host', 'delete', f'node/{joined}', '--timeout=45s', timeout=50)
+    save('removed-peers', review.wait_for('peer routes and FDB after removal', lambda: peers([control_plane, *original], cidr, address, False)))
+    save('removed-assignments', {
+        tenant: review.wait_for(f'{tenant} observes removed capacity',
+                                lambda: check_assignment(tenant, original, False), timeout=120)
+        for tenant in tenants
+    })
+    save('restored-assignments', set_zones(original))
+    if args.mode == "abrupt":
+        after = review.wait_for('Deployment recovered after fencing and deleting the lost node',
+                                lambda: moving_endpoint(before['podUID']), timeout=180)
+    if after['vip'] != before['vip'] or after['serviceUID'] != before['serviceUID']:
+        raise RuntimeError('the Service identity changed while its backend moved')
+    print(review.wait_for('Service after worker removal', lambda: check_moving(after['vip'], 'moving-after')), flush=True)
+    save('service-reschedule', {'before': before, 'after': after})
+
+    recovered = scale.wait_for_inventory(tenants, original, expected, {})
+    for tenant in tenants:
+        if recovered[tenant] != baseline[tenant]:
+            raise RuntimeError(f'{tenant} surviving fixtures changed')
+    measure_stage('removed', recovered, failures)
+    print('Worker lifecycle checks complete', flush=True)
+
+
+if __name__ == "__main__":
+    run()

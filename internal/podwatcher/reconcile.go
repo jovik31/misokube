@@ -49,7 +49,7 @@ func (w *Watcher) reconcileAll(ctx context.Context) error {
 			continue
 		}
 
-		remote, relevant, err := remotePodFor(
+		remote, relevant, err := w.resolveRemotePod(
 			localNode,
 			nodesByName[pod.Spec.NodeName],
 			pod,
@@ -140,7 +140,7 @@ func (w *Watcher) reconcileKey(
 	if err != nil {
 		return fmt.Errorf("list CoreDNS Pods: %w", err)
 	}
-	desired, relevant, err := remotePodFor(
+	desired, relevant, err := w.resolveRemotePod(
 		localNode,
 		remoteNode,
 		pod,
@@ -196,10 +196,26 @@ func (w *Watcher) deleteKnown(
 	return nil
 }
 
+func (w *Watcher) resolveRemotePod(local, remote *corev1.Node, pod *corev1.Pod, servesDNS bool) (ebpfmanager.RemotePod, bool, error) {
+	var namespace *corev1.Namespace
+	if w.namespaceLister != nil {
+		var err error
+		namespace, err = w.namespaceLister.Get(pod.Namespace)
+		if apierrors.IsNotFound(err) {
+			return ebpfmanager.RemotePod{}, false, nil
+		}
+		if err != nil {
+			return ebpfmanager.RemotePod{}, false, err
+		}
+	}
+	return remotePodFor(local, remote, pod, namespace, servesDNS)
+}
+
 func remotePodFor(
 	localNode *corev1.Node,
 	remoteNode *corev1.Node,
 	pod *corev1.Pod,
+	namespace *corev1.Namespace,
 	servesDNS bool,
 ) (ebpfmanager.RemotePod, bool, error) {
 	if localNode == nil || pod == nil {
@@ -207,6 +223,8 @@ func remotePodFor(
 	}
 
 	if pod.Spec.HostNetwork ||
+		pod.DeletionTimestamp != nil ||
+		(namespace != nil && (namespace.DeletionTimestamp != nil || namespace.Status.Phase == corev1.NamespaceTerminating)) ||
 		pod.Spec.NodeName == "" ||
 		pod.Spec.NodeName == localNode.Name ||
 		pod.Status.Phase == corev1.PodSucceeded ||
@@ -222,10 +240,10 @@ func remotePodFor(
 		return ebpfmanager.RemotePod{}, false, nil
 	}
 
-	tenant := tenantmeta.ResolvePodTenant(
-		pod.Namespace,
-		pod.Labels,
-	)
+	tenant, err := tenantmeta.TenantForPod(pod, namespace)
+	if err != nil {
+		return ebpfmanager.RemotePod{}, false, err
+	}
 
 	// The local CoreDNS worker needs to validate and return queries from any
 	// tenant. Pods must still come from a node assigned to their tenant.

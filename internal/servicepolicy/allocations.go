@@ -71,3 +71,23 @@ func matchesAllocation(address *networkingv1.IPAddress, service *corev1.Service)
 	return parent != nil && parent.Group == "" && parent.Resource == "services" &&
 		parent.Namespace == service.Namespace && parent.Name == service.Name
 }
+
+// bindLocalBackends binds local delivery to the CNI interface for the exact
+// backend Pod. A Kubernetes endpoint can be ahead of or behind CNI state.
+func bindLocalBackends(policies []TenantPolicy, localPods []LocalPod) {
+	localByIP := make(map[netip.Addr]LocalPod, len(localPods))
+	for _, local := range localPods {
+		indexUnique(localByIP, local.IP, local)
+	}
+	for _, policy := range policies {
+		for i := range policy.Backends {
+			backend := &policy.Backends[i]
+			backend.localIfIndex, backend.localIfName = 0, ""
+			local := localByIP[backend.IP]
+			if backend.PodUID != "" && local.UID == backend.PodUID && local.IfIndex > 0 && local.IfName != "" {
+				backend.localIfIndex = local.IfIndex
+				backend.localIfName = local.IfName
+			}
+		}
+	}
+}

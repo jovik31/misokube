@@ -9,6 +9,7 @@ import (
 	"sort"
 	"sync"
 	"testing"
+	"time"
 
 	"github/misokube/pkg/ipam/bitmap"
 	"github/misokube/pkg/store"
@@ -79,6 +80,29 @@ func TestManagerRequiresRestore(t *testing.T) {
 	)
 	if !errors.Is(err, ErrNotRestored) {
 		t.Fatalf("expected ErrNotRestored, got %v", err)
+	}
+}
+
+func TestRebindTenantPreservesAllocationAcrossRestart(t *testing.T) {
+	ctx := context.Background()
+	st := newMemoryStore()
+	manager := newRestoredTestManager(t, st)
+	req := testRequest("container-a")
+	req.TenantID = "default"
+	old, err := manager.Allocate(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.RebindTenant(ctx, old.Owner, "another-pod", "blue"); !errors.Is(err, ErrOwnerConflict) {
+		t.Fatalf("rebind of a different Pod owner returned %v", err)
+	}
+	if err := manager.RebindTenant(ctx, old.Owner, old.PodUID, "blue"); err != nil {
+		t.Fatal(err)
+	}
+	recovered, ok := newRestoredTestManager(t, st).Get(old.Owner)
+	old.TenantID = "blue"
+	if !ok || recovered != old {
+		t.Fatalf("recovered allocation = %+v, want %+v", recovered, old)
 	}
 }
 
@@ -361,6 +385,59 @@ func TestRestoreRebuildsState(t *testing.T) {
 
 	if next.IP == want.IP {
 		t.Fatalf("restore reused live address %s", want.IP)
+	}
+}
+
+func TestRetiredAddressStaysReservedAcrossRestartAndLiveUID(t *testing.T) {
+	ctx := context.Background()
+	state := newMemoryStore()
+	manager := newRestoredTestManager(t, state)
+	attachment, err := manager.Allocate(ctx, testRequest("old"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldRead := time.Now()
+	if err := manager.Retire(ctx, attachment.Owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.ReapRetired(ctx, oldRead, nil, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if !manager.retired[attachment.IP].safeSince.IsZero() {
+		t.Fatal("snapshot begun before retirement started the reuse clock")
+	}
+
+	manager = newRestoredTestManager(t, state)
+	if _, ok := manager.Get(attachment.Owner); ok {
+		t.Fatal("retired attachment recovered as active")
+	}
+	check := func(live map[string]bool) {
+		t.Helper()
+		if err := manager.ReapRetired(ctx, time.Now(), live, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(nil)
+	next, err := manager.Allocate(ctx, testRequest("during-quarantine"))
+	if err != nil || next.IP == attachment.IP {
+		t.Fatalf("quarantined address was reused: %v, %v", next, err)
+	}
+	expire := func() {
+		record := manager.retired[attachment.IP]
+		record.safeSince = time.Now().Add(-2 * time.Minute)
+		manager.retired[attachment.IP] = record
+	}
+	expire()
+	check(map[string]bool{attachment.PodUID: true})
+	if !manager.retired[attachment.IP].safeSince.IsZero() {
+		t.Fatal("live Pod UID retained a reuse deadline")
+	}
+	check(nil)
+	expire()
+	check(nil)
+	newAttachment, err := manager.Allocate(ctx, testRequest("replacement"))
+	if err != nil || newAttachment.IP != attachment.IP {
+		t.Fatalf("expired quarantine did not release %s: %v, %v", attachment.IP, newAttachment, err)
 	}
 }
 

@@ -134,7 +134,8 @@ type TCFirewall struct {
 // Like TCFirewall, it owns only its ingress filter and BPF object handles, not
 // the interface's clsact qdisc.
 type NodeRouter struct {
-	objs nodeRouterObjects
+	objs      nodeRouterObjects
+	peerVTEPs *ebpf.Map
 
 	ingressFilter *netlink.BpfFilter
 
@@ -640,6 +641,11 @@ func newTCFirewall(ifaceName, tenant string, serviceReplies bool) (*TCFirewall, 
 			return nil, err
 		}
 		defer backends.Close()
+		identities, err := addDirectIdentitiesReplacement(opts)
+		if err != nil {
+			return nil, err
+		}
+		defer identities.Close()
 	}
 
 	if err := loadTcFirewallObjectsWithTenant(
@@ -734,12 +740,29 @@ func newNodeRouter(ifaceName string, serviceReplies bool) (*NodeRouter, error) {
 			"tc_podIDs": sharedPodIDs,
 		},
 	}
+	var peerVTEPs *ebpf.Map
+	attached := false
 	if serviceReplies {
 		backends, err := addDNSBackendsReplacement(opts)
 		if err != nil {
 			return nil, err
 		}
 		defer backends.Close()
+		identities, err := addDirectIdentitiesReplacement(opts)
+		if err != nil {
+			return nil, err
+		}
+		defer identities.Close()
+		peerVTEPs, err = newPeerVTEPsMap()
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if !attached {
+				peerVTEPs.Close()
+			}
+		}()
+		opts.MapReplacements[peerVTEPsName] = peerVTEPs
 	}
 
 	if err := loadPreparedNodeRouterObjects(
@@ -786,8 +809,10 @@ func newNodeRouter(ifaceName string, serviceReplies bool) (*NodeRouter, error) {
 		return nil, fmt.Errorf("attach node ingress: %w", err)
 	}
 
+	attached = true
 	return &NodeRouter{
 		objs:          objs,
+		peerVTEPs:     peerVTEPs,
 		ingressFilter: ingressFilter,
 		iface:         ifaceName,
 		rules:         make(map[ruleKeyHash]uint32),
@@ -1192,7 +1217,12 @@ func (fw *NodeRouter) Close() error {
 	}
 
 	fw.closeOnce.Do(func() {
+		var closePeers error
+		if fw.peerVTEPs != nil {
+			closePeers = fw.peerVTEPs.Close()
+		}
 		fw.closeErr = errors.Join(
+			wrapTCleanupError("close peer VTEPs map", closePeers),
 			wrapTCleanupError(
 				"delete node ingress filter",
 				deleteTCFilter(

@@ -12,7 +12,7 @@ import (
 
 const (
 	defaultWebhookNamespace = "default"
-	defaultWebhookTLSDir    = "/tmp/misokube-webhook"
+	defaultWebhookTLSDir    = "/var/run/misokube/webhook-tls"
 )
 
 type config struct {
@@ -55,7 +55,7 @@ func parseConfig() config {
 		&cfg.webhookTLSDir,
 		"webhook-tls-dir",
 		defaultWebhookTLSDir,
-		"directory for the generated webhook TLS files",
+		"directory containing the issuer CA and webhook TLS certificate and key",
 	)
 
 	flag.Parse()

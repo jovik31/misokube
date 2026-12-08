@@ -43,6 +43,7 @@ func (n *Linux) EnsureIPv4Masquerade(clusterPodCIDR netip.Prefix) error {
 		"POSTROUTING",
 		"-s", cidr,
 		"!", "-d", cidr,
+		"-m", "comment", "--comment", "misokube-pod-egress",
 		"-j", "MASQUERADE",
 	); err != nil {
 		return fmt.Errorf(

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"time"
 )
 
 // Restore rebuilds the allocator and the in-memory indexes from durable state.
@@ -27,10 +28,15 @@ func (m *Manager) Restore(ctx context.Context) error {
 	}
 
 	byOwner := make(map[Owner]Allocation, len(allocations))
+	retired := make(map[netip.Addr]retiredAddress)
 
 	for _, allocation := range allocations {
 		if err := allocation.validate(); err != nil {
 			return err
+		}
+		if allocation.retired {
+			retired[allocation.IP] = retiredAddress{uid: allocation.PodUID, retiredAt: time.Now()}
+			continue
 		}
 		if previous, ok := byOwner[allocation.Owner]; ok {
 			return fmt.Errorf(
@@ -60,6 +66,7 @@ func (m *Manager) Restore(ctx context.Context) error {
 	}
 
 	m.byOwner = byOwner
+	m.retired = retired
 	m.restored = true
 	return nil
 }

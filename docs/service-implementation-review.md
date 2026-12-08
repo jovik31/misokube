@@ -6,6 +6,34 @@ Commit `2cbe5dc` introduced the ClusterIP and CoreDNS paths over the `thesis-eva
 
 The companion [Service findings and IEEE review response](service-review-findings.md) maps the implementation and test evidence to the review comments.
 
+## vCluster deployment
+
+The [vCluster Service specification and acceptance suite](vcluster-service-specification.md)
+define the vCluster trust boundary, packet paths and lifecycle checks.
+
+The Tenant API registers each vCluster on its dedicated host Namespace. The
+administrator-owned Namespace label supplies the tenant identity for Pod
+admission, CNI and remote Pod reconciliation. On restart, the NodeAgent updates
+the persisted identity of existing local Pods that have a Namespace binding
+before reinstalling their TC programs. Drain workloads before reassigning a
+Namespace to another tenant. The receiving VXLAN program requires matching
+tenant identities for ordinary Pod traffic to local Pods. When kube-proxy
+forwards host ingress to a backend on another worker, Linux may use the
+originating VTEP as the source. TC keeps traffic matching a registered
+peer VTEP address and MAC in Linux for forwarding. Pod-facing TC checks the
+assigned IPv4 source address on its own veth to protect that distinction.
+
+The vCluster control plane uses Pod networking and contacts the host API at
+its configured node address during startup. The NodeAgent recognizes the
+provisioner's registered vCluster API Service and compiles a TCP 443 grant for
+its ClusterIP and verified Pod endpoints. External NodePort access still uses
+kube-proxy. This allows each vCluster's CoreDNS to bootstrap against its own
+virtual API and serve DNS over its tenant-owned ClusterIP. The host cluster's
+shared CoreDNS retains its infrastructure policy. Registered vCluster workloads
+use their own resolver by default and gain host DNS access only when a host
+administrator opts in their Namespace.
+[vCluster egress and shared services](vcluster-service-specification.md#direct-egress-and-shared-services)
+
 ## Why CoreDNS failed
 
 Two connections had to work. CoreDNS needed to reach the Kubernetes API to initialize its view of Services and endpoints. Workload Pods then needed a working round trip through the `kube-dns` Service to query the resolver.
@@ -60,7 +88,7 @@ The lab used separate single-backend Services to exercise each placement. The cl
 
 ### Direct Pod traffic
 
-For a known destination Pod IP, the host-veth TC path compares its tenant identity with the source veth's configured tenant. Ordinary same-tenant traffic can follow the direct path, using a local veth peer or the VXLAN interface for a remote destination. This path supports the direct same-tenant Pod pings verified in kind. A VIP in the separate Service CIDR has no Pod identity entry, so the request enters Linux for Service NAT and the new guard. The scoped CoreDNS backend rule and marked reply handling run before ordinary Pod forwarding. [Pod TC decision](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/ebpf/bpf/tc_router.c#L121) · [ICMP parsing](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/ebpf/bpf/common.h#L131)
+For a known destination Pod IP, TC checks the source interface, destination tenant and both Pod identity leases. TC hands authorized TCP and UDP to Linux so direct Pod connections and Service connections share conntrack. When both would create the same reply tuple, Linux can translate the source port and preserve the Pod source address. The guard checks the selected local veth or managed VXLAN device. Direct ICMP uses the TC redirect path. A request to a VIP in the Service CIDR enters Linux for kube-proxy NAT and Service authorization. [Pod TC decision](../pkg/ebpf/bpf/tc_router.c) · [Direct routing rules](../internal/servicepolicy/guard.go) · [Acceptance case D5](vcluster-service-specification.md#acceptance-checks)
 
 ## Service request and reply processing
 
@@ -79,7 +107,7 @@ For a known destination Pod IP, the host-veth TC path compares its tenant identi
 Deleting a Service releases its ClusterIP. A later Service can receive that address through allocation or explicitly request it with `spec.clusterIP`. Even the same Namespace, Service name, port and backend Pod can reappear under a new Service UID. A surviving conntrack entry for the old Service can therefore have the same original and translated addresses and ports as its replacement.
 
 1. **Identify the allocation.** For each VIP the watcher binds the Service UID to the owning Tenant's name and UID, or to the shared infrastructure grant name. When the `networking.k8s.io/v1` IPAddress API is available, the watcher also requires a live IPAddress named for the VIP whose parent is that Service, and includes the IPAddress UID. A changed UID triggers reconciliation even when all the numeric tuples match. If the API is unavailable (HTTP 404 on list), the Service and tenant identities still distinguish deleted and recreated Services. A release and reacquisition by the *same* Service UID can go undetected in that mode. Other list errors prevent startup. [Allocation identity](../internal/servicepolicy/allocations.go) · [API discovery](../cmd/daemon/run.go) · [Watcher](../internal/servicepolicy/watcher.go)
-2. **Persist the generation.** Each client worker keeps one record per observed VIP in the NodeAgent state store. It reserves a new generation when the identity changes and retains the last record while a Service is absent. The reservation precedes publication of the nftables snapshot. Reopening the same store preserves the generation across a daemon restart. Generations range from 1 through 16,383 per VIP per worker. If another generation is required at the limit, or a record cannot be read or written, reconciliation returns an error and the watcher attempts to install its deny-only snapshot for that node. [Persistent generations](../internal/servicepolicy/generation.go) · [Restart test](../internal/servicepolicy/generation_test.go)
+2. **Persist the generation.** Each client worker keeps one record per observed VIP in the NodeAgent state store. It reserves a new generation when the allocation identity changes or a previously authorized backend IP is assigned to a different Pod UID. The record survives temporary Service or endpoint withdrawal. The reservation precedes publication of the nftables snapshot. Reopening the same store preserves the generation across a daemon restart. Generations range from 1 through 16,383 per VIP per worker. If another generation is required at the limit, the worker retires only that VIP and continues publishing unrelated grants. The retirement record survives restarts so an old conntrack tag cannot be reused. A state-store read or write failure still triggers the worker's deny-only fallback. [Persistent generations](../internal/servicepolicy/generation.go) · [Restart test](../internal/servicepolicy/generation_test.go)
 3. **Check both directions.** After the source and backend match, an nftables verdict map indexed by the original VIP selects its current generation. Only an unconfirmed conntrack entry in the original direction with clear reserved bits can acquire the tag. Existing entries must already carry the current tag, including on the reply path. Confirmed UDP entries can still appear as `ct state new`, which is why the guard checks confirmation explicitly. TC continues to steer replies on bit 30. The generation check uses nftables and adds no eBPF programs or maps. [nftables rules](../internal/servicepolicy/guard.go) · [TC steering](../pkg/ebpf/bpf/service_reply.h)
 
 The sequence shows a same-tenant replacement that reuses the backend Pod and VIP. Generations 1 and 2 illustrate successive allocations on the client worker. The same worker checks replies from both local and cross-node backends.
@@ -111,7 +139,7 @@ The policy change takes effect when the worker installs the new rules. The live 
 
 ### Local and remote forwarding
 
-After the guard authorizes the request, Linux forwards a local backend through its existing Pod host route. A remote backend is reached through the existing remote Pod CIDR route and VXLAN neighbor and forwarding database entries. The receiving worker sees the translated Pod destination. Ordinary cross-node Service enforcement relies on the origin worker having applied the guard. On return, the client worker handles Service identity and reverse NAT, so the same flow can use a local backend or a remote backend without changing the source address the client sees. [Local Pod networking](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/network/veth_linux.go) · [Remote route reconciliation](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/noderouting/routing.go#L111) · [VXLAN program](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/ebpf/bpf/node_router.c#L74)
+After the guard authorizes the request, Linux selects a route. For managed same-worker delivery, the forward hook checks the selected output veth against the compiled backend identity. Marked local replies must arrive on the corresponding veth. A remote backend is reached through the existing remote Pod CIDR route and VXLAN neighbor and forwarding database entries. The receiving worker sees the translated Pod destination. Ordinary cross-node Service enforcement relies on the origin worker having applied the guard. On return, the client worker handles Service identity and reverse NAT, so the two placements present the same VIP as the reply source. [Local backend check](../internal/servicepolicy/guard.go) · [Local Pod networking](../pkg/network/veth_linux.go) · [Remote route reconciliation](../internal/noderouting/routing.go) · [VXLAN program](../pkg/ebpf/bpf/node_router.c)
 
 #### Same-node Service packet flow
 
@@ -126,15 +154,20 @@ sequenceDiagram
     H->>G: After kube-proxy DNAT, check original VIP and selected backend
     alt Tenant and backend grant matches
         G-->>H: Tag a new entry or verify its generation
-        H->>B: Deliver to backend Pod IP port 18080
-        B->>T: Reply from backend Pod IP port 18080
-        T->>H: Pass marked reply into Linux
-        H->>G: Recheck grant and allocation generation
-        alt Grant and generation are current
-            G-->>H: Allow reply
-            H-->>C: Reverse NAT to source VIP port 8080
-        else Grant withdrawn or VIP reallocated
-            G--xH: Drop reply
+        H->>G: Check routed output veth and generation
+        alt Output veth matches the verified backend
+            H->>B: Deliver to backend Pod IP port 18080
+            B->>T: Reply from backend Pod IP port 18080
+            T->>H: Pass marked reply into Linux
+            H->>G: Recheck backend ingress veth, grant and generation
+            alt Identity, grant and generation are current
+                G-->>H: Allow reply
+                H-->>C: Reverse NAT to source VIP port 8080
+            else Check fails
+                G--xH: Drop reply
+            end
+        else Check fails
+            G--xH: Drop before backend delivery
         end
     else Cross-tenant or otherwise unapproved request
         G--xH: Drop before backend delivery
@@ -204,8 +237,8 @@ The API connection is made by CoreDNS for Kubernetes data. The Pod's DNS request
 
 1. **Discover the network configuration.** The daemon reads the IPv4 range from `ServiceCIDR/kubernetes` or uses the `--service-cidr` or `SERVICE_CIDR` override. It rejects a range that overlaps the node's Pod CIDR or the configured cluster Pod CIDR. Runtime images add nftables. Daemon RBAC grants read access for Namespaces, Services, EndpointSlices and Tenants, GET on the named ServiceCIDR, and list/watch access for IPAddresses. [CIDR validation](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/cmd/daemon/service.go#L15) · [RBAC](../config/rbac/daemon/role.yaml) · [Runtime image](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/Dockerfile)
 2. **Start with an empty grant snapshot.** The NodeAgent installs a deny-only guard and clears the pinned DNS identities before recovering existing Pod networking. Both new Pod veths and host veths found during recovery receive the reserved interface group. The daemon waits for initial Service, Pod and node routing reconciliation before serving CNI requests. [Startup and recovery](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/cmd/daemon/run.go#L131) · [CNI readiness](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/cmd/daemon/run.go#L254) · [New veth](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/network/veth_linux.go#L105) · [Recovered veth](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/network/podveth_linux.go#L129)
-3. **Reconcile grants from the current snapshot.** One work queue coalesces add, update and delete events. A 15-second rescan picks up local CNI state changes that can complete independently of the watches. The watcher skips an unchanged result and replaces the nftables rules atomically. For a DNS backend change it removes old shared grants, updates pinned DNS membership, then installs the new grants. The DNS map and nftables table update in separate steps. [Watcher loop and ordering](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/watcher.go#L53)
-4. **Retry failed updates.** An initial reconcile error prevents CNI startup. After startup, the watcher attempts to replace the guard with the deny-only snapshot and clear DNS membership, then retries with rate limiting. If the fallback writes fail, the watcher reports the original and fallback errors. Verification during partial kernel write failures remains open. [Reconcile failure handling](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/watcher.go#L112)
+3. **Reconcile grants from current API reads.** The NodeAgent batches informer events and reads the current objects periodically. A complete read can renew the 45-second nftables lease, including when policy is unchanged. For a DNS backend change it removes old shared grants, updates pinned DNS membership, then installs the new grants. The DNS map and nftables table update in separate steps. [Watcher and ordering](../internal/servicepolicy/watcher.go) · [Recovery scope](vcluster-service-specification.md#reconciliation-and-recovery)
+4. **Retry failed updates.** An initial reconcile error prevents CNI startup. After startup, a failed API read leaves the existing kernel lease to expire. A failed policy write attempts to install a deny-only snapshot. The watcher retries both paths. Verification during partial kernel write failures remains open. [Reconcile failure handling](../internal/servicepolicy/watcher.go)
 
 The tested setup used `10.96.0.0/16` for Services and `10.244.0.0/16` for Pods. The TC reply path requires Linux kernel BTF, the conntrack lookup functions and conntrack mark support. Reserve interface group `0x4d4b` and conntrack mark mask `0x7fff0000` on participating workers. Bits 16–29 hold the generation and bit 30 steers Service replies. The guard preserves bits 0–15 and 31. Connections marked by the earlier bit-30-only version need to reconnect after upgrade. [Interface group](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/cmd/daemon/service.go#L12) · [Conntrack mark layout](../internal/servicepolicy/guard.go)
 
@@ -248,5 +281,5 @@ The VIP reuse fixture deletes the old Service while its backend holds a reply, e
 - **Admission webhook trust.** The kind lab's registered webhook CA was checked for the historically exposed key, and a server-side dry run verified tenant Pod admission. The installation check and rotation procedure apply separately to each cluster. [Webhook credential exposure and recovery](webhook-credential-exposure.md)
 - **Ownership.** The guard assumes administrator-controlled Namespace bindings and trusted EndpointSlice writers. The compiler checks stored object identity and ownership before compiling a tuple. Kubernetes admission and RBAC determine who can write those objects. [Backend validation](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/policy.go#L323)
 - **Workers and overlay.** The Service path assumes trusted origin workers and the existing VXLAN underlay. The receiving worker has the translated tuple. For remote CoreDNS requests it checks source and destination Pod membership and the DNS port. Broader overlay validation remains open. [VXLAN receive path](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/pkg/ebpf/bpf/node_router.c#L76)
-- **State and lifecycle.** VIP generation checks apply after the client worker installs the new snapshot and while conntrack can still identify the traffic as a Service flow. If the entry has expired or been removed, a later packet addressed directly to a Pod follows ordinary Pod policy. The generation record must outlive any marked entries for that VIP. Pod IP reuse within an unchanged Service, policy convergence delay and established TCP reply behavior after ordinary grant withdrawal remain separate validation cases. [Generation handling](../internal/servicepolicy/generation.go) · [Guard rules](../internal/servicepolicy/guard.go)
+- **State and lifecycle.** Generation checks apply after the client worker installs the new snapshot and while conntrack can still identify the traffic as a Service flow. If the entry has expired or been removed, a later packet addressed directly to a Pod follows ordinary Pod policy. The generation record must outlive any marked entries for that VIP. When the same Service IP is authorized for a different Pod UID at a previously used backend IP, its generation advances. A same-worker forward check also verifies the CNI veth associated with the compiled backend identity. The grant-withdrawal fixture holds both established TCP and UDP replies while a worker withdraws a Service grant. [Generation handling](../internal/servicepolicy/generation.go) · [Guard rules](../internal/servicepolicy/guard.go) · [Reply fixture](../hack/e2e/service-policy.py)
 - **Traffic classes.** Direct control-plane addresses, host networking, NodePort and LoadBalancer ingress, Service aliases, IPv6 and hairpin traffic need separate validation. The external HTTP result leaves external DNS and general egress open. The [Service findings and IEEE review response](service-review-findings.md) records the review coverage and remaining benchmark work.

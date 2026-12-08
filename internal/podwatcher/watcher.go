@@ -46,8 +46,10 @@ type Watcher struct {
 	podInformer cache.SharedIndexInformer
 	podLister   corelisters.PodLister
 
-	nodeInformer cache.SharedIndexInformer
-	nodeLister   corelisters.NodeLister
+	nodeInformer      cache.SharedIndexInformer
+	nodeLister        corelisters.NodeLister
+	namespaceInformer cache.SharedIndexInformer
+	namespaceLister   corelisters.NamespaceLister
 
 	queue workqueue.TypedRateLimitingInterface[string]
 
@@ -58,6 +60,17 @@ type Watcher struct {
 
 	ready     chan struct{}
 	readyOnce sync.Once
+}
+
+// SetNamespaceInformer supplies the authoritative Pod binding before Run.
+func (w *Watcher) SetNamespaceInformer(informer cache.SharedIndexInformer, lister corelisters.NamespaceLister) {
+	w.namespaceInformer = informer
+	w.namespaceLister = lister
+	informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(any) { w.queue.Add(fullSyncKey) },
+		UpdateFunc: w.onNamespaceUpdate,
+		DeleteFunc: func(any) { w.queue.Add(fullSyncKey) },
+	})
 }
 
 func New(
@@ -119,11 +132,14 @@ func (w *Watcher) Ready() <-chan struct{} {
 func (w *Watcher) Run(ctx context.Context) error {
 	defer w.queue.ShutDown()
 
-	if ok := cache.WaitForCacheSync(
-		ctx.Done(),
+	synced := []cache.InformerSynced{
 		w.podInformer.HasSynced,
 		w.nodeInformer.HasSynced,
-	); !ok {
+	}
+	if w.namespaceInformer != nil {
+		synced = append(synced, w.namespaceInformer.HasSynced)
+	}
+	if !cache.WaitForCacheSync(ctx.Done(), synced...) {
 		return fmt.Errorf("podwatcher: informer cache sync failed")
 	}
 

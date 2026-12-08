@@ -168,6 +168,26 @@ func TestDelPodKeepsAllocationWhenCleanupFails(t *testing.T) {
 	}
 }
 
+func TestDelPodKeepsAllocationUntilConnectionsArePurged(t *testing.T) {
+	ipam := &fakeNodeIPAM{allocation: testAllocation(), hasOwner: true}
+	connectionError := errors.New("conntrack purge failed")
+	network := &fakeNetwork{purgeErr: connectionError}
+	configurator := newTestConfigurator(t, ipam, network, &fakeDatapath{})
+	if err := configurator.DelPod(context.Background(), testRequest()); !errors.Is(err, connectionError) {
+		t.Fatalf("DEL returned %v, want conntrack purge failure", err)
+	}
+	if ipam.releaseCalls != 0 || !ipam.hasOwner {
+		t.Fatal("address was released before the conntrack purge succeeded")
+	}
+	network.purgeErr = nil
+	if err := configurator.DelPod(context.Background(), testRequest()); err != nil {
+		t.Fatal(err)
+	}
+	if ipam.releaseCalls != 1 || ipam.hasOwner {
+		t.Fatal("retry did not retire the address after purging conntrack")
+	}
+}
+
 func TestDelPodAllowsEmptyNetNS(t *testing.T) {
 	allocation := testAllocation()
 	ipam := &fakeNodeIPAM{
@@ -307,6 +327,10 @@ func (f *fakeNodeIPAM) Release(_ context.Context, _ nodeipam.Owner) error {
 	return nil
 }
 
+func (f *fakeNodeIPAM) Retire(ctx context.Context, owner nodeipam.Owner) error {
+	return f.Release(ctx, owner)
+}
+
 func (f *fakeNodeIPAM) Get(_ nodeipam.Owner) (nodeipam.Allocation, bool) {
 	return f.allocation, f.hasOwner
 }
@@ -320,6 +344,7 @@ type fakeNetwork struct {
 
 	setupErr  error
 	deleteErr error
+	purgeErr  error
 	checkErr  error
 	findErr   error
 
@@ -367,6 +392,9 @@ func (f *fakeNetwork) FindPodVeth(ip netip.Addr) (network.Veth, error) {
 	}
 	return veth, nil
 }
+
+func (f *fakeNetwork) PurgePodConnections(netip.Addr) error { return f.purgeErr }
+func (f *fakeNetwork) DisablePodVeth(network.Veth) error    { return nil }
 
 type fakeDatapath struct {
 	addErr     error

@@ -34,6 +34,7 @@ func TestEnsureIPv4Masquerade(t *testing.T) {
 	want := []string{
 		"-s", "10.244.0.0/16",
 		"!", "-d", "10.244.0.0/16",
+		"-m", "comment", "--comment", "misokube-pod-egress",
 		"-j", "MASQUERADE",
 	}
 	if !reflect.DeepEqual(fake.rulespec, want) {
@@ -59,6 +60,7 @@ func TestEnsureIPv4MasqueradeMasksPrefix(t *testing.T) {
 	want := []string{
 		"-s", "10.244.0.0/16",
 		"!", "-d", "10.244.0.0/16",
+		"-m", "comment", "--comment", "misokube-pod-egress",
 		"-j", "MASQUERADE",
 	}
 	if !reflect.DeepEqual(fake.rulespec, want) {

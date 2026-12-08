@@ -52,6 +52,27 @@ func TestAdmitPodAllowsDefaultTenant(t *testing.T) {
 	}
 }
 
+func TestAdmitPodUsesBoundNamespaceInsteadOfPodLabel(t *testing.T) {
+	ctx := context.Background()
+	server := newTestWebhookServer(readyTenant("tenant-a", 1))
+	if _, err := server.kubernetsClientset.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "bound", Labels: map[string]string{tenantmeta.NamespaceTenantLabel: "tenant-a"}},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	pod := tenantPod(tenantmeta.DefaultTenant)
+	pod.Namespace = "bound"
+	got, err := server.admitPod(ctx, podAdmissionRequest(t, pod))
+	if err != nil || !got.Allowed || len(got.Patch) == 0 {
+		t.Fatalf("expected scheduling patch for bound Namespace, got %+v, %v", got, err)
+	}
+	pod.Spec.HostNetwork = true
+	got, err = server.admitPod(ctx, podAdmissionRequest(t, pod))
+	if err != nil || got.Allowed {
+		t.Fatalf("expected denial for host networking in bound Namespace, got %+v, %v", got, err)
+	}
+}
+
 func TestAdmitPodRejectsUnknownTenant(
 	t *testing.T,
 ) {
@@ -375,9 +396,8 @@ func newTestWebhookServer(
 		misokubefake.NewSimpleClientset(
 			objects...,
 		),
-		fake.NewSimpleClientset(),
-		"",
-		"",
+		fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}),
+		nil,
 	)
 }
 

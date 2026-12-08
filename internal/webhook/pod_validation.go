@@ -40,10 +40,17 @@ func (ws *WebhookServer) admitPod(
 		)
 	}
 
-	tenantName := tenantmeta.ResolvePodTenant(
-		pod.Namespace,
-		pod.Labels,
-	)
+	namespace, err := ws.kubernetsClientset.CoreV1().Namespaces().Get(ctx, admissionRequest.Namespace, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("get Pod Namespace %q: %w", admissionRequest.Namespace, err)
+	}
+	tenantName, err := tenantmeta.TenantForPod(&pod, namespace)
+	if err != nil {
+		return createAdmissionResponse(false, err.Error()), nil
+	}
+	if namespace.Labels[tenantmeta.NamespaceTenantLabel] != "" && tenantName != tenantmeta.DefaultTenant && pod.Spec.HostNetwork {
+		return createAdmissionResponse(false, "host-networked Pods are not permitted in tenant Namespaces"), nil
+	}
 
 	if tenantName == tenantmeta.DefaultTenant {
 		return createAdmissionResponse(

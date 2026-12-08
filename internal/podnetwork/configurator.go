@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sync"
 
 	"github/misokube/internal/nodeipam"
 	"github/misokube/pkg/network"
@@ -25,6 +26,7 @@ var (
 type nodeIPAM interface {
 	Allocate(context.Context, nodeipam.Request) (nodeipam.Allocation, error)
 	Release(context.Context, nodeipam.Owner) error
+	Retire(context.Context, nodeipam.Owner) error
 	Get(nodeipam.Owner) (nodeipam.Allocation, bool)
 	List() []nodeipam.Allocation
 }
@@ -42,6 +44,34 @@ type networkOps interface {
 	DeleteVeth(netnsPath, ifName string) error
 	CheckVeth(netnsPath, ifName string, podIP netip.Addr) error
 	FindPodVeth(podIP netip.Addr) (network.Veth, error)
+	PurgePodConnections(podIP netip.Addr) error
+	DisablePodVeth(network.Veth) error
+}
+
+// Revoke disables an existing attachment while keeping its address reserved
+// for CNI DEL. The current allocation must still match the API snapshot.
+func (c *Configurator) Revoke(ctx context.Context, expected nodeipam.Allocation) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	current, ok := c.ipam.Get(expected.Owner)
+	if !ok || current != expected {
+		return nil
+	}
+	if _, revoked := c.revoked[expected.Owner]; revoked {
+		return nil
+	}
+	veth, err := c.network.FindPodVeth(current.IP)
+	if err == nil {
+		err = c.network.DisablePodVeth(veth)
+	}
+	if err != nil && !errors.Is(err, network.ErrPodVethNotFound) {
+		return fmt.Errorf("disable Pod veth for %s: %w", current.IP, err)
+	}
+	if err := c.datapath.DeleteLocalPod(ctx, current.IP); err != nil {
+		return err
+	}
+	c.revoked[expected.Owner] = struct{}{}
+	return nil
 }
 
 // localDatapath is the local pod datapath API required by the configurator.
@@ -53,6 +83,8 @@ type localDatapath interface {
 
 // Configurator creates and removes the network state for local pods.
 type Configurator struct {
+	mu       sync.Mutex
+	revoked  map[nodeipam.Owner]struct{}
 	ipam     nodeIPAM
 	network  networkOps
 	datapath localDatapath
@@ -82,6 +114,7 @@ func New(
 	}
 
 	return &Configurator{
+		revoked:    make(map[nodeipam.Owner]struct{}),
 		ipam:       ipam,
 		network:    network,
 		datapath:   datapath,
@@ -100,7 +133,12 @@ func (c *Configurator) AddPod(ctx context.Context, req Request) (Result, error) 
 		return Result{}, err
 	}
 
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	owner := ownerFromRequest(req)
+	if _, revoked := c.revoked[owner]; revoked {
+		return Result{}, fmt.Errorf("Pod attachment has been revoked")
+	}
 	allocation, err := c.ipam.Allocate(ctx, nodeipam.Request{
 		Owner:    owner,
 		PodUID:   req.PodUID,
@@ -165,6 +203,8 @@ func (c *Configurator) DelPod(ctx context.Context, req Request) error {
 		return err
 	}
 
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	owner := ownerFromRequest(req)
 	allocation, ok := c.ipam.Get(owner)
 	if !ok {
@@ -187,9 +227,13 @@ func (c *Configurator) DelPod(ctx context.Context, req Request) error {
 		return errors.Join(datapathErr, networkErr)
 	}
 
-	if err := c.ipam.Release(ctx, owner); err != nil {
-		return fmt.Errorf("release pod IP %s: %w", allocation.IP, err)
+	if err := c.network.PurgePodConnections(allocation.IP); err != nil {
+		return fmt.Errorf("remove Pod connection state: %w", err)
 	}
+	if err := c.ipam.Retire(ctx, owner); err != nil {
+		return fmt.Errorf("retire pod IP %s: %w", allocation.IP, err)
+	}
+	delete(c.revoked, owner)
 
 	return nil
 }

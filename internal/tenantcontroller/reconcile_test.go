@@ -142,3 +142,43 @@ func containsString(values []string, want string) bool {
 
 	return false
 }
+
+func TestTenantDeletionWaitsForBoundNamespaceWithNoPods(t *testing.T) {
+	ctx := context.Background()
+	tenant := &misokubev1.Tenant{ObjectMeta: metav1.ObjectMeta{
+		Name: "tenant-a", Finalizers: []string{tenantFinalizer},
+	}}
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "misokube-tenant-a", Labels: map[string]string{tenantmeta.NamespaceTenantLabel: tenant.Name},
+	}}
+	kube := fake.NewSimpleClientset(namespace)
+	tenants := misokubefake.NewSimpleClientset(tenant)
+	controller := &Controller{
+		logger: klog.Background(), kube: kube, misokube: tenants, pods: newKubePodReader(kube),
+		queue: workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]()),
+	}
+	defer controller.queue.ShutDown()
+	if err := controller.reconcileDelete(ctx, tenant); err != nil {
+		t.Fatal(err)
+	}
+	current, err := tenants.MIsoKubeV1().Tenants().Get(ctx, tenant.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsString(current.Finalizers, tenantFinalizer) {
+		t.Fatal("tenant finalizer was removed while a bound Namespace still existed")
+	}
+	if err := kube.CoreV1().Namespaces().Delete(ctx, namespace.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.reconcileDelete(ctx, current); err != nil {
+		t.Fatal(err)
+	}
+	current, err = tenants.MIsoKubeV1().Tenants().Get(ctx, tenant.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if containsString(current.Finalizers, tenantFinalizer) {
+		t.Fatal("tenant finalizer remained after the bound Namespace was removed")
+	}
+}

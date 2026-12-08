@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: Go checks (${{ matrix.name }})
+    if: github.event.deleted != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: MIsoKube
+            module: .
+          - name: Tenant API
+            module: tenant-api/tenant-api
+    defaults:
+      run:
+        working-directory: ${{ matrix.module }}
+    env:
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
+        with:
+          go-version: '1.27.4'
+          cache-dependency-path: ${{ matrix.module }}/go.sum
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -count=1 ./...
+
+  manifests:
+    name: Production manifest rendering
+    if: github.event.deleted != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install kubectl
+        working-directory: ${{ runner.temp }}
+        env:
+          KUBECTL_VERSION: v1.36.7
+        run: |
+          base="https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64"
+          curl --fail --silent --show-error --location "$base/kubectl" -o kubectl
+          curl --fail --silent --show-error --location "$base/kubectl.sha256" -o kubectl.sha256
+          printf '%s  kubectl\n' "$(cat kubectl.sha256)" | sha256sum --check
+          chmod +x kubectl
+          printf '%s\n' "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Install Helm and manifest checker dependencies
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=helm-v4.3.1-linux-amd64.tar.gz
+          curl --fail --silent --show-error --location "https://get.helm.sh/$archive" -o "$archive"
+          printf '%s  %s\n' '0403a88ae20913d11b10a2467b50087721fea7581736da6b9d3992f5357fe54b' "$archive" | sha256sum --check
+          tar -xzf "$archive" linux-amd64/helm
+          install -m 0755 linux-amd64/helm "$RUNNER_TEMP/helm"
+          python3 -m venv "$RUNNER_TEMP/chart-check"
+          "$RUNNER_TEMP/chart-check/bin/pip" install PyYAML==6.0.2
+      - name: Render production configuration and compare the Helm chart
+        env:
+          MISOKUBE_POD_CIDR: 10.244.0.0/16
+          VCLUSTER_HOST_API_IP: 10.80.1.10
+          VCLUSTER_EXTERNAL_HOST: vclusters.example.invalid
+        run: |
+          digest=$(printf '%064d' 1)
+          export MISOKUBE_DAEMON_IMAGE="example.invalid/daemon@sha256:$digest"
+          export MISOKUBE_ORCHESTRATOR_IMAGE="example.invalid/orchestrator@sha256:$digest"
+          export MISOKUBE_CNI_IMAGE="example.invalid/cni@sha256:$digest"
+          export MISOKUBE_TENANT_API_IMAGE="example.invalid/tenant-api@sha256:$digest"
+          bash -n hack/install/enroll-tenant.sh
+          make render-production > "$RUNNER_TEMP/misokube.yaml"
+          cat > "$RUNNER_TEMP/helm-values.yaml" <<EOF
+          images:
+            daemon: "$MISOKUBE_DAEMON_IMAGE"
+            orchestrator: "$MISOKUBE_ORCHESTRATOR_IMAGE"
+            cni: "$MISOKUBE_CNI_IMAGE"
+            tenantAPI: "$MISOKUBE_TENANT_API_IMAGE"
+          network:
+            podCIDR: "$MISOKUBE_POD_CIDR"
+            hostAPIIPv4: "$VCLUSTER_HOST_API_IP"
+            vclusterExternalHost: "$VCLUSTER_EXTERNAL_HOST"
+          EOF
+          bash hack/install/package-chart.sh "$RUNNER_TEMP/charts"
+          charts=("$RUNNER_TEMP"/charts/misokube-*.tgz)
+          test "${#charts[@]}" -eq 1
+          helm lint --strict --namespace misokube-system -f "$RUNNER_TEMP/helm-values.yaml" "${charts[0]}"
+          helm template misokube "${charts[0]}" --namespace misokube-system --include-crds \
+            -f "$RUNNER_TEMP/helm-values.yaml" > "$RUNNER_TEMP/misokube-helm.yaml"
+          "$RUNNER_TEMP/chart-check/bin/python" hack/install/check-chart-parity.py \
+            "$RUNNER_TEMP/misokube.yaml" "$RUNNER_TEMP/misokube-helm.yaml"

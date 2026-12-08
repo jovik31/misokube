@@ -2,15 +2,22 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"time"
 
 	"github/misokube/internal/tenantcontroller"
 	"github/misokube/internal/webhook"
 	misokubeclient "github/misokube/pkg/generated/clientset/versioned"
 	misokubeinformers "github/misokube/pkg/generated/informers/externalversions"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/leaderelection"
+	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/klog/v2"
 	metricsclient "k8s.io/metrics/pkg/client/clientset/versioned"
 )
@@ -49,7 +56,7 @@ func run(
 		)
 	}
 
-	tlsFiles, err := webhook.GenerateTLSFiles(
+	tlsConfig, caBundle, err := webhook.LoadServingTLS(
 		webhook.WebhookServiceName,
 		cfg.webhookNamespace,
 		cfg.webhookTLSDir,
@@ -61,23 +68,10 @@ func run(
 		)
 	}
 
-	if err := webhook.EnsureMutatingWebhookConfiguration(
-		ctx,
-		kubeClient,
-		cfg.webhookNamespace,
-		tlsFiles.CABundle,
-	); err != nil {
-		return fmt.Errorf(
-			"register Pod admission webhook: %w",
-			err,
-		)
-	}
-
 	webhookServer := webhook.NewWebhookServer(
 		misokubeClient,
 		kubeClient,
-		tlsFiles.CertFile,
-		tlsFiles.KeyFile,
+		tlsConfig,
 	)
 
 	coreFactory := informers.NewSharedInformerFactory(
@@ -118,16 +112,59 @@ func run(
 	coreFactory.Start(runCtx.Done())
 	misokubeFactory.Start(runCtx.Done())
 
-	controllerErr := make(chan error, 1)
-
-	go func() {
-		controllerErr <- controller.Run(runCtx)
-	}()
-
 	webhookErr := make(chan error, 1)
 
 	go func() {
 		webhookErr <- webhookServer.Run(runCtx)
+	}()
+
+	select {
+	case <-webhookServer.Ready():
+	case err := <-webhookErr:
+		return fmt.Errorf("start Pod admission listener: %w", err)
+	case <-runCtx.Done():
+		return nil
+	}
+	identity, err := os.Hostname()
+	if err != nil {
+		return fmt.Errorf("get tenant controller election identity: %w", err)
+	}
+	identity += "/" + string(uuid.NewUUID())
+	controllerErr := make(chan error, 1)
+	elector, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
+		Lock: &resourcelock.LeaseLock{
+			LeaseMeta:  metav1.ObjectMeta{Name: "misokube-orchestrator", Namespace: cfg.webhookNamespace},
+			Client:     kubeClient.CoordinationV1(),
+			LockConfig: resourcelock.ResourceLockConfig{Identity: identity},
+		},
+		LeaseDuration: 15 * time.Second,
+		RenewDeadline: 10 * time.Second,
+		RetryPeriod:   2 * time.Second,
+		Callbacks: leaderelection.LeaderCallbacks{
+			OnStartedLeading: func(leaderCtx context.Context) {
+				err := webhook.EnsureMutatingWebhookConfiguration(leaderCtx, kubeClient, cfg.webhookNamespace, caBundle)
+				if err != nil {
+					err = fmt.Errorf("register Pod admission webhook: %w", err)
+				} else {
+					err = controller.Run(leaderCtx)
+				}
+				select {
+				case controllerErr <- err:
+				case <-leaderCtx.Done():
+				}
+			},
+			OnStoppedLeading: func() {},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("prepare tenant controller election: %w", err)
+	}
+	go func() {
+		elector.Run(runCtx)
+		select {
+		case controllerErr <- errors.New("tenant controller leadership ended"):
+		case <-runCtx.Done():
+		}
 	}()
 
 	logger.Info(

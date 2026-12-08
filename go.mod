@@ -19,6 +19,7 @@ require (
 	github.com/containernetworking/plugins v1.7.1
 	github.com/safchain/ethtool v0.5.10
 	github.com/vishvananda/netlink v1.3.1
+	golang.org/x/sync v0.18.0
 	golang.org/x/sys v0.38.0
 	sigs.k8s.io/knftables v0.0.18
 	sigs.k8s.io/structured-merge-diff/v6 v6.3.0
@@ -50,7 +51,6 @@ require (
 	golang.org/x/mod v0.29.0 // indirect
 	golang.org/x/net v0.47.0 // indirect
 	golang.org/x/oauth2 v0.30.0 // indirect
-	golang.org/x/sync v0.18.0 // indirect
 	golang.org/x/term v0.37.0 // indirect
 	golang.org/x/text v0.31.0 // indirect
 	golang.org/x/time v0.12.0 // indirect

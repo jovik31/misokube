@@ -6,9 +6,12 @@ import (
 	"testing"
 
 	misokubev1 "github/misokube/pkg/api/misokube.com/v1"
+	"github/misokube/pkg/tenantmeta"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 )
@@ -20,11 +23,115 @@ func TestCompileTenantServicePolicy(t *testing.T) {
 		Sources: []Source{{IP: netip.MustParseAddr("10.244.1.9"), IfIndex: 10}},
 		Backends: []Backend{{
 			VIP: netip.MustParseAddr("10.96.0.30"), Protocol: corev1.ProtocolUDP, Port: 90,
-			IP: netip.MustParseAddr("10.244.2.7"), TargetPort: 9090,
+			IP: netip.MustParseAddr("10.244.2.7"), TargetPort: 9090, PodUID: "backend",
 		}},
 	}}
 	if got := f.compile(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("Compile() = %+v, want %+v", got, want)
+	}
+}
+
+func TestBindLocalBackendsUsesExactPodIdentity(t *testing.T) {
+	f := newPolicyFixture()
+	policies := f.compile()
+	backend := &policies[0].Backends[0]
+	old := LocalPod{IP: backend.IP, UID: backend.PodUID, IfIndex: 21, IfName: "veth-old"}
+	bindLocalBackends(policies, []LocalPod{old})
+	if backend.localIfIndex != old.IfIndex || backend.localIfName != old.IfName {
+		t.Fatalf("backend missing verified local veth: %+v", backend)
+	}
+	newPod := LocalPod{IP: backend.IP, UID: "replacement", IfIndex: 25, IfName: "veth-new"}
+	bindLocalBackends(policies, []LocalPod{newPod})
+	if backend.localIfIndex != 0 || backend.localIfName != "" {
+		t.Fatalf("old endpoint authorized a different Pod at the same IP: %+v", backend)
+	}
+}
+
+func TestCompileRequiresRegisteredVClusterAPIOwners(t *testing.T) {
+	f := newPolicyFixture()
+	f.namespaces[1].Annotations = map[string]string{tenantmeta.VClusterAnnotation: "blue"}
+	f.service.Name = "blue"
+	f.service.Spec.Type = corev1.ServiceTypeNodePort
+	f.service.Spec.Selector = map[string]string{"app": "vcluster", "release": "blue"}
+	f.pods[2].Labels = f.service.Spec.Selector
+	f.service.Spec.Ports = []corev1.ServicePort{
+		{Name: "https", Protocol: corev1.ProtocolTCP, Port: 443, TargetPort: intstr.FromInt32(8443), NodePort: 31234},
+		{Name: "kubelet", Protocol: corev1.ProtocolTCP, Port: 10250, TargetPort: intstr.FromInt32(8443), NodePort: 31235},
+	}
+	f.slice.Labels[discoveryv1.LabelServiceName] = "blue"
+	f.slice.OwnerReferences[0].Name = "blue"
+	f.slice.Ports = []discoveryv1.EndpointPort{
+		{Name: ptr.To("https"), Protocol: ptr.To(corev1.ProtocolTCP), Port: ptr.To(int32(8443))},
+		{Name: ptr.To("kubelet"), Protocol: ptr.To(corev1.ProtocolTCP), Port: ptr.To(int32(8443))},
+	}
+
+	pod := f.pods[2]
+	pod.Name = "blue-template-pod"
+	f.slice.Endpoints[0].TargetRef.Name = pod.Name
+	pod.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "blue-template", UID: "rs", Controller: ptr.To(true),
+	}}
+	deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+		Name: "blue", Namespace: pod.Namespace, UID: "deployment",
+	}}
+	replicaSet := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{
+		Name: "blue-template", Namespace: pod.Namespace, UID: "rs",
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "apps/v1", Kind: "Deployment", Name: "blue", UID: "deployment", Controller: ptr.To(true),
+		}},
+	}}
+	compileAPI := func(input policyInputs) ([]TenantPolicy, string) {
+		decisions := make(map[types.NamespacedName]serviceDecision)
+		got := compile(netip.MustParsePrefix("10.96.0.0/12"), f.tenants, f.namespaces,
+			[]*corev1.Service{f.service}, []*discoveryv1.EndpointSlice{f.slice}, f.pods, f.locals,
+			indexVClusterWorkloads(input), decisions)
+		return got, decisions[types.NamespacedName{Namespace: f.service.Namespace, Name: f.service.Name}].reason
+	}
+	requireHTTPS := func(input policyInputs) {
+		t.Helper()
+		got, reason := compileAPI(input)
+		if len(got) != 1 || got[0].Tenant != "blue" || len(got[0].Sources) != 1 ||
+			len(got[0].Backends) != 1 || got[0].Backends[0].Port != 443 || got[0].Backends[0].TargetPort != 8443 {
+			t.Fatalf("expected only the tenant API VIP and port, got %+v (%q)", got, reason)
+		}
+	}
+	requireUnverified := func(input policyInputs) {
+		t.Helper()
+		got, reason := compileAPI(input)
+		if len(got) != 0 || reason != "unverified_vcluster_api_backend" {
+			t.Fatalf("expected no grant for an unverified API backend, got %+v (%q)", got, reason)
+		}
+	}
+	legacy := policyInputs{deployments: []*appsv1.Deployment{deployment}, replicaSets: []*appsv1.ReplicaSet{replicaSet}}
+	requireHTTPS(legacy)
+	requireUnverified(policyInputs{})
+	replicaSet.OwnerReferences[0].UID = "previous-deployment"
+	requireUnverified(legacy)
+
+	f.service.Spec.Type = corev1.ServiceTypeClusterIP
+	for i := range f.service.Spec.Ports {
+		f.service.Spec.Ports[i].NodePort = 0
+	}
+	pod.Name = "blue-0"
+	f.slice.Endpoints[0].TargetRef.Name = pod.Name
+	pod.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "apps/v1", Kind: "StatefulSet", Name: "blue", UID: "set", Controller: ptr.To(true),
+	}}
+	statefulSet := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{
+		Name: "blue", Namespace: pod.Namespace, UID: "set",
+	}}
+	persistent := policyInputs{statefulSets: []*appsv1.StatefulSet{statefulSet}}
+	requireHTTPS(persistent)
+	statefulSet.UID = "replacement"
+	requireUnverified(persistent)
+	statefulSet.UID = "set"
+	pod.Labels = map[string]string{"app": "vcluster", "release": "blue", "vcluster.loft.sh/managed-by": "blue"}
+	requireUnverified(persistent)
+
+	f.service.Spec.Type = corev1.ServiceTypeNodePort
+	f.namespaces[1].Annotations = nil
+	if got, _ := compileAPI(persistent); len(got) != 0 {
+		t.Fatalf("unregistered NodePort Service was granted access: %+v", got)
 	}
 }
 
@@ -35,6 +142,12 @@ func TestCompileRejectsUnverifiedServiceState(t *testing.T) {
 	}{
 		{"tenant deleted", func(f *policyFixture) { f.tenants[0].DeletionTimestamp = ptr.To(metav1.Now()) }},
 		{"namespace unbound", func(f *policyFixture) { f.namespaces[0].Labels = nil }},
+		{"client Namespace registration disagrees with tenant", func(f *policyFixture) {
+			f.namespaces[0].Annotations = map[string]string{tenantmeta.VClusterAnnotation: "red"}
+		}},
+		{"Service Namespace registration disagrees with tenant", func(f *policyFixture) {
+			f.namespaces[1].Annotations = map[string]string{tenantmeta.VClusterAnnotation: "red"}
+		}},
 		{"stale source UID", func(f *policyFixture) { f.locals[0].UID = "old-source" }},
 		{"source IP not owned", func(f *policyFixture) { f.locals[0].IP = netip.MustParseAddr("10.244.1.20") }},
 		{"stale EndpointSlice owner", func(f *policyFixture) { f.service.UID = "new-service" }},
@@ -53,6 +166,28 @@ func TestCompileRejectsUnverifiedServiceState(t *testing.T) {
 				t.Fatalf("Compile() = %+v, want no grants", got)
 			}
 		})
+	}
+}
+
+func TestCompileRejectsStaleControllerEndpointAfterPodIPReuse(t *testing.T) {
+	f := newPolicyFixture()
+	replacement := f.pods[2].DeepCopy()
+	replacement.UID = "replacement"
+	f.pods[2] = replacement
+	name := f.service.Namespace + "/" + f.service.Name
+	freshCompile := func() ([]TenantPolicy, string) {
+		decisions := make(map[types.NamespacedName]serviceDecision)
+		policies := compile(netip.MustParsePrefix("10.96.0.0/12"), f.tenants, f.namespaces,
+			[]*corev1.Service{f.service}, []*discoveryv1.EndpointSlice{f.slice}, f.pods, f.locals, vclusterWorkloads{}, decisions)
+		key := types.NamespacedName{Namespace: f.service.Namespace, Name: f.service.Name}
+		return policies, decisions[key].reason
+	}
+	if got, reason := freshCompile(); len(got) != 0 || reason != "unverified_endpoint_pod" {
+		t.Fatalf("%s stale controller EndpointSlice: policies = %+v, reason = %q", name, got, reason)
+	}
+	f.slice.Endpoints[0].TargetRef.UID = replacement.UID
+	if got, reason := freshCompile(); len(got) != 1 || reason != "" {
+		t.Fatalf("%s refreshed controller EndpointSlice: policies = %+v, reason = %q", name, got, reason)
 	}
 }
 

@@ -64,6 +64,8 @@ func (c *Controller) reconcileKey(ctx context.Context, key string) error {
 
 	if assignment.reason == "ScaleDownBlocked" {
 		c.queue.AddAfter(tenant.Name, blockedRetryDelay)
+	} else if assignment.reason == "InsufficientNodes" {
+		c.queue.AddAfter(tenant.Name, 3*blockedRetryDelay)
 	}
 
 	return nil
@@ -74,6 +76,19 @@ func (c *Controller) reconcileDelete(
 	tenant *misokubev1.Tenant,
 ) error {
 	if !slices.Contains(tenant.Finalizers, tenantFinalizer) {
+		return nil
+	}
+
+	bound, err := c.kube.CoreV1().Namespaces().List(ctx, metav1.ListOptions{
+		LabelSelector: labels.Set{tenantmeta.NamespaceTenantLabel: tenant.Name}.String(),
+	})
+	if err != nil {
+		return fmt.Errorf("list Namespaces bound to tenant %s: %w", tenant.Name, err)
+	}
+	if len(bound.Items) != 0 {
+		c.logger.Info("tenant deletion waits for bound Namespaces",
+			"tenant", tenant.Name, "namespaces", len(bound.Items))
+		c.queue.AddAfter(tenant.Name, blockedRetryDelay)
 		return nil
 	}
 

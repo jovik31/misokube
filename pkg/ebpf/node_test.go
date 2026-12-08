@@ -2,6 +2,7 @@ package ebpf
 
 import (
 	"errors"
+	"net/netip"
 	"testing"
 )
 
@@ -186,3 +187,5 @@ func (f *fakeNodeProgramHandle) Close() error {
 	f.closeCalls++
 	return f.closeErr
 }
+
+func (*fakeNodeProgramHandle) ReplacePeerVTEPs(map[netip.Addr][6]byte) error { return nil }

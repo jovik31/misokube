@@ -35,6 +35,7 @@ KIND_GOARCH    ?= amd64
 RBAC_ORCHESTRATOR_DIR ?= config/rbac/orchestrator
 RBAC_DAEMON_DIR       ?= config/rbac/daemon
 CRD_DIR               ?= config/crd/bases
+ADMISSION_DIR         ?= config/admission
 
 LOCAL_DEPLOYMENT      ?= config/cluster/local_daemon.yaml
 WEBHOOK_CONFIGURATION ?= misokube-pod-admission
@@ -175,7 +176,32 @@ install: manifests ## Generate and install MIsoKube CRDs, RBAC, daemon, and orch
 	$(KUBECTL) apply -f $(CRD_DIR)
 	$(KUBECTL) apply -f $(RBAC_DAEMON_DIR)
 	$(KUBECTL) apply -f $(RBAC_ORCHESTRATOR_DIR)
+	$(KUBECTL) apply -f $(ADMISSION_DIR)
 	$(KUBECTL) apply -f $(LOCAL_DEPLOYMENT)
+
+.PHONY: render-production
+render-production: ## Render production manifests from the configured image digests and addresses
+	@bash hack/install/production.sh render
+
+.PHONY: install-production
+install-production: ## Apply the configured production manifests to PRODUCTION_CONTEXT
+	@bash hack/install/production.sh apply "$(PRODUCTION_CONTEXT)"
+
+.PHONY: preflight-production
+preflight-production: ## Check the cluster API and Pod CIDRs before installing
+	@bash hack/install/preflight.sh "$(PRODUCTION_CONTEXT)" "$$MISOKUBE_POD_CIDR"
+
+.PHONY: verify-production
+verify-production: ## Exercise admission, DNS, Service and cross-worker Pod traffic
+	@bash hack/install/verify-production.sh "$(PRODUCTION_CONTEXT)"
+
+.PHONY: bootstrap-production
+bootstrap-production: ## Apply the platform namespace, Tenant CRD, and default Tenant
+	@bash hack/install/production.sh bootstrap "$(PRODUCTION_CONTEXT)"
+
+.PHONY: package-helm
+package-helm: ## Package the MIsoKube chart under bin/helm
+	@bash hack/install/package-chart.sh bin/helm
 
 
 ##@ kind cluster
@@ -203,6 +229,12 @@ kind-cluster-check: ## Fail if the main MIsoKube kind cluster does not exist
 		echo "run: make kind-cluster"; \
 		exit 1; \
 	}
+
+KIND_REGISTRY_PORT ?= 5005
+
+.PHONY: kind-release-registry
+kind-release-registry: kind-cluster-check ## Attach the local Docker registry to the selected kind cluster
+	@bash hack/e2e/kind-release-registry.sh "$(KIND_CLUSTER_NAME)" "$(KIND_REGISTRY_PORT)"
 
 .PHONY: kind-cluster-delete
 kind-cluster-delete: ## Delete the main MIsoKube kind cluster
@@ -235,13 +267,19 @@ kind-load-images: kind-load-daemon-image kind-load-orchestrator-image kind-load-
 ##@ Local kind deployment
 
 .PHONY: kind-install-manifests
-kind-install-manifests: manifests kind-cluster-check ## Install MIsoKube CRDs and generated RBAC into the kind cluster
+kind-install-manifests: manifests kind-cluster-check ## Install MIsoKube CRDs, RBAC and admission policy into the kind cluster
 	kubectl --context $(KIND_CONTEXT) apply -f $(CRD_DIR)
 	kubectl --context $(KIND_CONTEXT) apply -f $(RBAC_DAEMON_DIR)
 	kubectl --context $(KIND_CONTEXT) apply -f $(RBAC_ORCHESTRATOR_DIR)
+	kubectl --context $(KIND_CONTEXT) apply -f $(ADMISSION_DIR)
+
+.PHONY: kind-webhook-tls
+kind-webhook-tls: kind-cluster-check ## Issue the disposable kind cluster webhook certificate
+	bash hack/e2e/kind-webhook-tls.sh "$(KIND_CONTEXT)"
 
 .PHONY: kind-apply
-kind-apply: kind-install-manifests ## Apply daemon + orchestrator local E2E manifest
+kind-apply: kind-install-manifests kind-webhook-tls ## Apply daemon + orchestrator local E2E manifest
+	bash hack/e2e/kind-storage-api.sh "$(KIND_CONTEXT)"
 	kubectl --context $(KIND_CONTEXT) apply -f $(LOCAL_DEPLOYMENT)
 
 .PHONY: kind-rollout
@@ -298,8 +336,18 @@ kind-service-revocation-test: kind-cluster-check ## Test delayed Service replies
 kind-service-vip-reuse-test: kind-cluster-check ## Test tenant and flow isolation when a Service ClusterIP is reused
 	python3 hack/e2e/service-policy.py --context $(KIND_CONTEXT) --vip-reuse
 
+.PHONY: kind-vcluster-service-test
+kind-vcluster-service-test: kind-cluster-check ## Run the vCluster Service acceptance suite on two provisioned tenants
+	PYTHONDONTWRITEBYTECODE=1 python3 hack/e2e/vcluster-service.py --context "$(KIND_CONTEXT)" \
+		--blue-vcluster "$(BLUE_VCLUSTER)" --blue-kubeconfig "$(BLUE_KUBECONFIG)" \
+		--red-vcluster "$(RED_VCLUSTER)" --red-kubeconfig "$(RED_KUBECONFIG)" $(VCLUSTER_TEST_FLAGS)
+
+.PHONY: kind-vcluster-scale-test
+kind-vcluster-scale-test: kind-cluster-check ## Run Service traffic and churn across three workers and multiple vClusters
+	PYTHONDONTWRITEBYTECODE=1 python3 hack/e2e/vcluster-scale.py --context "$(KIND_CONTEXT)" $(VCLUSTER_SCALE_FLAGS)
+
 .PHONY: kind-e2e-test
-kind-e2e-test: ## Recreate the cluster, deploy MIsoKube and fixtures, then run the E2E test battery
+kind-e2e-test: ## Recreate kind, deploy MIsoKube, and run the legacy connectivity suite
 	-$(MAKE) kind-cluster-delete
 	$(MAKE) kind-e2e
 	$(MAKE) kind-e2e-fixtures

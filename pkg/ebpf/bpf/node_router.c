@@ -1,6 +1,29 @@
 #include "common.h"
 #ifdef MISOKUBE_SERVICE_REPLIES
 #include "service_reply.h"
+
+struct peer_mac {
+    __u8 bytes[ETH_ALEN];
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 4096);
+    __type(key, __be32);
+    __type(value, struct peer_mac);
+} tc_peer_vteps SEC(".maps");
+
+static __always_inline int is_peer_vtep(const struct ethhdr *eth, __be32 ip)
+{
+    const struct peer_mac *peer = bpf_map_lookup_elem(&tc_peer_vteps, &ip);
+    if (!peer)
+        return 0;
+    for (int i = 0; i < ETH_ALEN; i++) {
+        if (peer->bytes[i] != eth->h_source[i])
+            return 0;
+    }
+    return 1;
+}
 #endif
 
 struct {
@@ -29,6 +52,9 @@ struct {
 
 static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 direction)
 {
+#ifdef MISOKUBE_SERVICE_REPLIES
+    skb->mark &= ~POD_FORWARD_MARK;
+#endif
     void *data     = (void *)(long)skb->data;
     void *data_end = (void *)(long)skb->data_end;
 
@@ -37,9 +63,14 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
     if ((void *)(eth + 1) > data_end)
         return TC_ACT_OK;
 
-    // Only handle IPv4
+    // Managed VXLAN transports IPv4 and its ARP adjacency traffic.
+#ifdef MISOKUBE_SERVICE_REPLIES
+    if (eth->h_proto != bpf_htons(ETH_P_IP))
+        return eth->h_proto == bpf_htons(ETH_P_ARP) ? TC_ACT_OK : TC_ACT_SHOT;
+#else
     if (eth->h_proto != bpf_htons(ETH_P_IP))
         return TC_ACT_OK;
+#endif
 
     // Parse IP header
     struct iphdr *iph = (void *)(eth + 1);
@@ -94,9 +125,20 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
         return drop_service_traffic(stats);
     }
 
-    if (src_info && dst_info &&
-        is_service_default_tenant(src_info->tenant) != is_service_default_tenant(dst_info->tenant))
-        return drop_service_traffic(stats);
+    if (dst_info && dst_info->veth_ifindex != (__u32)-1) {
+        // kube-proxy can SNAT cross-node host ingress to the sending VTEP.
+        // Keep verified node traffic in Linux and isolate ordinary Pod flows.
+        if (!src_info && is_peer_vtep(eth, iph->saddr))
+            return TC_ACT_OK;
+        if (!src_info || src_info->veth_ifindex != (__u32)-1 ||
+            !same_service_tenant(src_info->tenant, dst_info->tenant) ||
+            !is_current_direct_pair(iph, dst_info->tenant))
+            return drop_service_traffic(stats);
+        if (is_tcp_or_udp(iph)) {
+            skb->mark |= POD_FORWARD_MARK;
+            return TC_ACT_OK;
+        }
+    }
 
     if (!l4_valid)
         return TC_ACT_OK;

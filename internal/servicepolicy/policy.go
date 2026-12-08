@@ -13,32 +13,36 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/apimachinery/pkg/util/validation"
 )
 
-const namespaceTenantLabel = "misokube.com/tenant"
+const namespaceTenantLabel = tenantmeta.NamespaceTenantLabel
 
 // LocalPod identifies a Pod whose host veth is managed by the local CNI.
 type LocalPod struct {
 	IP      netip.Addr
 	IfIndex int
+	IfName  string
 	UID     types.UID
 }
 
 // Source binds a local Pod IP to its ingress interface.
 type Source struct {
 	IfIndex int
+	IfName  string
 	IP      netip.Addr
 }
 
 // Backend binds an original Service tuple to a permitted translated endpoint.
 type Backend struct {
-	VIP        netip.Addr
-	Protocol   corev1.Protocol
-	Port       uint16
-	IP         netip.Addr
-	TargetPort uint16
-	allocation allocationIdentity
+	VIP          netip.Addr
+	Protocol     corev1.Protocol
+	Port         uint16
+	IP           netip.Addr
+	TargetPort   uint16
+	PodUID       types.UID
+	localIfIndex int
+	localIfName  string
+	allocation   allocationIdentity
 }
 
 // TenantPolicy pairs local sources with the Service backends they may reach.
@@ -46,6 +50,12 @@ type TenantPolicy struct {
 	Tenant   string
 	Sources  []Source
 	Backends []Backend
+}
+
+type serviceDecision struct {
+	tenant string
+	vip    string
+	reason string
 }
 
 // Compile compiles grants from the current informer and local CNI snapshots.
@@ -59,6 +69,20 @@ func Compile(
 	endpointSlices []*discoveryv1.EndpointSlice,
 	pods []*corev1.Pod,
 	localPods []LocalPod,
+) []TenantPolicy {
+	return compile(serviceCIDR, tenants, namespaces, services, endpointSlices, pods, localPods, vclusterWorkloads{}, nil)
+}
+
+func compile(
+	serviceCIDR netip.Prefix,
+	tenants []*misokubev1.Tenant,
+	namespaces []*corev1.Namespace,
+	services []*corev1.Service,
+	endpointSlices []*discoveryv1.EndpointSlice,
+	pods []*corev1.Pod,
+	localPods []LocalPod,
+	workloads vclusterWorkloads,
+	decisions map[types.NamespacedName]serviceDecision,
 ) []TenantPolicy {
 	if !serviceCIDR.IsValid() || !serviceCIDR.Addr().Is4() {
 		return nil
@@ -85,17 +109,33 @@ func Compile(
 		if service == nil {
 			continue
 		}
-		tenant := tenantOf(byNamespace[service.Namespace], byTenant)
+		namespace := byNamespace[service.Namespace]
+		tenant := tenantOf(namespace, byTenant)
 		if len(sources[tenant]) == 0 {
 			continue
 		}
 		vip, parsed := ipv4ClusterIP(service)
-		name := types.NamespacedName{Namespace: service.Namespace, Name: service.Name}
-		if !parsed || !serviceCIDR.Contains(vip) || servicesByIP[vip] != service ||
-			servicesByUID[service.UID] != service || servicesByName[name] != service {
-			continue
+		virtualAPI := tenantmeta.RegisteredVCluster(namespace) == service.Name
+		if virtualAPI {
+			vip, parsed = vclusterAPIVIP(service, tenant)
 		}
-		rows := serviceBackends(service, vip, slicesByService[name], podsByUID, podsByIP)
+		name := types.NamespacedName{Namespace: service.Namespace, Name: service.Name}
+		var rows []Backend
+		var reason string
+		switch {
+		case !parsed || !serviceCIDR.Contains(vip):
+			reason = "unsupported_frontend"
+		case servicesByIP[vip] != service || servicesByUID[service.UID] != service || servicesByName[name] != service:
+			reason = "ambiguous_service_identity"
+		default:
+			rows, reason = serviceBackends(service, vip, slicesByService[name], podsByUID, podsByIP)
+			if virtualAPI && len(rows) != 0 {
+				rows, reason = workloads.verifyVClusterAPIBackends(rows, podsByUID, tenant)
+			}
+		}
+		if decisions != nil {
+			decisions[name] = serviceDecision{tenant: tenant, vip: service.Spec.ClusterIP, reason: reason}
+		}
 		if len(rows) == 0 {
 			continue
 		}
@@ -163,7 +203,7 @@ func verifiedLocalPods(localPods []LocalPod, podsByUID map[types.UID]*corev1.Pod
 			localByIP[local.IP] != local || localByInterface[local.IfIndex] != local {
 			continue
 		}
-		verified[Source{IfIndex: local.IfIndex, IP: local.IP}] = pod
+		verified[Source{IfIndex: local.IfIndex, IfName: local.IfName, IP: local.IP}] = pod
 	}
 	return verified
 }
@@ -243,8 +283,8 @@ func tenantOf(namespace *corev1.Namespace, tenants map[string]*misokubev1.Tenant
 	if !liveNamespace(namespace) || namespace.Name == "kube-system" {
 		return ""
 	}
-	tenant := namespace.Labels[namespaceTenantLabel]
-	if tenant == tenantmeta.DefaultTenant || len(tenant) > 63 || len(validation.IsDNS1123Subdomain(tenant)) != 0 {
+	tenant, err := tenantmeta.BoundTenant(namespace)
+	if err != nil || tenant == "" || tenant == tenantmeta.DefaultTenant {
 		return ""
 	}
 	if resource := tenants[tenant]; resource == nil || resource.DeletionTimestamp != nil {
@@ -269,16 +309,50 @@ func ipv4(value string) (netip.Addr, bool) {
 }
 
 func ipv4ClusterIP(service *corev1.Service) (netip.Addr, bool) {
+	if service == nil || (service.Spec.Type != "" && service.Spec.Type != corev1.ServiceTypeClusterIP) {
+		return netip.Addr{}, false
+	}
+	return serviceIPv4(service)
+}
+
+func serviceIPv4(service *corev1.Service) (netip.Addr, bool) {
 	if service == nil || service.Name == "" || service.DeletionTimestamp != nil {
 		return netip.Addr{}, false
 	}
 	spec := service.Spec
-	if (spec.Type != "" && spec.Type != corev1.ServiceTypeClusterIP) || len(spec.ExternalIPs) != 0 ||
+	if len(spec.ExternalIPs) != 0 ||
 		len(spec.ClusterIPs) > 1 || (len(spec.ClusterIPs) == 1 && spec.ClusterIPs[0] != spec.ClusterIP) ||
 		len(spec.IPFamilies) > 1 || (len(spec.IPFamilies) == 1 && spec.IPFamilies[0] != corev1.IPv4Protocol) {
 		return netip.Addr{}, false
 	}
 	return ipv4(spec.ClusterIP)
+}
+
+// The registered vCluster API can also be backed by a NodePort. Only its VIP
+// is eligible for a Service policy grant.
+func vclusterAPIVIP(service *corev1.Service, release string) (netip.Addr, bool) {
+	if service.Spec.Selector["app"] != "vcluster" || service.Spec.Selector["release"] != release {
+		return netip.Addr{}, false
+	}
+	if service.Spec.Type == corev1.ServiceTypeNodePort {
+		return serviceIPv4(service)
+	}
+	return ipv4ClusterIP(service)
+}
+
+func (workloads vclusterWorkloads) verifyVClusterAPIBackends(rows []Backend, pods map[types.UID]*corev1.Pod, release string) ([]Backend, string) {
+	rows = slices.DeleteFunc(rows, func(row Backend) bool {
+		return row.Port != apiFrontendPort || row.Protocol != corev1.ProtocolTCP
+	})
+	if len(rows) == 0 {
+		return nil, "missing_vcluster_https_backend"
+	}
+	for _, row := range rows {
+		if controller, _ := workloads.controlPlaneTemplates(pods[row.PodUID], release); controller == nil {
+			return nil, "unverified_vcluster_api_backend"
+		}
+	}
+	return rows, ""
 }
 
 func serviceBackends(
@@ -287,10 +361,10 @@ func serviceBackends(
 	endpointSlices []*discoveryv1.EndpointSlice,
 	podsByUID map[types.UID]*corev1.Pod,
 	podsByIP map[netip.Addr]*corev1.Pod,
-) []Backend {
+) ([]Backend, string) {
 	spec := service.Spec
 	if len(spec.Selector) == 0 {
-		return nil
+		return nil, "missing_selector"
 	}
 	ports := make(map[string]corev1.ServicePort, len(spec.Ports))
 	frontends := make(map[struct {
@@ -302,23 +376,23 @@ func serviceBackends(
 			port.Protocol = corev1.ProtocolTCP
 		}
 		if !supportedProtocol(port.Protocol) || !validPort(port.Port) || (port.Name == "" && len(spec.Ports) != 1) {
-			return nil
+			return nil, "invalid_service_ports"
 		}
 		if _, exists := ports[port.Name]; exists {
-			return nil
+			return nil, "invalid_service_ports"
 		}
 		frontend := struct {
 			protocol corev1.Protocol
 			port     int32
 		}{port.Protocol, port.Port}
 		if _, exists := frontends[frontend]; exists {
-			return nil
+			return nil, "invalid_service_ports"
 		}
 		ports[port.Name] = port
 		frontends[frontend] = struct{}{}
 	}
 	if len(ports) == 0 {
-		return nil
+		return nil, "invalid_service_ports"
 	}
 
 	selector := labels.SelectorFromSet(spec.Selector)
@@ -327,7 +401,7 @@ func serviceBackends(
 		// The Service label is what joins a slice to kube-proxy. Unexpected
 		// ownership or conflicting slice data invalidates this Service's grants.
 		if !serviceOwnsSlice(service, slice) {
-			return nil
+			return nil, "invalid_endpointslice_ownership"
 		}
 		for _, endpoint := range slice.Endpoints {
 			if !readyEndpoint(endpoint) {
@@ -335,25 +409,28 @@ func serviceBackends(
 			}
 			pod, ip := endpointPod(service.Namespace, selector, endpoint, podsByUID, podsByIP)
 			if pod == nil {
-				return nil
+				return nil, "unverified_endpoint_pod"
 			}
 			for _, endpointPort := range slice.Ports {
 				if endpointPort.Name == nil || endpointPort.Port == nil || endpointPort.Protocol == nil {
-					return nil
+					return nil, "invalid_endpoint_ports"
 				}
 				port, exists := ports[*endpointPort.Name]
 				if !exists || port.Protocol != *endpointPort.Protocol || !validPort(*endpointPort.Port) ||
 					resolveTargetPort(pod, port) != *endpointPort.Port {
-					return nil
+					return nil, "invalid_endpoint_ports"
 				}
 				backends = append(backends, Backend{
 					VIP: vip, Protocol: port.Protocol, Port: uint16(port.Port),
-					IP: ip, TargetPort: uint16(*endpointPort.Port),
+					IP: ip, TargetPort: uint16(*endpointPort.Port), PodUID: pod.UID,
 				})
 			}
 		}
 	}
-	return backends
+	if len(backends) == 0 {
+		return nil, "no_ready_backends"
+	}
+	return backends, ""
 }
 
 func serviceOwnsSlice(service *corev1.Service, slice *discoveryv1.EndpointSlice) bool {

@@ -19,6 +19,11 @@ type nodeRouterServiceIfaceConfig struct {
 	Flags         uint32
 }
 
+type nodeRouterServicePeerMac struct {
+	_     structs.HostLayout
+	Bytes [6]uint8
+}
+
 type nodeRouterServicePktStats struct {
 	_         structs.HostLayout
 	RxPackets uint64
@@ -84,8 +89,10 @@ type nodeRouterServiceProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type nodeRouterServiceMapSpecs struct {
+	TcDirectIds   *ebpf.MapSpec `ebpf:"tc_direct_ids"`
 	TcDnsBackends *ebpf.MapSpec `ebpf:"tc_dns_backends"`
 	TcIfaceCfg    *ebpf.MapSpec `ebpf:"tc_iface_cfg"`
+	TcPeerVteps   *ebpf.MapSpec `ebpf:"tc_peer_vteps"`
 	TcPodIDs      *ebpf.MapSpec `ebpf:"tc_podIDs"`
 	TcStats       *ebpf.MapSpec `ebpf:"tc_stats"`
 }
@@ -116,16 +123,20 @@ func (o *nodeRouterServiceObjects) Close() error {
 //
 // It can be passed to loadNodeRouterServiceObjects or ebpf.CollectionSpec.LoadAndAssign.
 type nodeRouterServiceMaps struct {
+	TcDirectIds   *ebpf.Map `ebpf:"tc_direct_ids"`
 	TcDnsBackends *ebpf.Map `ebpf:"tc_dns_backends"`
 	TcIfaceCfg    *ebpf.Map `ebpf:"tc_iface_cfg"`
+	TcPeerVteps   *ebpf.Map `ebpf:"tc_peer_vteps"`
 	TcPodIDs      *ebpf.Map `ebpf:"tc_podIDs"`
 	TcStats       *ebpf.Map `ebpf:"tc_stats"`
 }
 
 func (m *nodeRouterServiceMaps) Close() error {
 	return _NodeRouterServiceClose(
+		m.TcDirectIds,
 		m.TcDnsBackends,
 		m.TcIfaceCfg,
+		m.TcPeerVteps,
 		m.TcPodIDs,
 		m.TcStats,
 	)

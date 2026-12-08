@@ -7,6 +7,7 @@ import (
 	"github/misokube/internal/podnetwork"
 	"github/misokube/pkg/tenantmeta"
 	"github/misokube/pkg/wire"
+	corev1 "k8s.io/api/core/v1"
 )
 
 func (s *Server) handleRequest(
@@ -83,10 +84,23 @@ func (s *Server) handleAdd(
 		)
 	}
 
-	tenantID := tenantmeta.ResolvePodTenant(
-		pod.Namespace,
-		pod.Labels,
-	)
+	if pod.DeletionTimestamp != nil {
+		return failure("cannot attach a network to a terminating Pod")
+	}
+	var namespace *corev1.Namespace
+	if s.namespaces != nil {
+		namespace, err = s.namespaces.Get(pod.Namespace)
+		if err != nil {
+			return failure(fmt.Sprintf("get Namespace %s: %v", pod.Namespace, err))
+		}
+		if namespace.DeletionTimestamp != nil || namespace.Status.Phase == corev1.NamespaceTerminating {
+			return failure("cannot attach a network in a terminating Namespace")
+		}
+	}
+	tenantID, err := tenantmeta.TenantForPod(pod, namespace)
+	if err != nil {
+		return failure(err.Error())
+	}
 
 	if tenantID != tenantmeta.DefaultTenant {
 		node, err := s.nodes.Get(s.nodeName)

@@ -28,6 +28,9 @@ func (c *Configurator) Recover(ctx context.Context) (RecoveryStats, error) {
 	var stats RecoveryStats
 
 	for _, allocation := range c.ipam.List() {
+		if _, revoked := c.revoked[allocation.Owner]; revoked {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}

@@ -2,7 +2,24 @@
 
 A private key from an earlier MisoKube webhook is recoverable from the history of this branch. Its matching certificate is a CA certificate valid through 23 March 2035. Treat the key as publicly known. The operational question is whether a deployment still trusts its public key, including through a certificate reissued with the same key.
 
-The current orchestrator generates a fresh CA and serving key at each startup. It publishes the new CA in the `misokube-pod-admission` mutating webhook configuration and uses the new serving key for TLS. This replaces trust in that registration. A legacy registration, another cluster or a separately managed trust store requires its own check. [Orchestrator startup](../cmd/orchestrator/run.go) · [Certificate generation](../internal/webhook/tls.go) · [Webhook registration](../internal/webhook/registration.go)
+The orchestrator uses the `misokube-webhook-tls` Secret mounted by the
+Deployment. Supply `tls.crt`, `tls.key` and the public issuer bundle `ca.crt`.
+The serving certificate needs the webhook Service DNS name in its SAN. Keep
+the CA signing key with the issuer. The orchestrator starts the TLS listener
+before publishing the trust bundle to `misokube-pod-admission`. It loads
+renewed serving certificates from the mounted Secret under the existing
+bundle. For a CA transition use
+`bash hack/install/rotate-webhook-ca.sh CONTEXT NAMESPACE NEW_CA NEW_CERT NEW_KEY`.
+The command publishes both public roots, rolls both admission replicas on the
+new leaf, then removes the old public root. Check the serving certificate and
+registration after rotation, and keep the overlapping bundle available if a
+rollout stops partway.
+[TLS loader](../internal/webhook/reload_tls.go) ·
+[Webhook service TLS](https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#service-reference)
+
+`make kind-webhook-tls` issues a local certificate for disposable kind
+deployments. Run `bash hack/e2e/kind-webhook-tls.sh "$CONTEXT" rotate` to
+exercise renewal under the same lab CA.
 
 ## Check an installation
 
@@ -26,7 +43,7 @@ kubectl --context="${CONTEXT:?set the intended kubectl context}" \
 ## Replace affected trust
 
 1. Identify the controller or deployment manifest that owns each matching registration. Check whether the same CA was installed in any other trust store. A change made only to a generated registration can be overwritten by its controller.
-2. Generate an independent CA **and** serving key. For the `misokube-pod-admission` registration managed by this version, starting the current orchestrator performs both the generation and registration update. Coordinate the rollout with the cluster owner. The provided single-replica Deployment uses `Recreate`, and matching Pod admission can be temporarily unavailable during startup. For a legacy webhook, update its TLS source and trust bundle together, retaining any unrelated required roots. [Deployment and Service](../config/cluster/local_daemon.yaml)
+2. Generate an independent CA **and** serving key. Use the CA rotation command to roll the MisoKube admission replicas. Keep three eligible nodes available so a new host-networked replica can start before either serving replica is removed. For a legacy webhook, update its TLS source and trust bundle together, retaining any unrelated required roots. [Deployment and Service](../config/cluster/local_daemon.yaml)
 3. Remove trust in the exposed public key wherever it was found. Issuing another certificate with that key preserves the exposure. Rerun the check and verify that an admission request matching the webhook's selector succeeds. A server-side dry run for a Pod labelled with an assigned tenant should return the node selector `misokube.com/tenant.<tenant>=true` without creating the Pod. [Pod admission behavior](../internal/webhook/pod_validation.go)
 
 In the disposable two-worker Service test cluster the inventory contained the MisoKube mutating webhook. Its explicit CA bundle returned `CLEAR`. A server-side dry run returned the expected tenant node selector. This result covers that test cluster's admission configuration.

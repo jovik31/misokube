@@ -19,8 +19,8 @@ func SetupRouter(token string) *gin.Engine {
 
 func bearerAuth(expected string) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		provided := strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
-		if expected == "" || len(provided) != len(expected) ||
+		scheme, provided, _ := strings.Cut(c.GetHeader("Authorization"), " ")
+		if !strings.EqualFold(scheme, "Bearer") || expected == "" || len(provided) != len(expected) ||
 			subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return

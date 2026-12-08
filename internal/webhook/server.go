@@ -2,8 +2,10 @@ package webhook
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"time"
 
@@ -17,8 +19,8 @@ const shutdownTimeout = 5 * time.Second
 
 type WebhookServer struct {
 	port                string
-	tlsCert             string
-	tlsKey              string
+	tlsConfig           *tls.Config
+	ready               chan struct{}
 	Server              *http.Server
 	misokubev1Clientset misokubev1clientset.Interface
 	kubernetsClientset  kubernetes.Interface
@@ -27,32 +29,25 @@ type WebhookServer struct {
 func NewWebhookServer(
 	misokubeClient misokubev1clientset.Interface,
 	k8sClientset kubernetes.Interface,
-	tlsCert string,
-	tlsKey string,
+	tlsConfig *tls.Config,
 ) *WebhookServer {
 	return &WebhookServer{
 		port:                serverPort,
-		tlsCert:             tlsCert,
-		tlsKey:              tlsKey,
+		tlsConfig:           tlsConfig,
+		ready:               make(chan struct{}),
 		misokubev1Clientset: misokubeClient,
 		kubernetsClientset:  k8sClientset,
 	}
 }
 
+func (ws *WebhookServer) Ready() <-chan struct{} { return ws.ready }
+
 // Run serves admission requests until the context stops or the server fails.
 func (ws *WebhookServer) Run(
 	ctx context.Context,
 ) error {
-	if ws.tlsCert == "" {
-		return errors.New(
-			"webhook TLS certificate path is empty",
-		)
-	}
-
-	if ws.tlsKey == "" {
-		return errors.New(
-			"webhook TLS key path is empty",
-		)
+	if ws.tlsConfig == nil {
+		return errors.New("webhook TLS configuration is required")
 	}
 
 	router := http.NewServeMux()
@@ -68,10 +63,16 @@ func (ws *WebhookServer) Run(
 	)
 
 	ws.Server = &http.Server{
-		Addr:    ws.port,
-		Handler: middleware(router),
+		Addr:      ws.port,
+		Handler:   middleware(router),
+		TLSConfig: ws.tlsConfig,
 	}
 
+	listener, err := net.Listen("tcp", ws.port)
+	if err != nil {
+		return fmt.Errorf("listen for webhook requests: %w", err)
+	}
+	defer listener.Close()
 	errCh := make(chan error, 1)
 
 	go func() {
@@ -81,10 +82,8 @@ func (ws *WebhookServer) Run(
 			ws.Server.Addr,
 		)
 
-		errCh <- ws.Server.ListenAndServeTLS(
-			ws.tlsCert,
-			ws.tlsKey,
-		)
+		close(ws.ready)
+		errCh <- ws.Server.ServeTLS(listener, "", "")
 	}()
 
 	select {

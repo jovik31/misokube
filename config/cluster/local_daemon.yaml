@@ -58,6 +58,36 @@ subjects:
     namespace: default
 
 ---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: misokube-orchestrator-election
+  namespace: default
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["misokube-orchestrator"]
+    verbs: ["get", "update"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: misokube-orchestrator-election
+  namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: misokube-orchestrator-election
+subjects:
+  - kind: ServiceAccount
+    name: orchestrator-service-account
+    namespace: default
+
+---
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -128,31 +158,45 @@ spec:
             - /bin/sh
             - -ec
             - |
-              cp -f /cni /host/opt/cni/bin/tenantcni
-              chmod 0755 /host/opt/cni/bin/tenantcni
+              test "$(uname -m)" = x86_64 || { echo "MisoKube requires Linux amd64" >&2; exit 1; }
+              test -r /host/btf/vmlinux || { echo "Host kernel BTF is missing" >&2; exit 1; }
+              for file in /host/etc/cni/net.d/*; do
+                [ -e "$file" ] || [ -L "$file" ] || continue
+                case "$file" in
+                  /host/etc/cni/net.d/10-tenantcni.conf)
+                    if [ -f "$file" ] && [ ! -L "$file" ] && cmp -s /config/10-tenantcni.conf "$file"; then
+                      continue
+                    fi
+                    ;;
+                  *.conf|*.conflist|*.json) ;;
+                  *) continue ;;
+                esac
+                echo "Remove or migrate competing CNI configuration $file before installing MisoKube" >&2
+                exit 1
+              done
+              binary=$(mktemp /host/opt/cni/bin/.tenantcni.XXXXXX)
+              cni_config=$(mktemp /host/etc/cni/net.d/.tenantcni.XXXXXX)
+              trap 'rm -f -- "$binary" "$cni_config"' EXIT
+              cp /cni "$binary"
+              chmod 0755 "$binary"
+              cp /config/10-tenantcni.conf "$cni_config"
+              chmod 0644 "$cni_config"
+              mv -fT "$binary" /host/opt/cni/bin/tenantcni
+              mv -fT "$cni_config" /host/etc/cni/net.d/10-tenantcni.conf
 
           volumeMounts:
             - name: cni-bin
               mountPath: /host/opt/cni/bin
 
-        - name: install-cni-config
-          image: joaoribeiro0406/misokube-cni:rename-v1
-          imagePullPolicy: IfNotPresent
-
-          command:
-            - /bin/sh
-            - -ec
-            - |
-              mkdir -p /host/etc/cni/net.d
-              cp -f /config/10-tenantcni.conf \
-                /host/etc/cni/net.d/10-tenantcni.conf
-
-          volumeMounts:
             - name: cni-net-dir
               mountPath: /host/etc/cni/net.d
 
             - name: cni-config
               mountPath: /config
+              readOnly: true
+
+            - name: kernel-btf
+              mountPath: /host/btf
               readOnly: true
 
       containers:
@@ -163,14 +207,19 @@ spec:
           command:
             - /daemon
 
+          readinessProbe:
+            exec:
+              command: ["/daemon", "--check-ready"]
+            periodSeconds: 5
+
           env:
+            - name: CLUSTER_POD_CIDR
+              value: "10.244.0.0/16"
+
             - name: NODE_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-
-            - name: CLUSTER_POD_CIDR
-              value: "10.244.0.0/16"
 
           securityContext:
             privileged: true
@@ -220,6 +269,11 @@ spec:
             path: /sys/fs/bpf
             type: Directory
 
+        - name: kernel-btf
+          hostPath:
+            path: /sys/kernel/btf
+            type: Directory
+
         - name: host-netns
           hostPath:
             path: /var/run/netns
@@ -251,10 +305,14 @@ metadata:
     app: orchestrator
 
 spec:
-  replicas: 1
+  replicas: 2
+  minReadySeconds: 5
 
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
 
   selector:
     matchLabels:
@@ -273,7 +331,18 @@ spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
 
-      terminationGracePeriodSeconds: 10
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: orchestrator
+              topologyKey: kubernetes.io/hostname
+      terminationGracePeriodSeconds: 20
 
       containers:
         - name: orchestrator
@@ -286,10 +355,28 @@ spec:
           ports:
             - name: webhook
               containerPort: 8443
+              hostPort: 8443
               protocol: TCP
+
+          readinessProbe:
+            tcpSocket:
+              port: webhook
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sleep", "5"]
+          volumeMounts:
+            - name: webhook-tls
+              mountPath: /var/run/misokube/webhook-tls
+              readOnly: true
 
           env:
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+
+      volumes:
+        - name: webhook-tls
+          secret:
+            secretName: misokube-webhook-tls

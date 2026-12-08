@@ -212,6 +212,8 @@ type fakeProgram struct{}
 
 func (*fakeProgram) Close() error { return nil }
 
+func (*fakeProgram) ReplacePeerVTEPs(map[netip.Addr][6]byte) error { return nil }
+
 type fakeNetwork struct {
 	t         *testing.T
 	lastVXLAN network.VXLANConfig
