@@ -1128,10 +1128,15 @@ def registered_workers(tenants=COLORS, worker_count=2):
         TENANTS[color] = tenant
     if len(set(TENANTS.values())) != len(tenants):
         raise RuntimeError("The vClusters must have different tenants")
-    kubesystems = {
-        json.loads(kube(color, "get", "namespace", "kube-system", "-o", "json"))["metadata"]["uid"]
-        for color in (*tenants, "host")
-    }
+    def api_identity(cluster):
+        body = kube(cluster, "--request-timeout=5s", "get", "namespace", "kube-system", "-o", "json", timeout=8)
+        return json.loads(body)["metadata"]["uid"]
+
+    kubesystems = set()
+    for cluster in (*tenants, "host"):
+        # A previous lifecycle case may have restarted this tenant's worker.
+        kube_system = wait_for(f"{cluster} API readiness", lambda: api_identity(cluster), timeout=120)
+        kubesystems.add(kube_system)
     if len(kubesystems) != len(tenants) + 1:
         raise RuntimeError("The kubeconfigs must select separate virtual clusters and one host")
     selector = ",".join(f"{TENANT}.{tenant}=true" for tenant in TENANTS.values())
