@@ -58,6 +58,14 @@ type serviceDecision struct {
 	reason string
 }
 
+// serviceObservations supplies attribution for packets already denied by the
+// Service guard. Its VIP catalog includes Services without local grants.
+type serviceObservations struct {
+	vips    []netip.Addr
+	owned   map[string][]netip.Addr
+	sources map[string][]Source
+}
+
 // Compile compiles grants from the current informer and local CNI snapshots.
 // Namespace labels and EndpointSlice writes are administrator-controlled.
 // The dataplane checks both tuples so kube-proxy still selects the endpoint.
@@ -70,7 +78,7 @@ func Compile(
 	pods []*corev1.Pod,
 	localPods []LocalPod,
 ) []TenantPolicy {
-	return compile(serviceCIDR, tenants, namespaces, services, endpointSlices, pods, localPods, vclusterWorkloads{}, nil)
+	return compile(serviceCIDR, tenants, namespaces, services, endpointSlices, pods, localPods, vclusterWorkloads{}, nil, nil)
 }
 
 func compile(
@@ -83,6 +91,7 @@ func compile(
 	localPods []LocalPod,
 	workloads vclusterWorkloads,
 	decisions map[types.NamespacedName]serviceDecision,
+	observed *serviceObservations,
 ) []TenantPolicy {
 	if !serviceCIDR.IsValid() || !serviceCIDR.Addr().Is4() {
 		return nil
@@ -103,6 +112,22 @@ func compile(
 	}
 
 	servicesByIP, servicesByUID, servicesByName := indexServices(services)
+	if observed != nil {
+		observed.owned = make(map[string][]netip.Addr)
+		observed.sources = make(map[string][]Source)
+		for vip, service := range servicesByIP {
+			if service != nil && service.DeletionTimestamp == nil && service.UID != "" && serviceCIDR.Contains(vip) {
+				observed.vips = append(observed.vips, vip)
+			}
+		}
+		slices.SortFunc(observed.vips, netip.Addr.Compare)
+		for tenant, items := range sources {
+			for source := range items {
+				observed.sources[tenant] = append(observed.sources[tenant], source)
+			}
+			slices.SortFunc(observed.sources[tenant], compareSources)
+		}
+	}
 	slicesByService := indexEndpointSlices(endpointSlices)
 	backends := map[string]map[Backend]struct{}{}
 	for _, service := range services {
@@ -111,7 +136,16 @@ func compile(
 		}
 		namespace := byNamespace[service.Namespace]
 		tenant := tenantOf(namespace, byTenant)
-		if len(sources[tenant]) == 0 {
+		name := types.NamespacedName{Namespace: service.Namespace, Name: service.Name}
+		if tenant == "" {
+			if decisions != nil {
+				reason := "outside_tenant_policy"
+				if namespace != nil && namespace.Name != "kube-system" &&
+					(namespace.Labels[namespaceTenantLabel] != "" || namespace.Annotations[tenantmeta.VClusterAnnotation] != "") {
+					reason = "unverified_tenant_binding"
+				}
+				decisions[name] = serviceDecision{vip: service.Spec.ClusterIP, reason: reason}
+			}
 			continue
 		}
 		vip, parsed := ipv4ClusterIP(service)
@@ -119,7 +153,6 @@ func compile(
 		if virtualAPI {
 			vip, parsed = vclusterAPIVIP(service, tenant)
 		}
-		name := types.NamespacedName{Namespace: service.Namespace, Name: service.Name}
 		var rows []Backend
 		var reason string
 		switch {
@@ -128,6 +161,13 @@ func compile(
 		case servicesByIP[vip] != service || servicesByUID[service.UID] != service || servicesByName[name] != service:
 			reason = "ambiguous_service_identity"
 		default:
+			if observed != nil {
+				observed.owned[tenant] = append(observed.owned[tenant], vip)
+			}
+			if len(sources[tenant]) == 0 {
+				reason = "no_local_sources"
+				break
+			}
 			rows, reason = serviceBackends(service, vip, slicesByService[name], podsByUID, podsByIP)
 			if virtualAPI && len(rows) != 0 {
 				rows, reason = workloads.verifyVClusterAPIBackends(rows, podsByUID, tenant)
@@ -144,6 +184,12 @@ func compile(
 		}
 		for _, row := range rows {
 			backends[tenant][row] = struct{}{}
+		}
+	}
+	if observed != nil {
+		for tenant, vips := range observed.owned {
+			slices.SortFunc(vips, netip.Addr.Compare)
+			observed.owned[tenant] = slices.Compact(vips)
 		}
 	}
 
@@ -164,13 +210,15 @@ func compile(
 }
 
 func (policy *TenantPolicy) sort() {
-	slices.SortFunc(policy.Sources, func(a, b Source) int {
-		return cmp.Or(cmp.Compare(a.IfIndex, b.IfIndex), a.IP.Compare(b.IP))
-	})
+	slices.SortFunc(policy.Sources, compareSources)
 	slices.SortFunc(policy.Backends, func(a, b Backend) int {
 		return cmp.Or(a.VIP.Compare(b.VIP), cmp.Compare(a.Protocol, b.Protocol),
 			cmp.Compare(a.Port, b.Port), a.IP.Compare(b.IP), cmp.Compare(a.TargetPort, b.TargetPort))
 	})
+}
+
+func compareSources(a, b Source) int {
+	return cmp.Or(cmp.Compare(a.IfIndex, b.IfIndex), a.IP.Compare(b.IP))
 }
 
 func indexOwnership(tenants []*misokubev1.Tenant, namespaces []*corev1.Namespace) (map[string]*misokubev1.Tenant, map[string]*corev1.Namespace) {

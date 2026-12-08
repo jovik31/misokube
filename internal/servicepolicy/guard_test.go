@@ -94,7 +94,12 @@ func TestGuardInstallsTenantServicePolicy(t *testing.T) {
 			},
 		},
 	}
-	snapshot := Policy{Services: []TenantPolicy{policy}, Sources: policy.Sources}
+	blueVIP, redVIP := policy.Backends[0].VIP, netip.MustParseAddr("10.96.0.99")
+	snapshot := Policy{Services: []TenantPolicy{policy}, Sources: policy.Sources, observed: serviceObservations{
+		vips:    []netip.Addr{blueVIP, redVIP},
+		owned:   map[string][]netip.Addr{"blue": {blueVIP}, "red": {redVIP}},
+		sources: map[string][]Source{"blue": policy.Sources},
+	}}
 	if _, err := guard.Replace(ctx, snapshot); err != nil {
 		t.Fatal(err)
 	}
@@ -122,28 +127,44 @@ func TestGuardInstallsTenantServicePolicy(t *testing.T) {
 		}
 	}
 	dump := nft.Dump()
+	if got, err := nft.ListElements(ctx, "set", ownedVIPs); err != nil || len(got) != 2 {
+		t.Fatalf("observed owned Service VIPs = %v, %v", got, err)
+	}
+	if got, err := nft.ListElements(ctx, "set", "owned_vips_0"); err != nil || len(got) != 1 || got[0].Key[0] != blueVIP.String() {
+		t.Fatalf("observed Blue VIPs = %v, %v", got, err)
+	}
 	for _, want := range []string{
 		"type filter hook prerouting priority -90",
 		"ct direction reply ct status dnat ct mark & 0x40000000 != 0 jump authorize_reply",
 		"meta iifgroup 42 jump authorize",
 		"type filter hook forward priority -90",
 		"meta iifgroup 42 meta oifgroup 42 ct direction original ct status dnat ct mark & 0x40000000 != 0 ct original ip daddr . ip daddr . oif . oifname @local_backends goto authorize_generation",
-		"meta iifgroup 42 meta oifgroup 42 ct direction original ct status dnat counter drop",
+		"meta iifgroup 42 meta oifgroup 42 ct direction original ct status dnat goto drop_service_interface",
 		"ct direction reply ct status dnat ct mark & 0x40000000 != 0 ct original ip saddr . oif . oifname @local_clients goto authorize_generation",
 		"meta iifgroup 42 jump local_reply_check",
 		"ct original ip daddr . ip saddr . iif . iifname @local_backends return",
-		"ip saddr != @fresh_sources counter drop",
-		"ct original ip saddr != @fresh_sources counter drop",
+		"ip saddr != @fresh_sources goto drop_source_lease",
+		"ct original ip saddr != @fresh_sources goto drop_source_lease",
 		"ct direction reply return",
-		"ct direction original ct status dnat meta l4proto { tcp, udp } iif . ip saddr @sources_0 ct original ip daddr . meta l4proto . ct original proto-dst . ip daddr . th dport @backends_0 goto authorize_generation",
+		"ct direction original ct status dnat meta l4proto { tcp, udp } iif . ip saddr @sources_0 ct original ip daddr . meta l4proto . ct original proto-dst . ip daddr . th dport @backends_0 goto authorize_service_request",
+		"authorize_service_request jump authorize_generation",
+		"authorize_service_request counter return",
 		"meta l4proto { tcp, udp } ct original ip saddr @reply_sources_0 ct original ip daddr . meta l4proto . ct original proto-dst . ct reply ip saddr . ct reply proto-src @backends_0 goto authorize_generation",
 		"ct original ip daddr vmap @service_generations",
+		"authorize_generation goto drop_missing_generation",
 		"10.96.0.42 : goto generation_1",
 		"ct mark & 0x7fff0000 == 0x40010000 counter return",
 		"ct direction original ct status & confirmed == 0 ct mark & 0x7fff0000 == 0 ct mark set ct mark | 0x40010000 counter return",
-		"ip daddr 10.96.0.0/16 counter drop",
-		"ct direction original ct original ip daddr 10.96.0.0/16 counter drop",
-		"ct direction original ct status dnat counter drop",
+		"generation_1 goto drop_stale_generation",
+		"ip daddr 10.96.0.0/16 goto classify_vip_drop",
+		"ct direction original ct original ip daddr 10.96.0.0/16 goto classify_vip_drop",
+		"ct direction original ct status dnat goto classify_dnat_drop",
+		"iif . ip saddr @sources_0 ct original ip daddr . meta l4proto . ct original proto-dst @frontends_0 goto drop_unapproved_backend",
+		"ct original ip daddr @tenant_service_vips iif . ip saddr vmap @source_tenant_checks",
+		"ct original ip daddr != @owned_vips_0 goto drop_tenant_mismatch",
+		"classify_dnat_drop ct original ip daddr @observed_service_vips goto drop_ungranted_vip",
+		"classify_vip_drop goto drop_unknown_vip",
+		"drop_tenant_mismatch counter drop",
 		"ct state { new, established } meta mark & 0x20000000 != 0 counter return",
 		`meta mark & 0x20000000 != 0 ip daddr . oif . oifname @local_clients meta mark set meta mark & 0xdfffffff counter return`,
 		`meta mark & 0x20000000 != 0 meta iifgroup 42 oifname "misokube-vxlan0" meta mark set meta mark & 0xdfffffff counter return`,
@@ -161,11 +182,11 @@ func TestGuardInstallsTenantServicePolicy(t *testing.T) {
 			t.Fatalf("withdrawn policy left %s: %v", name, got)
 		}
 	}
-	if !strings.Contains(nft.Dump(), "ip daddr 10.96.0.0/16 counter drop") {
+	if !strings.Contains(nft.Dump(), "ip daddr 10.96.0.0/16 goto classify_vip_drop") {
 		t.Fatal("empty policy did not keep Service CIDR deny")
 	}
 	replyRules := nft.Table.Chains[guardReplies].Rules
-	if len(replyRules) != 3 || replyRules[2].Rule != "counter drop" {
+	if len(replyRules) != 3 || replyRules[2].Rule != "goto drop_reply_grant" {
 		t.Fatalf("empty policy left stale Service replies authorized: %v", replyRules)
 	}
 	for i := range policy.Backends {

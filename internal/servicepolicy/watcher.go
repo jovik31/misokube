@@ -45,6 +45,15 @@ type Watcher struct {
 	lastDNS       []netip.Addr
 	exhausted     map[string]struct{}
 	decisions     map[types.NamespacedName]serviceDecision
+	summary       serviceDecisionSummary
+}
+
+type serviceDecisionSummary struct {
+	discovered  int
+	granted     int
+	skipped     int
+	withdrawals uint64
+	rejected    map[string]int
 }
 
 func NewWatcher(logger klog.Logger, serviceCIDR netip.Prefix, reader SnapshotReader,
@@ -183,7 +192,8 @@ func (w *Watcher) apply(ctx context.Context, input policyInputs) error {
 	local := w.localPods()
 	decisions := make(map[types.NamespacedName]serviceDecision)
 	workloads := indexVClusterWorkloads(input)
-	policies := compile(w.serviceCIDR, tenants, namespaces, services, slices, pods, local, workloads, decisions)
+	var observed serviceObservations
+	policies := compile(w.serviceCIDR, tenants, namespaces, services, slices, pods, local, workloads, decisions, &observed)
 	dns := CompileDNS(w.serviceCIDR, tenants, namespaces, services, slices, pods, local)
 	servicesByIP, _, _ := indexServices(services)
 	tenantsByName, _ := indexOwnership(tenants, nil)
@@ -209,6 +219,7 @@ func (w *Watcher) apply(ctx context.Context, input policyInputs) error {
 
 	next := compileEgress(tenants, namespaces, pods, local, workloads)
 	next.Services = combined
+	next.observed = observed
 	dnsChanged := !w.installed || !reflect.DeepEqual(w.lastDNS, dns.Backends)
 	if !dnsChanged && reflect.DeepEqual(w.last, next) {
 		if err := w.guard.Renew(ctx, next.Sources); err != nil {
@@ -248,23 +259,43 @@ func (w *Watcher) apply(ctx context.Context, input policyInputs) error {
 }
 
 func (w *Watcher) recordDecisions(decisions map[types.NamespacedName]serviceDecision) {
+	summary := serviceDecisionSummary{discovered: len(decisions), withdrawals: w.summary.withdrawals, rejected: make(map[string]int)}
 	for name, decision := range decisions {
 		if _, exhausted := w.exhausted[decision.vip]; exhausted && decision.reason == "granted" {
 			decision.reason = "service_generation_exhausted"
 			decisions[name] = decision
 		}
+		switch decision.reason {
+		case "granted":
+			summary.granted++
+		case "outside_tenant_policy", "no_local_sources":
+			summary.skipped++
+		default:
+			summary.rejected[decision.reason]++
+		}
 	}
 	for name, previous := range w.decisions {
-		if _, ok := decisions[name]; !ok && previous.reason == "granted" {
+		if current := decisions[name]; previous.reason == "granted" && current.reason != "granted" {
+			reason := current.reason
+			if reason == "" {
+				reason = "service_absent"
+			}
 			w.logger.Info("Service policy withdrawn", "namespace", name.Namespace, "service", name.Name,
-				"tenant", previous.tenant, "vip", previous.vip, "reason", "service_or_local_tenant_absent")
+				"tenant", previous.tenant, "vip", previous.vip, "reason", reason)
+			summary.withdrawals++
 		}
 	}
 	for name, current := range decisions {
-		if current != w.decisions[name] {
+		if current != w.decisions[name] && current.reason != "outside_tenant_policy" && current.reason != "no_local_sources" {
 			w.logger.Info("Service policy decision", "namespace", name.Namespace, "service", name.Name,
 				"tenant", current.tenant, "vip", current.vip, "reason", current.reason)
 		}
+	}
+	if !reflect.DeepEqual(summary, w.summary) {
+		w.logger.Info("Service policy summary", "discovered", summary.discovered, "granted", summary.granted,
+			"skipped", summary.skipped, "rejected", summary.discovered-summary.granted-summary.skipped,
+			"rejectedByReason", summary.rejected, "withdrawals", summary.withdrawals)
+		w.summary = summary
 	}
 	w.decisions = decisions
 }

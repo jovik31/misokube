@@ -1,7 +1,6 @@
 package servicepolicy
 
 import (
-	"cmp"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -21,6 +20,7 @@ type Policy struct {
 	Sources      []Source
 	LegacyEgress []Source
 	HostAPI      []HostAPIClient
+	observed     serviceObservations
 }
 
 type HostAPIClient struct {
@@ -79,10 +79,9 @@ func compileEgress(tenants []*misokubev1.Tenant, namespaces []*corev1.Namespace,
 		}
 		out.Sources = append(out.Sources, source)
 	}
-	order := func(a, b Source) int { return cmp.Or(cmp.Compare(a.IfIndex, b.IfIndex), a.IP.Compare(b.IP)) }
-	slices.SortFunc(out.Sources, order)
-	slices.SortFunc(out.LegacyEgress, order)
-	slices.SortFunc(out.HostAPI, func(a, b HostAPIClient) int { return order(a.Source, b.Source) })
+	slices.SortFunc(out.Sources, compareSources)
+	slices.SortFunc(out.LegacyEgress, compareSources)
+	slices.SortFunc(out.HostAPI, func(a, b HostAPIClient) int { return compareSources(a.Source, b.Source) })
 	return out
 }
 

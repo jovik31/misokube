@@ -84,7 +84,7 @@ func TestCompileRequiresRegisteredVClusterAPIOwners(t *testing.T) {
 		decisions := make(map[types.NamespacedName]serviceDecision)
 		got := compile(netip.MustParsePrefix("10.96.0.0/12"), f.tenants, f.namespaces,
 			[]*corev1.Service{f.service}, []*discoveryv1.EndpointSlice{f.slice}, f.pods, f.locals,
-			indexVClusterWorkloads(input), decisions)
+			indexVClusterWorkloads(input), decisions, nil)
 		return got, decisions[types.NamespacedName{Namespace: f.service.Namespace, Name: f.service.Name}].reason
 	}
 	requireHTTPS := func(input policyInputs) {
@@ -178,7 +178,7 @@ func TestCompileRejectsStaleControllerEndpointAfterPodIPReuse(t *testing.T) {
 	freshCompile := func() ([]TenantPolicy, string) {
 		decisions := make(map[types.NamespacedName]serviceDecision)
 		policies := compile(netip.MustParsePrefix("10.96.0.0/12"), f.tenants, f.namespaces,
-			[]*corev1.Service{f.service}, []*discoveryv1.EndpointSlice{f.slice}, f.pods, f.locals, vclusterWorkloads{}, decisions)
+			[]*corev1.Service{f.service}, []*discoveryv1.EndpointSlice{f.slice}, f.pods, f.locals, vclusterWorkloads{}, decisions, nil)
 		key := types.NamespacedName{Namespace: f.service.Namespace, Name: f.service.Name}
 		return policies, decisions[key].reason
 	}

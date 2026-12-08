@@ -365,6 +365,39 @@ def list_guard(node):
     return daemon_kube(node, "exec", "--", "nft", "list", "table", "ip", "misokube_service")
 
 
+def measure_service_counters(case, probe, *chains):
+    def snapshot():
+        table = json.loads(daemon_kube(WORKERS[0], "exec", "--", "nft", "-j", "-a", "list", "table",
+                                       "ip", "misokube_service"))["nftables"]
+        counts = {name: 0 for name in chains}
+        seen = set()
+        for item in table:
+            rule = item.get("rule", {})
+            name = rule.get("chain")
+            if name in counts:
+                for expr in rule["expr"]:
+                    if "counter" in expr:
+                        seen.add(name)
+                        counts[name] += expr["counter"]["packets"]
+        if seen != set(chains):
+            raise RuntimeError(f"missing Service counters: {sorted(set(chains) - seen)}")
+        handle, = (item["table"]["handle"] for item in table if "table" in item)
+        return handle, counts
+
+    for _ in range(3):
+        before_handle, before = snapshot()
+        details = probe()
+        after_handle, after = snapshot()
+        if before_handle != after_handle:
+            continue
+        delta = {name: after[name] - before[name] for name in chains}
+        (ROOT / f"{case}-service-counters.json").write_text(json.dumps(delta, indent=2) + "\n")
+        if any(value <= 0 for value in delta.values()):
+            raise RuntimeError(f"{case} expected Service counters to increase: {delta}")
+        return [*details, f"Service counter deltas: {delta}"]
+    raise RuntimeError(f"{case} policy was replaced during each counter sample")
+
+
 def has_grant(node, address):
     return service_generation(node, address) is not None
 
@@ -931,7 +964,8 @@ def run_tests(cases):
                 check_app(color, color, backend, vip(color, backend), "own", True)]
 
     def cross():
-        return check_isolation("S3", vip, 8080)
+        return measure_service_counters("S3", lambda: check_isolation("S3", vip, 8080),
+                                        "authorize_service_request", "drop_tenant_mismatch")
 
     def unknown():
         cidr = json.loads(kube("host", "get", "servicecidr", "kubernetes", "-o", "json"))["spec"]["cidrs"][0]
@@ -946,11 +980,14 @@ def run_tests(cases):
         address = next((ip for ip in unused if ip not in used), None)
         if address is None:
             return "BLOCKED", [f"No test address is available in {cidr}"]
-        control = check_app("blue", "blue", "local", vip("blue", "local"), "S4-control", True)
-        denied = check_app("blue", "blue", "local", address, "S4", False)
+        def probes():
+            return [*check_app("blue", "blue", "local", vip("blue", "local"), "S4-control", True),
+                    *check_app("blue", "blue", "local", address, "S4", False)]
+
+        details = measure_service_counters("S4", probes, "authorize_service_request", "drop_unknown_vip")
         if address in allocations():
             return "BLOCKED", [f"{address} was allocated during the probe"]
-        return [f"{address} was unallocated before and after the probe", *control, *denied]
+        return [f"{address} was unallocated before and after the probe", *details]
 
     def collision():
         details = []

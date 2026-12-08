@@ -95,8 +95,9 @@ could reach neither the direct host API endpoint nor the host Metrics Server.
 The prolonged API partition showed that the isolated worker could briefly use
 its cached policy, then denied an unchanged Service when the kernel lease
 expired. After reconnect, the unchanged Service recovered and the deleted
-Service stayed denied. The 45-second lease applies to the managed IPv4 Linux
-path. It does not expire the direct Pod identity maps in TC.
+Service stayed denied. In that run, the 45-second lease applied to the
+managed IPv4 Linux path. The current release also expires the direct Pod
+identity snapshot used by TC at the sender and receiver.
 [Expanded test matrix](vcluster-service-specification.md#acceptance-checks)
 
 ### Host Namespace binding

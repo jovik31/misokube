@@ -131,11 +131,15 @@ func (g *Guard) Replace(ctx context.Context, policy Policy) (map[string]struct{}
 	})
 	tx.Add(&knftables.Chain{Name: guardAuthorize})
 	tx.Add(&knftables.Chain{Name: guardReplies})
+	addDecisionChains(tx)
 	tx.Add(&knftables.Set{Name: sourceLeaseSet, Type: "ipv4_addr", Timeout: knftables.PtrTo(policyLease)})
 	addFreshSources(tx, policy.Sources)
-	tx.Add(&knftables.Rule{Chain: guardAuthorize, Rule: "ip saddr != @" + sourceLeaseSet + " counter drop"})
-	tx.Add(&knftables.Rule{Chain: guardReplies, Rule: "ct original ip saddr != @" + sourceLeaseSet + " counter drop"})
+	tx.Add(&knftables.Rule{Chain: guardAuthorize, Rule: "ip saddr != @" + sourceLeaseSet + " goto " + dropSourceLease})
+	tx.Add(&knftables.Rule{Chain: guardReplies, Rule: "ct original ip saddr != @" + sourceLeaseSet + " goto " + dropSourceLease})
 	addGenerationPolicy(tx, generations)
+	tx.Add(&knftables.Chain{Name: authorizeRequest})
+	tx.Add(&knftables.Rule{Chain: authorizeRequest, Rule: "jump " + guardGeneration})
+	tx.Add(&knftables.Rule{Chain: authorizeRequest, Rule: "counter return"})
 	g.addLocalBackendPolicy(tx, policy.Services)
 	g.addLocalServiceReplies(tx, policy.Sources)
 	tx.Add(&knftables.Rule{
@@ -153,23 +157,24 @@ func (g *Guard) Replace(ctx context.Context, policy Policy) (map[string]struct{}
 		}
 		g.addTenantPolicy(tx, i, policy)
 	}
+	g.addDropAttribution(tx, policy.observed)
 	tx.Add(&knftables.Rule{
 		Chain: guardAuthorize,
-		Rule:  "ct direction original ct status dnat counter drop",
+		Rule:  "ct direction original ct status dnat goto " + classifyDNAT,
 	})
 	tx.Add(&knftables.Rule{
 		Chain: guardAuthorize,
-		Rule:  fmt.Sprintf("ip daddr %s counter drop", g.serviceCIDR),
+		Rule:  fmt.Sprintf("ip daddr %s goto %s", g.serviceCIDR, classifyVIP),
 	})
 	tx.Add(&knftables.Rule{
 		Chain: guardAuthorize,
-		Rule:  fmt.Sprintf("ct direction original ct original ip daddr %s counter drop", g.serviceCIDR),
+		Rule:  fmt.Sprintf("ct direction original ct original ip daddr %s goto %s", g.serviceCIDR, classifyVIP),
 	})
 	g.addPodForwarding(tx)
 	addEgress(tx, policy)
 	// Keep the mark on revoked flows so TC continues sending their replies here
 	// for the lifetime of the conntrack entry.
-	tx.Add(&knftables.Rule{Chain: guardReplies, Rule: "counter drop"})
+	tx.Add(&knftables.Rule{Chain: guardReplies, Rule: "goto " + dropReplyGrant})
 	if err := g.nft.Run(ctx, tx); err != nil {
 		return nil, fmt.Errorf("service guard: replace nftables policy: %w", err)
 	}
@@ -203,7 +208,7 @@ func (g *Guard) addLocalServiceReplies(tx *knftables.Transaction, sources []Sour
 	markedReply := fmt.Sprintf("ct direction reply ct status dnat ct mark & %#x != 0", serviceConntrackMark)
 	tx.Add(&knftables.Rule{Chain: guardForward, Rule: fmt.Sprintf(
 		"%s ct original ip saddr . oif . oifname @%s goto %s", markedReply, localClients, guardGeneration)})
-	tx.Add(&knftables.Rule{Chain: guardForward, Rule: markedReply + " counter drop"})
+	tx.Add(&knftables.Rule{Chain: guardForward, Rule: markedReply + " goto " + dropInterface})
 }
 
 // Check the selected local veth after routing. A reused Pod IP then cannot
@@ -234,11 +239,11 @@ func (g *Guard) addLocalBackendPolicy(tx *knftables.Transaction, policies []Tena
 	tx.Add(&knftables.Rule{Chain: guardForward, Rule: fmt.Sprintf(
 		"%s ct mark & %#x != 0 ct original ip daddr . ip daddr . oif . oifname @%s goto %s",
 		local, serviceConntrackMark, localBackends, guardGeneration)})
-	tx.Add(&knftables.Rule{Chain: guardForward, Rule: local + " counter drop"})
+	tx.Add(&knftables.Rule{Chain: guardForward, Rule: local + " goto " + dropInterface})
 	tx.Add(&knftables.Rule{Chain: guardReplies, Rule: fmt.Sprintf(
 		"meta iifgroup %d jump %s", g.podInterfaceGroup, localReplyCheck)})
 	tx.Add(&knftables.Rule{Chain: localReplyCheck, Rule: "ct original ip daddr . ip saddr . iif . iifname @" + localBackends + " return"})
-	tx.Add(&knftables.Rule{Chain: localReplyCheck, Rule: "counter drop"})
+	tx.Add(&knftables.Rule{Chain: localReplyCheck, Rule: "goto " + dropInterface})
 }
 
 // Renew refreshes the kernel lease without resetting the packet counters.
@@ -277,7 +282,7 @@ func addGenerationPolicy(tx *knftables.Transaction, generations map[netip.Addr]u
 	tx.Add(&knftables.Chain{Name: guardGeneration})
 	tx.Add(&knftables.Map{Name: generationMap, Type: "ipv4_addr : verdict"})
 	tx.Add(&knftables.Rule{Chain: guardGeneration, Rule: "ct original ip daddr vmap @" + generationMap})
-	tx.Add(&knftables.Rule{Chain: guardGeneration, Rule: "counter drop"})
+	tx.Add(&knftables.Rule{Chain: guardGeneration, Rule: "goto " + dropNoGeneration})
 	added := make(map[uint16]bool)
 	for vip, generation := range generations {
 		chain := fmt.Sprintf("generation_%d", generation)
@@ -302,16 +307,18 @@ func addGenerationChain(tx *knftables.Transaction, chain string, mark uint32) {
 		Rule: fmt.Sprintf("ct direction original ct status & confirmed == 0 ct mark & %#x == 0 "+
 			"ct mark set ct mark | %#x counter return", serviceGenerationMask, mark),
 	})
-	tx.Add(&knftables.Rule{Chain: chain, Rule: "counter drop"})
+	tx.Add(&knftables.Rule{Chain: chain, Rule: "goto " + dropStaleGeneration})
 }
 
 func (g *Guard) addTenantPolicy(tx *knftables.Transaction, index int, policy TenantPolicy) {
 	sources := fmt.Sprintf("sources_%d", index)
 	replySources := fmt.Sprintf("reply_sources_%d", index)
 	backends := fmt.Sprintf("backends_%d", index)
+	frontends := fmt.Sprintf("frontends_%d", index)
 	tx.Add(&knftables.Set{Name: sources, Type: "iface_index . ipv4_addr"})
 	tx.Add(&knftables.Set{Name: replySources, Type: "ipv4_addr"})
 	tx.Add(&knftables.Set{Name: backends, Type: "ipv4_addr . inet_proto . inet_service . ipv4_addr . inet_service"})
+	tx.Add(&knftables.Set{Name: frontends, Type: "ipv4_addr . inet_proto . inet_service"})
 	seen := make(map[netip.Addr]struct{}, len(policy.Sources))
 	for _, source := range policy.Sources {
 		if source.IfIndex <= 0 || !source.IP.Is4() {
@@ -323,6 +330,7 @@ func (g *Guard) addTenantPolicy(tx *knftables.Transaction, index int, policy Ten
 			seen[source.IP] = struct{}{}
 		}
 	}
+	seenFrontends := make(map[[3]string]bool)
 	for _, backend := range policy.Backends {
 		if !g.serviceCIDR.Contains(backend.VIP) || !backend.IP.Is4() || backend.Port == 0 || backend.TargetPort == 0 {
 			continue
@@ -336,16 +344,23 @@ func (g *Guard) addTenantPolicy(tx *knftables.Transaction, index int, policy Ten
 		default:
 			continue
 		}
-		tx.Add(&knftables.Element{Set: backends, Key: []string{
-			backend.VIP.String(), protocol, strconv.Itoa(int(backend.Port)),
-			backend.IP.String(), strconv.Itoa(int(backend.TargetPort)),
-		}})
+		frontend := [3]string{backend.VIP.String(), protocol, strconv.Itoa(int(backend.Port))}
+		if !seenFrontends[frontend] {
+			tx.Add(&knftables.Element{Set: frontends, Key: frontend[:]})
+			seenFrontends[frontend] = true
+		}
+		tx.Add(&knftables.Element{Set: backends, Key: append(frontend[:], backend.IP.String(), strconv.Itoa(int(backend.TargetPort)))})
 	}
 	tx.Add(&knftables.Rule{
 		Chain: guardAuthorize,
 		Rule: fmt.Sprintf("ct direction original ct status dnat meta l4proto { tcp, udp } "+
 			"iif . ip saddr @%s ct original ip daddr . meta l4proto . ct original proto-dst . ip daddr . th dport @%s "+
-			"goto %s", sources, backends, guardGeneration),
+			"goto %s", sources, backends, authorizeRequest),
+	})
+	tx.Add(&knftables.Rule{
+		Chain: classifyDNAT,
+		Rule: fmt.Sprintf("meta l4proto { tcp, udp } iif . ip saddr @%s "+
+			"ct original ip daddr . meta l4proto . ct original proto-dst @%s goto %s", sources, frontends, dropBackend),
 	})
 	tx.Add(&knftables.Rule{
 		Chain: guardReplies,

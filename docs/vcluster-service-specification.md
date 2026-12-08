@@ -171,6 +171,33 @@ state needed for registered VTEP peers and the host DNS path.
 [VIP allocation identity](../internal/servicepolicy/allocations.go) ·
 [Full packet walks](service-implementation-review.md#service-request-and-reply-processing)
 
+### Decisions relative to the original specification
+
+The original `MisoKube_vCluster_Service_Implementation_Specification.docx`
+proposed a tenant-to-VIP lookup at TC ingress, followed by Kubernetes Service
+processing. This revision keeps the original goal of tenant-scoped ClusterIP
+access on shared workers. The decisions below define the implemented design.
+
+| Original requirement | Implemented decision and reason |
+| --- | --- |
+| §§2 and 9 derive ownership from vCluster sync metadata and a registry. | The administrator-owned host Namespace and live Tenant are the registry. Admission freezes the binding, and the same binding feeds CNI, Pod admission, and Service policy. This keeps identity independent of workload labels and vCluster's sync metadata format. |
+| §§3–7 authorize a VIP using `tc_serviceIDs` before kube-proxy processing. | The NodeAgent publishes an nftables grant for the verified source, original VIP, protocol and port, and translated endpoint IP and port. Linux applies the kube-proxy rules before MisoKube checks the grant. This lets MisoKube verify the backend actually selected when kube-proxy and the NodeAgent have seen different snapshots. An early VIP check alone can only establish authorization for the Service identity. |
+| §§3 and 5 validate synchronized endpoints against tenant Pod state. | For ordinary selector-backed Services, use slices created by the host EndpointSlice controller. Verify the controller, Service UID, and matching Pod UID, IP, Namespace, selector and port. Requiring these identities also rejects stale endpoints whose IP now belongs to a different Pod. |
+| §§6 and 10 delegate connection state and remove stale VIP entries on reconciliation. | Linux owns conntrack and NAT. MisoKube marks authorized flows with an allocation generation and rechecks the grant and generation on replies. A new Service allocation or a changed backend UID at a known IP invalidates old marked flows once the worker installs the replacement policy. Policy leases also bound the lifetime of stale grants during an API outage. |
+| §8 gives each tenant its own CoreDNS. | The virtual resolver uses its tenant's normal ClusterIP grant. The provisioner reserves an external NodePort for the registered virtual API and verifies its backend before returning a kubeconfig. Host DNS requires administrator opt-in. The verified control-plane syncer has a separate host API bootstrap grant. |
+| §§12–16 ask for TC counters, a Service-map dump, and packet-path evidence. | Kernel counters and the Service policy dump come from nftables. The optional capture run adds raw packet captures and `tc_podIDs` dumps. Keep evidence tied to the source revision, policy snapshot and tested deployment. |
+
+These decisions give the isolation claim a stronger **backend delivery and
+revocation** property than the specified VIP-only check. The backend fixture
+checks packet delivery at the application, and the lifecycle cases exercise
+retired VIPs, backend replacement and lease expiry. Rejected Service requests
+can still incur translation and conntrack work before the guard drops them.
+The early TC check in the original proposal would avoid that work for known
+foreign or unknown VIPs. Resource-exhaustion resistance and performance need
+their own evaluation. The claim relies on the documented host and underlay
+trust boundary. [Acceptance suite](#acceptance-checks) ·
+[Deployment trust boundary](#deployment-trust-boundary)
+
 ## Reconciliation and recovery
 
 | Condition | Required behavior on a worker |
@@ -336,33 +363,52 @@ Service. [Scale runner](../hack/e2e/vcluster-scale.py)
 
 ## Inspect a decision
 
-With the disposable or intended host context selected, find the client worker's
-NodeAgent and inspect the nftables table from inside it.
+With the intended host context selected, find the client worker's NodeAgent.
+Set `platform` to its namespace and `worker` to the client Pod's host node.
 
 ```bash
-agent=$(kubectl -n default get pod -l app=daemon \
+agent=$(kubectl -n "$platform" get pod -l app=daemon \
   --field-selector "spec.nodeName=$worker,status.phase=Running" -o name)
-kubectl -n default logs "$agent" -c daemon | grep 'Service policy'
-kubectl -n default exec "$agent" -c daemon -- nft list table ip misokube_service
-kubectl -n default exec "$agent" -c daemon -- nft list set ip misokube_service fresh_sources
+kubectl -n "$platform" logs "$agent" -c daemon | grep 'Service policy'
+kubectl -n "$platform" exec "$agent" -c daemon -- nft -j -a list table ip misokube_service
+kubectl -n "$platform" exec "$agent" -c daemon -- nft list chain ip misokube_service drop_tenant_mismatch
 ```
 
-A NodeAgent logs decision changes for ordinary tenant Services with verified
-local sources, including tenant-owned CoreDNS and the registered vCluster API.
-Match the `namespace`, `service`, `tenant`, `vip` and `reason` fields to the
-host Service and EndpointSlices. Reasons include `unsupported_frontend`,
+A NodeAgent reports a `Service policy summary` when the totals in a successful
+snapshot change. `discovered` includes the host Services observed by the
+ordinary compiler. `granted`, `skipped`, and `rejected` are per-worker
+snapshot counts. Services outside the ordinary policy, including shared host
+DNS, plus eligible Services without local sources are skipped. The
+`rejectedByReason` breakdown uses bounded reason names. `withdrawals` counts
+previous grants observed leaving the granted state in successful snapshots
+since NodeAgent startup. API read failures and publication failures appear in
+separate logs.
+
+For one Service, match the `namespace`, `service`, `tenant`, `vip` and
+`reason` log fields to the host Namespace binding, Service and EndpointSlices.
+Reasons include `unverified_tenant_binding`, `unsupported_frontend`,
 `missing_selector`, `invalid_endpointslice_ownership`,
 `unverified_endpoint_pod`, `unverified_vcluster_api_backend`,
 `invalid_endpoint_ports`, `no_ready_backends` and
 `unverified_vip_allocation`. The NodeAgent reports generation retirement as
-`service_generation_exhausted`. A previously granted Service dropping out of the
-local view logs `service_or_local_tenant_absent`.
+`service_generation_exhausted`.
 
-Compare nftables counter deltas around an individual probe. Successful
-generation tagging and rechecks have counters. The guard has distinct rules for
-unapproved DNAT, packets still destined to the Service CIDR, and marked replies
-without grants. Foreign-tenant and invalid-backend DNAT can hit the same drop
-counter. Correlate kernel counters with the structured decisions, host object
-snapshot and backend probe logs. Policy replacements can reset rule counters.
+| Counter chain | Meaning |
+| --- | --- |
+| `authorize_service_request` | A request passed the original Service tuple, selected backend and generation checks at prerouting. Local forwarding can still fail an interface check. |
+| `drop_tenant_mismatch` | A denied translated request from a verified local source targeted a VIP observed in another tenant's Namespace. |
+| `drop_unapproved_backend` | A denied translated request matched a frontend grant for the caller. Its selected backend tuple matched no grant. |
+| `drop_unknown_vip`, `drop_ungranted_vip` | A denied VIP was absent from the observed Service catalog, or present without an applicable grant. |
+| `drop_unapproved_dnat` | An unexpected translated request with an original destination outside the Service CIDR. |
+| `drop_source_lease` | The request source or original caller of a marked reply had no live source lease. |
+| `drop_missing_generation`, `drop_stale_generation` | The VIP had no current generation, or the flow mark could no longer be accepted or initialized. |
+| `drop_reply_grant`, `drop_service_interface` | A marked reply had no current grant, or a request or reply failed its expected local interface check. |
+
+These chains expose packet and byte counters for the current nftables table.
+Lease renewal preserves them. A full policy replacement starts fresh counters.
+Compare deltas only within the same table handle from `nft -j -a`. Counters
+describe traffic that reached the indicated nftables hook. Use the backend
+probe evidence to verify delivery. The S3 and S4 cases record authorization,
+tenant-mismatch and unknown-VIP deltas alongside their traffic assertions.
 [Rule order](../internal/servicepolicy/guard.go) ·
 [Decision logs](../internal/servicepolicy/watcher.go)
