@@ -144,18 +144,13 @@ func CreateTenantHandler(c *gin.Context) {
 		return
 	}
 
-	if err := k8s.WaitVClusterReady(c.Request.Context(), client, req.Name, namespace, 5*time.Minute); err != nil {
+	nodePort, err = k8s.WaitVClusterReady(c.Request.Context(), client, req.Name, namespace, 5*time.Minute)
+	if err != nil {
 		log.Println("vCluster readiness error:", err)
 		c.JSON(http.StatusGatewayTimeout, gin.H{"error": err.Error()})
 		return
 	}
 
-	nodePort, err = k8s.VClusterNodePort(c.Request.Context(), client, req.Name, namespace)
-	if err != nil || nodePort == 0 {
-		log.Printf("vCluster %s/%s HTTPS NodePort: port=%d, error=%v", namespace, req.Name, nodePort, err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "the vCluster Service has no assigned HTTPS NodePort"})
-		return
-	}
 	endpoint := "https://" + net.JoinHostPort(externalHost, strconv.Itoa(int(nodePort)))
 	kubeconfig, err := k8s.GetVClusterKubeconfig(c.Request.Context(), client, req.Name, namespace, endpoint)
 	if err != nil {

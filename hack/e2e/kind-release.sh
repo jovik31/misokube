@@ -7,9 +7,15 @@ if [[ $# != 1 || -z "$1" ]]; then
     exit 2
 fi
 
+root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
+source_commit=$(git -C "$root" rev-parse HEAD)
+if [[ -n $(git -C "$root" status --porcelain) ]]; then
+    printf '%s\n' 'Commit the release candidate before rehearsing it.' >&2
+    exit 2
+fi
+
 mkdir -- "$1"
 artifacts=$(cd -- "$1" && pwd)
-cd -- "$(dirname -- "$0")/../.."
 workspace=$(mktemp -d)
 cluster="misokube-release-$(openssl rand -hex 4)"
 context="kind-$cluster"
@@ -25,6 +31,11 @@ cleanup() {
     return "$failed"
 }
 trap cleanup EXIT
+
+printf '%s\n' "$source_commit" > "$artifacts/source-commit"
+mkdir "$workspace/source"
+git -C "$root" archive "$source_commit" | tar -xf - -C "$workspace/source"
+cd -- "$workspace/source"
 
 kind create cluster --config config/cluster/kind_cluster_release.yaml --name "$cluster" --kubeconfig "$KUBECONFIG"
 k get nodes -o wide > "$artifacts/nodes-before-cni.txt"
@@ -86,12 +97,16 @@ k -n kube-system rollout status deployment/metrics-server --timeout=180s
 bash hack/install/verify-production.sh "$context"
 bash hack/e2e/kind-release-provision.sh "$context" "$platform" "$workspace/ca.crt" "$workspace/token" "$workspace/tenants" release-a release-b release-c
 helm --kube-context "$context" --namespace misokube-release-a list --output json > "$artifacts/vcluster-release.json"
+python3 hack/e2e/vcluster-service.py --context "$context" --platform-namespace "$platform" --lifecycle \
+    --blue-vcluster release-a --red-vcluster release-b --blue-kubeconfig "$workspace/tenants/release-a.kubeconfig" \
+    --red-kubeconfig "$workspace/tenants/release-b.kubeconfig" --artifacts "$artifacts/acceptance"
 python3 hack/e2e/vcluster-scale.py --context "$context" --platform-namespace "$platform" --replicas-per-worker 1 \
     --tenant "release-a=$workspace/tenants/release-a.kubeconfig" --tenant "release-b=$workspace/tenants/release-b.kubeconfig" \
     --tenant "release-c=$workspace/tenants/release-c.kubeconfig" --artifacts "$artifacts/traffic"
-python3 hack/e2e/vcluster-service.py --context "$context" --platform-namespace "$platform" --lifecycle --cases D1 D5 L2 \
-    --blue-vcluster release-a --red-vcluster release-b --blue-kubeconfig "$workspace/tenants/release-a.kubeconfig" \
-    --red-kubeconfig "$workspace/tenants/release-b.kubeconfig" --artifacts "$artifacts/partition"
+for mode in reply-revocation vip-reuse; do
+    python3 hack/e2e/service-policy.py --context "$context" --tenants release-a release-b "--$mode" |
+        tee "$artifacts/$mode.log"
+done
 for mode in graceful abrupt; do
     python3 hack/e2e/kind-worker-lifecycle.py --context "$context" --platform-namespace "$platform" --mode "$mode" \
         --tenant "release-a=$workspace/tenants/release-a.kubeconfig" --tenant "release-b=$workspace/tenants/release-b.kubeconfig" \
@@ -100,11 +115,7 @@ done
 bash hack/e2e/kind-vcluster-restore.sh "$context" release-c "$workspace/tenants/release-c.kubeconfig" > "$artifacts/restore.log" 2>&1
 kubectl --context "$context" -n "$platform" logs -l app=daemon --prefix --tail=-1 \
     | awk '/Kubernetes API usage/' > "$artifacts/node-api-usage.log"
-git rev-parse HEAD > "$artifacts/source-commit"
-if [[ -n $(git status --porcelain) ]]; then
-    printf '%s\n' 'working tree contains local changes' > "$artifacts/source-state"
-fi
 (
     cd -- "$artifacts"
-    sha256sum ./*.tgz ./*.ref > SHA256SUMS
+    sha256sum source-commit ./*.tgz ./*.ref > SHA256SUMS
 )

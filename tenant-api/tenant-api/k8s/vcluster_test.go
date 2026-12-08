@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
 )
 
 func TestCheckVClusterReleaseVersion(t *testing.T) {
@@ -43,25 +46,99 @@ func TestCheckVClusterReleaseVersion(t *testing.T) {
 }
 
 func TestVClusterReadinessRequiresHTTPSBackend(t *testing.T) {
-	https, kubelet := "https", "kubelet"
-	ready := true
-	slices := []discoveryv1.EndpointSlice{{
-		Ports: []discoveryv1.EndpointPort{{Name: &kubelet}},
-		Endpoints: []discoveryv1.Endpoint{{
-			Addresses: []string{"10.244.0.2"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready},
+	const name, namespace = "blue", "misokube-blue"
+	selector := map[string]string{"app": "vcluster", "release": name}
+	statefulSet := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: "controller-uid", Generation: 1},
+		Status: appsv1.StatefulSetStatus{
+			ObservedGeneration: 1, ReadyReplicas: 1, CurrentRevision: "current", UpdateRevision: "current",
+		},
+	}
+	service := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: "service-uid"},
+		Spec: corev1.ServiceSpec{
+			Type: corev1.ServiceTypeNodePort, Selector: selector,
+			Ports: []corev1.ServicePort{{
+				Name: "https", Port: 443, Protocol: corev1.ProtocolTCP,
+				TargetPort: intstr.FromInt32(8443), NodePort: 31202,
+			}},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "blue-0", Namespace: namespace, UID: "pod-uid", Labels: selector,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "StatefulSet", Name: name, UID: statefulSet.UID, Controller: ptr.To(true),
+			}},
+		},
+		Spec: corev1.PodSpec{ServiceAccountName: "vc-blue"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning, PodIP: "10.244.0.2",
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	slice := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "blue-api", Namespace: namespace,
+			Labels: map[string]string{
+				discoveryv1.LabelServiceName: name, discoveryv1.LabelManagedBy: "endpointslice-controller.k8s.io",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "v1", Kind: "Service", Name: name, UID: service.UID, Controller: ptr.To(true),
+			}},
+		},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Ports: []discoveryv1.EndpointPort{{
+			Name: ptr.To("https"), Protocol: ptr.To(corev1.ProtocolTCP), Port: ptr.To(int32(8443)),
 		}},
-	}}
-	if hasReadyVClusterEndpoint(slices) {
-		t.Fatal("accepted the kubelet proxy as a ready HTTPS backend")
+		Endpoints: []discoveryv1.Endpoint{{
+			Addresses:  []string{pod.Status.PodIP},
+			Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)},
+			TargetRef:  &corev1.ObjectReference{Kind: "Pod", Namespace: namespace, Name: pod.Name, UID: pod.UID},
+		}},
 	}
-	slices[0].Ports[0].Name = &https
-	ready = false
-	if hasReadyVClusterEndpoint(slices) {
-		t.Fatal("accepted an unready HTTPS backend")
+	client := fake.NewSimpleClientset(statefulSet, service, pod, slice)
+	port, err := WaitVClusterReady(context.Background(), client, name, namespace, time.Second)
+	if err != nil || port != 31202 {
+		t.Fatalf("verified backend: port=%d, error=%v", port, err)
 	}
-	ready = true
-	if !hasReadyVClusterEndpoint(slices) {
-		t.Fatal("did not recognize the ready HTTPS backend")
+
+	for _, test := range []struct {
+		name   string
+		change func(*discoveryv1.EndpointSlice, *corev1.Pod)
+	}{
+		{"wrong slice owner UID", func(s *discoveryv1.EndpointSlice, _ *corev1.Pod) { s.OwnerReferences[0].UID = "old" }},
+		{"wrong slice manager", func(s *discoveryv1.EndpointSlice, _ *corev1.Pod) { delete(s.Labels, discoveryv1.LabelManagedBy) }},
+		{"wrong address type", func(s *discoveryv1.EndpointSlice, _ *corev1.Pod) { s.AddressType = discoveryv1.AddressTypeIPv6 }},
+		{"kubelet port name", func(s *discoveryv1.EndpointSlice, _ *corev1.Pod) { *s.Ports[0].Name = "kubelet" }},
+		{"wrong HTTPS port", func(s *discoveryv1.EndpointSlice, _ *corev1.Pod) { *s.Ports[0].Port = 443 }},
+		{"wrong HTTPS protocol", func(s *discoveryv1.EndpointSlice, _ *corev1.Pod) { *s.Ports[0].Protocol = corev1.ProtocolUDP }},
+		{"unready endpoint", func(s *discoveryv1.EndpointSlice, _ *corev1.Pod) { *s.Endpoints[0].Conditions.Ready = false }},
+		{"terminating endpoint", func(s *discoveryv1.EndpointSlice, _ *corev1.Pod) {
+			s.Endpoints[0].Conditions.Terminating = ptr.To(true)
+		}},
+		{"wrong target address", func(s *discoveryv1.EndpointSlice, _ *corev1.Pod) { s.Endpoints[0].Addresses[0] = "10.244.0.3" }},
+		{"stale Pod UID", func(s *discoveryv1.EndpointSlice, _ *corev1.Pod) { s.Endpoints[0].TargetRef.UID = "old" }},
+		{"stale StatefulSet UID", func(_ *discoveryv1.EndpointSlice, p *corev1.Pod) { p.OwnerReferences[0].UID = "old" }},
+		{"wrong ServiceAccount", func(_ *discoveryv1.EndpointSlice, p *corev1.Pod) { p.Spec.ServiceAccountName = "default" }},
+		{"unready Pod", func(_ *discoveryv1.EndpointSlice, p *corev1.Pod) {
+			p.Status.Conditions[0].Status = corev1.ConditionFalse
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			badSlice, badPod := slice.DeepCopy(), pod.DeepCopy()
+			test.change(badSlice, badPod)
+			client := fake.NewSimpleClientset(statefulSet, service, badPod, badSlice)
+			if port, _, err := vclusterReadiness(context.Background(), client, name, namespace); err != nil || port != 0 {
+				t.Fatalf("unverified backend: port=%d, error=%v", port, err)
+			}
+		})
+	}
+
+	badSibling := slice.DeepCopy()
+	badSibling.Endpoints[0].TargetRef.UID = "old"
+	if hasReadyVClusterEndpoint(service, statefulSet, []discoveryv1.EndpointSlice{*slice, *badSibling}, []corev1.Pod{*pod}) {
+		t.Fatal("a valid ready endpoint masked an unverified endpoint in another slice")
 	}
 }
 

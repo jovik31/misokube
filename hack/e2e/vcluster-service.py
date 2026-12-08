@@ -309,13 +309,13 @@ def vip(color, name, namespace=None):
     return find_host(color, "services", name, namespace)["spec"]["clusterIP"]
 
 
-def exec_probe(color, code, *args):
-    name = find_host(color, "pods", "client")["metadata"]["name"]
+def exec_probe(color, code, *args, client="client"):
+    name = find_host(color, "pods", client)["metadata"]["name"]
     return kube("host", "-n", host_ns(color), "exec", name, "--", "python", "-c", code, *args, timeout=14)
 
 
-def app(source, address, protocol, tag, port=8080):
-    return exec_probe(source, fixture.CLIENT, protocol, address, str(port), tag, "2")
+def app(source, address, protocol, tag, port=8080, *, client="client"):
+    return exec_probe(source, fixture.CLIENT, protocol, address, str(port), tag, "2", client=client)
 
 
 def received(color, backend, tag):
@@ -323,14 +323,15 @@ def received(color, backend, tag):
     return tag in kube("host", "-n", host_ns(color), "logs", name).splitlines()
 
 
-def check_app(source, owner, backend, address, tag, allowed, port=8080):
+def check_app(source, owner, backend, address, tag, allowed, port=8080, *, client="client"):
     details = []
     for protocol in ("TCP", "UDP"):
         token = f"{RUN}-{tag}-{source}-{owner}-{backend}-{protocol}-{time.time_ns()}"
-        output = app(source, address, protocol, token, port)
+        output = app(source, address, protocol, token, port, client=client)
         reached = received(owner, backend, token)
         reply_ok = output == f"{address}:{port} {token}"
-        details.append(f"{source} → {owner}/{backend} {address}:{port} {protocol} reply={reply_ok} delivered={reached}")
+        details.append(f"{source}/{client} → {owner}/{backend} {address}:{port} {protocol} "
+                       f"reply={reply_ok} delivered={reached}")
         if (allowed and not (reply_ok and reached)) or (not allowed and (output != "no reply" or reached)):
             raise RuntimeError("; ".join(details) + f"; client={output}")
     return details
@@ -746,6 +747,18 @@ def api_watch_outage():
                   for backend in ("local", "remote")}
         for backend, target in direct.items():
             check_app("blue", "blue", backend, target, "L2-direct-before", True, port=18080)
+        healthy_client = "receiver-probe"
+        apply("blue", [pod(healthy_client, WORKERS[1])])
+
+        def healthy_probe(backend, phase, allowed=True):
+            return check_app("blue", "blue", backend, direct[backend], f"L2-receiver-{phase}", allowed,
+                             port=18080, client=healthy_client)
+
+        wait_for("place the receiver probe on the healthy worker", lambda: find_host(
+            "blue", "pods", healthy_client)["spec"].get("nodeName") == WORKERS[1])
+        receiver_before = wait_for("healthy client to reach the worker before isolation",
+                                   lambda: healthy_probe("local", "before"))
+        backend_uid = find_host("blue", "pods", "local")["metadata"]["uid"]
         client_ip = find_host("blue", "pods", "client")["status"]["podIP"]
         service_vip = vip("blue", "local")
         comment = ("-m", "comment", "--comment", NS)
@@ -774,6 +787,35 @@ def api_watch_outage():
         expired = check_app("blue", "blue", "local", service_vip, "L2-expired", False)
         for backend, target in direct.items():
             expired.extend(check_app("blue", "blue", backend, target, "L2-direct-expired", False, port=18080))
+        # A client on a different worker still has live policy. Destination
+        # logs rule out a successful request followed by a blocked reply.
+        receiver_expired = healthy_probe("remote", "control-before")
+        source_ip = str(ipaddress.IPv4Address(find_host("blue", "pods", healthy_client)["status"]["podIP"]))
+        target_ip = str(ipaddress.IPv4Address(direct["local"]))
+        table = NS.replace("-", "_")
+
+        def nft(*args):
+            return daemon_kube(WORKERS[1], "exec", "--", "nft", *args)
+
+        nft("add", "table", "ip", table)
+        service_cleanup.callback(nft, "delete", "table", "ip", table)
+        nft("add", "chain", "ip", table, "egress", "{ type filter hook postrouting priority 0; policy accept; }")
+        for protocol in ("tcp", "udp"):
+            nft("add", "rule", "ip", table, "egress", "ip", "saddr", source_ip,
+                "ip", "daddr", target_ip, protocol, "dport", "18080", "counter")
+        receiver_expired.extend(healthy_probe("local", "expired", False))
+        forwarded = json.loads(nft("-j", "list", "chain", "ip", table, "egress"))
+        counts = [expr["counter"]["packets"] for entry in forwarded["nftables"]
+                  for expr in entry.get("rule", {}).get("expr", []) if "counter" in expr]
+        if len(counts) != 2 or not all(counts):
+            raise RuntimeError(f"TCP and UDP did not both reach postrouting on the healthy worker: {counts}")
+        (ROOT / "L2-healthy-egress.json").write_text(json.dumps(forwarded, indent=2) + "\n")
+        receiver_expired.extend(healthy_probe("remote", "control-after"))
+        still_running = find_host("blue", "pods", "local")
+        if (still_running["metadata"]["uid"] != backend_uid or
+                still_running["status"]["podIP"] != direct["local"] or
+                still_running["status"]["phase"] != "Running"):
+            raise RuntimeError("The isolated receiver changed while its lease was expired")
         (ROOT / "L2-expired-nftables.txt").write_text(list_guard(node) + "\n")
     began = time.monotonic()
     wait_for("connect to host API", lambda: api_status() == "reachable")
@@ -785,9 +827,14 @@ def api_watch_outage():
     for backend, target in direct.items():
         recovered_direct.extend(check_app("blue", "blue", backend, target,
                                           "L2-direct-recovered", True, port=18080))
+    receiver_recovered = healthy_probe("local", "recovered")
     (ROOT / "L2-reconnected-nftables.txt").write_text(list_guard(node) + "\n")
     return [f"{node} briefly retained deleted VIP {address} while the API was unreachable", *offline,
             "An unchanged Service and both direct Pod paths were denied after the kernel leases expired.", *expired,
+            "The healthy worker's client reached the same receiver before the outage and after recovery. "
+            "TCP and UDP probes passed the healthy worker's forwarding hooks after the receiver lease expired. "
+            "The receiver logged neither probe, and the healthy worker's local controls passed.",
+            *receiver_before, *receiver_expired, *receiver_recovered,
             f"Grant withdrawn {elapsed:.1f}s after restoring API connectivity",
             *check_app("blue", "blue", "local", address, "L2-reconnected", False),
             *check_app("blue", "blue", "local", service_vip, "L2-recovered", True), *recovered_direct]

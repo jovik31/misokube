@@ -188,8 +188,12 @@ can make them required in the target branch's ruleset.
 [GitHub status checks](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#require-status-checks-to-pass-before-merging)
 
 The on-demand [release rehearsal](../.github/workflows/release-rehearsal.yml)
-runs the cold-install, tenant traffic, partition, worker membership and PVC
-restore checks. It builds and records the image digests and archives the exact
-Helm package used for the run. The kind registry references are local to the
-rehearsal. Publish a qualified release through the chosen registry and verify
-its content digests before distributing the chart values.
+builds the images and Helm package from an archive of the checked-out commit.
+It runs the full vCluster acceptance suite, the three-tenant traffic matrix,
+the host-native held-reply and VIP reuse checks, both worker membership
+scenarios and a PVC restore. The artifact includes the source commit, image
+digests and the exact Helm package. To run it locally, use a clean checkout
+and pass a new artifact directory to `bash hack/e2e/kind-release.sh`.
+The kind registry references are local to the rehearsal. Publish a qualified
+release through the chosen registry and verify its content digests before
+distributing the chart values.

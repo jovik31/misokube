@@ -150,12 +150,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--context", required=True)
     parser.add_argument("--namespace-prefix", default="misokube-service-e2e")
+    parser.add_argument("--tenants", nargs=2, metavar=("TENANT_A", "TENANT_B"), default=("tenant-a", "tenant-b"),
+                        help="two existing tenants assigned to the same test workers")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--reply-revocation", action="store_true",
                        help="hold TCP and UDP replies across withdrawal of a test namespace grant")
     modes.add_argument("--vip-reuse", action="store_true",
                        help="check old and new flows when test Services reuse a ClusterIP")
     args = parser.parse_args()
+    tenant_a, tenant_b = args.tenants
+    if tenant_a == tenant_b:
+        parser.error("--tenants requires two distinct tenants")
     run_id = uuid.uuid4().hex[:10]
     prefix = args.namespace_prefix + ("-revocation" if args.reply_revocation else "")
     if args.vip_reuse:
@@ -255,7 +260,7 @@ def main():
                     if client.poll() is None:
                         client.kill()
                     if revoke:
-                        kube("label", "namespace", same, f"{TENANT_LABEL}=tenant-a", "--overwrite", timeout=4)
+                        kube("label", "namespace", same, f"{TENANT_LABEL}={tenant_a}", "--overwrite", timeout=4)
         probe(vip, 8080, True, time.monotonic() + 10)
 
     def check_vip_reuse(backend):
@@ -343,20 +348,20 @@ def main():
                   f"old {protocol} reply denied; fresh TCP and UDP allowed only for current tenant", flush=True)
             delete_service(replacement)
 
-    nodes = get("nodes", "-l", f"{TENANT_LABEL}.tenant-a=true,{TENANT_LABEL}.tenant-b=true")
+    nodes = get("nodes", "-l", f"{TENANT_LABEL}.{tenant_a}=true,{TENANT_LABEL}.{tenant_b}=true")
     workers = sorted(item["metadata"]["name"] for item in nodes["items"])
     if len(workers) < 2:
-        raise RuntimeError("tenant-a and tenant-b must be assigned to at least two nodes")
+        raise RuntimeError(f"{tenant_a} and {tenant_b} must be assigned to at least two nodes")
 
     fixtures = []
-    namespaces = [(apps, "tenant-a"), (same, "tenant-a")]
-    service_groups = [(apps, "tenant-a", same, other)]
+    namespaces = [(apps, tenant_a), (same, tenant_a)]
+    service_groups = [(apps, tenant_a, same, other)]
     program = HELD_REPLY_ECHO if args.reply_revocation or args.vip_reuse else ECHO
-    pods = [("client", same, "tenant-a", workers[0], "import time; time.sleep(3600)")]
+    pods = [("client", same, tenant_a, workers[0], "import time; time.sleep(3600)")]
     if not args.reply_revocation:
-        namespaces.append((other, "tenant-b"))
-        service_groups.append((other, "tenant-b", other, same))
-        pods.append(("client", other, "tenant-b", workers[0], "import time; time.sleep(3600)"))
+        namespaces.append((other, tenant_b))
+        service_groups.append((other, tenant_b, other, same))
+        pods.append(("client", other, tenant_b, workers[0], "import time; time.sleep(3600)"))
     for namespace, tenant, _, _ in service_groups:
         for backend, node in zip(BACKENDS, workers):
             pods.append((backend, namespace, tenant, node, program))
@@ -375,7 +380,7 @@ def main():
                 "name": "probe", "image": "python:3.12-alpine", "command": ["python", "-u", "-c", program],
             }]},
         })
-    dns_namespaces = () if args.reply_revocation or args.vip_reuse else ((same, "tenant-a"), (other, "tenant-b"))
+    dns_namespaces = () if args.reply_revocation or args.vip_reuse else ((same, tenant_a), (other, tenant_b))
     for namespace, tenant in dns_namespaces:
         for index, node in enumerate(workers[:2]):
             fixtures.append({

@@ -13,10 +13,13 @@ import (
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/client-go/kubernetes"
@@ -24,6 +27,8 @@ import (
 )
 
 const vclusterChartDir = "/usr/local/share/vcluster"
+
+const vclusterHTTPSBackendPort = 8443
 
 var ErrVClusterUpgrade = errors.New("unsupported vCluster upgrade")
 
@@ -207,65 +212,166 @@ func CheckVClusterStorage(ctx context.Context, client kubernetes.Interface, name
 	}
 }
 
+// WaitVClusterReady returns the HTTPS NodePort of the Service whose backends
+// were verified, so the caller uses the same Service snapshot for the URL.
 func WaitVClusterReady(
 	ctx context.Context,
 	client kubernetes.Interface,
 	name,
 	namespace string,
 	timeout time.Duration,
-) error {
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
+) (int32, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
-	var lastState string
+	lastState := "waiting for the StatefulSet"
 	for {
-		statefulSet, err := client.AppsV1().StatefulSets(namespace).Get(ctx, name, metav1.GetOptions{})
+		port, state, err := vclusterReadiness(waitCtx, client, name, namespace)
 		if err == nil {
-			status := statefulSet.Status
-			lastState = fmt.Sprintf("ready=%d revision=%s update=%s", status.ReadyReplicas, status.CurrentRevision, status.UpdateRevision)
-			if status.ReadyReplicas >= 1 && status.ObservedGeneration >= statefulSet.Generation &&
-				status.CurrentRevision == status.UpdateRevision {
-				slices, err := client.DiscoveryV1().EndpointSlices(namespace).List(ctx, metav1.ListOptions{
-					LabelSelector: labels.Set{discoveryv1.LabelServiceName: name}.String(),
-				})
-				if err != nil {
-					return fmt.Errorf("list vCluster API EndpointSlices %s/%s: %w", namespace, name, err)
-				}
-				if hasReadyVClusterEndpoint(slices.Items) {
-					return nil
-				}
-				lastState += " waiting for a ready HTTPS endpoint"
+			lastState = state
+			if port != 0 {
+				return port, nil
 			}
-		} else if !apierrors.IsNotFound(err) {
-			return fmt.Errorf("get vCluster StatefulSet %s/%s: %w", namespace, name, err)
+		} else if waitCtx.Err() == nil {
+			return 0, err
 		}
 
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-deadline.C:
-			return fmt.Errorf("timed out waiting for vCluster %s/%s to become ready (%s)", namespace, name, lastState)
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
+			return 0, fmt.Errorf("timed out waiting for vCluster %s/%s to become ready (%s)", namespace, name, lastState)
 		case <-ticker.C:
 		}
 	}
 }
 
-func hasReadyVClusterEndpoint(slices []discoveryv1.EndpointSlice) bool {
+func vclusterReadiness(ctx context.Context, client kubernetes.Interface, name, namespace string) (int32, string, error) {
+	statefulSet, err := client.AppsV1().StatefulSets(namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return 0, "waiting for the StatefulSet", nil
+	}
+	if err != nil {
+		return 0, "", fmt.Errorf("get vCluster StatefulSet %s/%s: %w", namespace, name, err)
+	}
+	status := statefulSet.Status
+	if statefulSet.DeletionTimestamp != nil || status.ReadyReplicas < 1 ||
+		status.ObservedGeneration < statefulSet.Generation || status.CurrentRevision == "" ||
+		status.CurrentRevision != status.UpdateRevision {
+		return 0, fmt.Sprintf("ready=%d revision=%s update=%s", status.ReadyReplicas, status.CurrentRevision, status.UpdateRevision), nil
+	}
+
+	service, err := client.CoreV1().Services(namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return 0, "waiting for the API Service", nil
+	}
+	if err != nil {
+		return 0, "", fmt.Errorf("get vCluster API Service %s/%s: %w", namespace, name, err)
+	}
+	nodePort := readyVClusterNodePort(service)
+	if nodePort == 0 {
+		return 0, "waiting for the registered HTTPS NodePort", nil
+	}
+	slices, err := client.DiscoveryV1().EndpointSlices(namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: labels.Set{discoveryv1.LabelServiceName: name}.String(),
+	})
+	if err != nil {
+		return 0, "", fmt.Errorf("list vCluster API EndpointSlices %s/%s: %w", namespace, name, err)
+	}
+	pods, err := client.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: labels.Set(service.Spec.Selector).String(),
+	})
+	if err != nil {
+		return 0, "", fmt.Errorf("list vCluster API Pods %s/%s: %w", namespace, name, err)
+	}
+	if !hasReadyVClusterEndpoint(service, statefulSet, slices.Items, pods.Items) {
+		return 0, "waiting for verified HTTPS EndpointSlices and ready control-plane Pods", nil
+	}
+	return nodePort, "", nil
+}
+
+func readyVClusterNodePort(service *corev1.Service) int32 {
+	selector := service.Spec.Selector
+	if service.DeletionTimestamp != nil || service.Spec.Type != corev1.ServiceTypeNodePort ||
+		len(selector) != 2 || selector["app"] != "vcluster" || selector["release"] != service.Name {
+		return 0
+	}
+	for _, port := range service.Spec.Ports {
+		if port.Name == "https" && port.Port == 443 && port.Protocol == corev1.ProtocolTCP &&
+			port.TargetPort == intstr.FromInt32(vclusterHTTPSBackendPort) {
+			return port.NodePort
+		}
+	}
+	return 0
+}
+
+func hasReadyVClusterEndpoint(service *corev1.Service, statefulSet *appsv1.StatefulSet,
+	slices []discoveryv1.EndpointSlice, pods []corev1.Pod,
+) bool {
+	selector := labels.SelectorFromSet(service.Spec.Selector)
+	byName := make(map[string]*corev1.Pod, len(pods))
+	for i := range pods {
+		pod := &pods[i]
+		if selector.Matches(labels.Set(pod.Labels)) {
+			byName[pod.Name] = pod
+		}
+	}
+	ready := false
 	for _, slice := range slices {
+		owner := metav1.GetControllerOfNoCopy(&slice)
+		if slice.DeletionTimestamp != nil || slice.AddressType != discoveryv1.AddressTypeIPv4 ||
+			slice.Labels[discoveryv1.LabelManagedBy] != "endpointslice-controller.k8s.io" ||
+			owner == nil || owner.APIVersion != "v1" || owner.Kind != "Service" ||
+			owner.Name != service.Name || owner.UID != service.UID {
+			return false
+		}
+		https := false
 		for _, port := range slice.Ports {
-			if port.Name == nil || *port.Name != "https" {
+			if port.Name != nil && *port.Name == "https" {
+				https = port.Port != nil && *port.Port == vclusterHTTPSBackendPort &&
+					port.Protocol != nil && *port.Protocol == corev1.ProtocolTCP
+				break
+			}
+		}
+		for _, endpoint := range slice.Endpoints {
+			if endpoint.Conditions.Ready != nil && !*endpoint.Conditions.Ready &&
+				(endpoint.Conditions.Serving == nil || !*endpoint.Conditions.Serving) {
 				continue
 			}
-			for _, endpoint := range slice.Endpoints {
-				if endpoint.Conditions.Ready != nil && *endpoint.Conditions.Ready && len(endpoint.Addresses) != 0 {
-					return true
+			ref := endpoint.TargetRef
+			if !https || ref == nil || ref.Kind != "Pod" || ref.Namespace != service.Namespace ||
+				len(endpoint.Addresses) != 1 {
+				return false
+			}
+			address, err := netip.ParseAddr(endpoint.Addresses[0])
+			pod := byName[ref.Name]
+			if err != nil || !address.Is4() || !address.IsGlobalUnicast() || pod == nil ||
+				pod.UID != ref.UID || pod.Status.PodIP != address.String() ||
+				!isVClusterControlPlanePod(pod, statefulSet) {
+				return false
+			}
+			if endpoint.Conditions.Ready != nil && *endpoint.Conditions.Ready &&
+				(endpoint.Conditions.Terminating == nil || !*endpoint.Conditions.Terminating) &&
+				pod.DeletionTimestamp == nil && pod.Status.Phase == corev1.PodRunning {
+				for _, condition := range pod.Status.Conditions {
+					if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
+						ready = true
+					}
 				}
 			}
 		}
 	}
-	return false
+	return ready
+}
+
+func isVClusterControlPlanePod(pod *corev1.Pod, statefulSet *appsv1.StatefulSet) bool {
+	owner := metav1.GetControllerOfNoCopy(pod)
+	return pod.Spec.ServiceAccountName == "vc-"+statefulSet.Name && owner != nil &&
+		owner.APIVersion == "apps/v1" && owner.Kind == "StatefulSet" &&
+		owner.Name == statefulSet.Name && owner.UID == statefulSet.UID
 }
 
 // GetVClusterKubeconfig retrieves the generated kubeconfig and writes the
