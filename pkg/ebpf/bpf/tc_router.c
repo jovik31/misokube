@@ -128,12 +128,21 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
 
     struct veth_tenant *dst_info = bpf_map_lookup_elem(&tc_podIDs, &iph->daddr);
 
+    // The program is attached to one managed Pod's host-side veth. Require
+    // the packet source address to map back to this exact interface so a Pod
+    // cannot spoof another Pod's IPv4 address. This check is independent of
+    // whether Service reply handling is enabled.
+    struct veth_tenant *src_endpoint = bpf_map_lookup_elem(&tc_podIDs, &iph->saddr);
+    if (!src_endpoint || src_endpoint->veth_ifindex != skb->ifindex) {
+        if (stats)
+            stats->dropped++;
+        return TC_ACT_SHOT;
+    }
+
 #ifdef MISOKUBE_SERVICE_REPLIES
     // Managed veths may only originate their assigned IPv4 address. In
     // particular, they cannot impersonate a worker's reserved VXLAN address.
-    struct veth_tenant *src_info = bpf_map_lookup_elem(&tc_podIDs, &iph->saddr);
-    if (!src_info || src_info->veth_ifindex != skb->ifindex)
-        return drop_service_traffic(stats);
+    struct veth_tenant *src_info = src_endpoint;
 
     // Local Service replies go through the client's conntrack entry. Require
     // the assigned source address to have arrived on its own host-side veth.
@@ -164,8 +173,11 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
         // Linux must see direct and Service flows for NAT to assign unique
         // reply tuples when a client reuses a port for the same backend.
         if (is_tcp_or_udp(iph)) {
-            skb->mark |= POD_FORWARD_MARK;
-            return TC_ACT_OK;
+            if (bpf_skb_change_type(skb, 0) < 0)
+        	return drop_service_traffic(stats);
+
+    	    skb->mark |= POD_FORWARD_MARK;
+    	    return TC_ACT_OK;
         }
         if (!l4_valid)
             return TC_ACT_OK;
