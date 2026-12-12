@@ -10,7 +10,13 @@ against the intended context. It checks node architecture, Pod and Service
 CIDRs, kube-proxy mode, and existing registered vCluster API backends. On each
 node the CNI installer checks kernel BTF and refuses a competing CNI config
 before publishing its binary or configuration.
-[Deployment trust boundary](vcluster-service-specification.md#deployment-trust-boundary)
+
+Require effective Baseline or Restricted Pod Security Admission enforcement
+for tenant workloads on the host. Review workloads in existing Namespaces
+before enrollment. Restrict virtual API NodePorts to authorized clients and
+VXLAN to the trusted worker underlay.
+[Deployment trust boundary](vcluster-service-specification.md#deployment-trust-boundary) ·
+[Security conditions to verify](threat-model.md#conditions-for-applying-the-claim)
 
 Create the platform namespace and provision TLS and authentication material.
 Use the platform trust check on the target cluster when migrating an existing
@@ -79,15 +85,63 @@ Use the [chart values](../charts/misokube/values.yaml) as the starting point for
 `release-values.yaml`. Supply the four image digests and three network values.
 The Secret values are Kubernetes Secret names. Plan a separate migration before
 adopting an installation that the direct installer already manages. The chart
-manages platform resources cluster-wide, so use one MIsoKube release per host
+manages platform resources cluster-wide, so use one MisoKube release per host
 cluster.
 
 The readiness check schedules an ephemeral tenant's Pods on two workers. It
-checks the admission-injected node selectors, direct Pod traffic, a ClusterIP
-and DNS, then deletes the test resources. Set `MISOKUBE_PROBE_IMAGE` if workers
+checks that host admission denies a wildcard toleration in the tenant
+Namespace, verifies stable tenant selectors and worker eligibility, and
+tests direct Pod traffic, a ClusterIP and DNS. It then deletes the test
+resources. Set `MISOKUBE_PROBE_IMAGE` if workers
 need a mirrored BusyBox image. For uninterrupted admission rollouts, keep
 three eligible nodes available for two host-networked replicas and one surge
 replica. One elected replica writes Tenant placement and webhook registration.
+
+## Inspect worker policy readiness
+
+The NodeAgent uses the platform Namespace from the downward API. Its
+`misokube-policy-heartbeats` Role allows get, create and update on Leases
+in that Namespace. The leader lists Leases and patches the worker's
+`misokube.com/policy-ready` label and the inverse
+`misokube.com/policy-unavailable=true:NoSchedule` taint. Restrict write access to platform
+identities. Keep node clocks synchronized. These Leases are independent
+of the kubelet's own heartbeat.
+
+```bash
+kubectl get nodes -L misokube.com/vtep-ready,misokube.com/policy-ready
+kubectl get nodes -o 'custom-columns=NAME:.metadata.name,TAINTS:.spec.taints'
+kubectl -n misokube-system get leases -l misokube.com/policy-heartbeat=true \
+  -o 'custom-columns=NODE:.metadata.ownerReferences[0].name,UID:.spec.holderIdentity,RENEWED:.spec.renewTime,TTL:.spec.leaseDurationSeconds'
+kubectl -n misokube-system logs -l app=daemon -c daemon --prefix --since=10m --tail=-1
+```
+
+A healthy participating worker should have both labels set to `true` and
+no policy taint. Compare its
+Node UID with the Lease holder. An empty renewal time means the agent has
+yet to publish policy. A 30-second-old heartbeat is ineligible. The leader
+normally sweeps every two seconds. Check leader election, API connectivity,
+time synchronization, RBAC and NodeAgent publication errors when the label
+is missing. Never force it to true to unblock a rollout.
+
+The DaemonSet runs `/daemon --check-ready`. It asks the running agent for
+its local admission status over the Unix socket, checking the same deadline
+and pinned direct policy as ADD. This internal request works with the
+installed CNI 0.4.0 configuration. A successful probe still leaves live API
+identity checks for each ADD.
+
+A NoSchedule taint affects new placements for **all** Pods without a matching
+toleration on that worker. The agent and orchestrator tolerate it for recovery.
+The `misokube-worker-eligibility` admission policy denies tenant tolerations
+for this key and wildcard tolerations covering NoSchedule at creation and
+update. Use specific tolerations for unrelated infrastructure taints.
+
+A failed policy refresh blocks new attachments and can interrupt existing
+traffic on that worker. The agent retries automatically. Look for successful
+policy publication, a new renewal time, the restored label and successful
+Pod and Service controls before declaring recovery. A local CNI failure
+after binding may leave the Pod waiting for its sandbox. Check the host Pod
+events as well as scheduling. See
+[worker recovery](vcluster-service-specification.md#worker-eligibility-and-attachment).
 
 ## Upgrade and recover
 
@@ -98,6 +152,16 @@ failed Helm upgrade, roll back to the last verified revision and rerun
 `verify-production`. Confirm that every node runs the selected daemon image
 before reopening tenant access. Rollback to an image predating direct leases
 restores that image's behavior on any worker where its TC programs load.
+
+When introducing worker readiness, roll out the RBAC, NodeAgents, leader
+and webhook together. Check the Lease and both labels on every participating
+worker before resuming provisioning. Review existing tenant tolerations
+for the reserved key and wildcards. Recreate any Pods from experimental
+builds that used the temporary policy-ready label as a required selector.
+Kubelet can reject them on a slow reboot. The new selector contains the
+stable tenant membership. Plan for a scheduling pause during a mixed
+rollout. Reverting to an older agent also reverts its attachment and
+revocation behavior.
 
 The Tenant API image defaults to the checksum-pinned vCluster 0.37.8 chart.
 To rehearse another version on kind, set both `VCLUSTER_CHART_VERSION` and
@@ -122,14 +186,15 @@ upgrade. [Upgrade guide](https://www.vcluster.com/docs/vcluster/operate/upgrade/
 
 On a worker that lost power, confirm it is fenced before deleting its Node
 object. Verify the replacement worker has a new Node registration, a valid Pod
-CIDR and a ready CNI. Check tenant assignments and the surviving nodes' routes
+CIDR, a ready CNI and its own policy heartbeat. Check tenant assignments and the surviving nodes' routes
 before resuming work. A node-local storage class requires a backup or restore
 plan for permanently lost vCluster volumes.
 
 Direct Pod TCP and UDP traverse host connection tracking after TC validates
 the tenant pair. Size the host's conntrack table for direct connections as
 well as Service and egress connections. Allow forwarding on the managed Pod
-and VXLAN interfaces, and reserve packet-mark bit 29 for MIsoKube.
+and VXLAN interfaces. Reserve packet-mark bit 29 for the TC handoff and
+conntrack-mark bits 16–30 for Service flow steering and generation checks.
 
 ## Uninstall
 
@@ -143,6 +208,11 @@ and VXLAN interfaces, and reserve packet-mark bit 29 for MIsoKube.
 3. Uninstall the chart or remove the recorded installer resources through the
    Kubernetes API. Remove the dynamically registered
    `misokube-pod-admission` webhook once dependent workloads are drained.
+   Once the leader and agents have stopped, remove stale
+   `misokube.com/policy-ready` labels, `misokube.com/policy-unavailable`
+   NoSchedule taints and the platform Leases marked
+   `misokube.com/policy-heartbeat=true`. These objects are created at
+   runtime and can outlive a Helm uninstall while a Node remains registered.
 4. On each drained node, run
    `sudo bash hack/install/cleanup-node.sh check <cluster-pod-cidr>`, then
    `sudo bash hack/install/cleanup-node.sh apply <cluster-pod-cidr>`.
@@ -159,25 +229,30 @@ tenant principal. [vCluster backup scope](https://www.vcluster.com/docs/vcluster
 
 ## Rehearse on kind with a local registry
 
-Use kind v0.33.0 with the [three-worker release config](../config/cluster/kind_cluster_release.yaml).
-The registry helper keeps the local image store in a Docker volume and configures
-the selected cluster's containerd to pull through the loopback registry address.
-[kind local registry](https://kind.sigs.k8s.io/docs/user/local-registry/)
+Run the release rehearsal from a clean Git checkout with Docker, kind,
+kubectl, Helm, OpenSSL and Python 3 available. Pass a new artifact directory.
+The [workflow](../.github/workflows/release-rehearsal.yml) records the tool
+versions and host inotify setting used by CI. The rehearsal uses a disposable
+[three-worker kind cluster](../config/cluster/kind_cluster_release.yaml).
+Check `sysctl fs.inotify.max_user_instances` on the Docker host. CI sets
+512 for its disposable runner. A shared WSL limit of 128 caused containerd
+to fail creating its CNI configuration watcher on a repeated worker restart.
+Check the containerd and kubelet journals for fsnotify errors if a worker
+fails to restart. The MisoKube probe depends on a working container runtime.
 
 ```bash
-kind create cluster --name misokube-release --config config/cluster/kind_cluster_release.yaml
-make kind-release-registry KIND_CLUSTER_NAME=misokube-release
-make build-daemon DAEMON_IMG=localhost:5005/misokube/daemon:rehearsal
-docker push localhost:5005/misokube/daemon:rehearsal
-docker image inspect localhost:5005/misokube/daemon:rehearsal --format '{{range .RepoDigests}}{{println .}}{{end}}'
+bash hack/e2e/kind-release.sh artifacts/release-rehearsal
 ```
 
-Build and push the orchestrator, CNI and Tenant API images the same way, and use
-the four registry digests in the installer or chart. Prepare lab TLS and a
-working Metrics Server as for the direct installer. Run the kind storage API
-setup for local-path storage. Once the release is ready, provision three tenants
-and pass their kubeconfigs to the three-worker acceptance runner with
-`--platform-namespace misokube-system`. [Scale acceptance](vcluster-service-specification.md#three-worker-acceptance-run)
+The script builds from an archive of the checked-out commit and records the
+source revision, image digests, Helm package and test evidence. It runs the
+full vCluster acceptance suite, the three-tenant traffic matrix, held-reply
+and VIP reuse checks, both worker membership scenarios and a PVC restore.
+[Release evidence](service-review-findings.md)
+
+For an existing disposable cluster, use `make kind-release-registry` to
+configure the loopback image registry. The [acceptance suite](vcluster-service-specification.md#acceptance-checks)
+can run against vClusters you already provisioned with the Tenant API.
 
 The GitHub CI workflow uses GitHub-hosted runners to test and vet both Go
 modules. It also packages and lints the chart and compares its rendered
@@ -187,13 +262,6 @@ can make them required in the target branch's ruleset.
 [Repository workflow](../.github/workflows/ci.yml) ·
 [GitHub status checks](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#require-status-checks-to-pass-before-merging)
 
-The on-demand [release rehearsal](../.github/workflows/release-rehearsal.yml)
-builds the images and Helm package from an archive of the checked-out commit.
-It runs the full vCluster acceptance suite, the three-tenant traffic matrix,
-the host-native held-reply and VIP reuse checks, both worker membership
-scenarios and a PVC restore. The artifact includes the source commit, image
-digests and the exact Helm package. To run it locally, use a clean checkout
-and pass a new artifact directory to `bash hack/e2e/kind-release.sh`.
 The kind registry references are local to the rehearsal. Publish a qualified
 release through the chosen registry and verify its content digests before
 distributing the chart values.

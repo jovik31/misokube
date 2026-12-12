@@ -1,181 +1,312 @@
-# MisoKube Service Findings for the IEEE Access Review
+# Evidence for automated tenant-aware dataplane isolation
 
-MisoKube now enforces tenant access to selector-backed IPv4 ClusterIP Services from managed Pods. Same-tenant TCP and UDP requests work through the Service VIP, and cross-tenant requests are denied in the tested configurations. In the shared CoreDNS configuration, host records remain visible to clients allowed to use that resolver. Registered vClusters now require a host administrator's opt-in to access the host resolver. [vCluster DNS policy](vcluster-service-specification.md#direct-egress-and-shared-services)
+The release tests exercise MisoKube's primary contribution by changing the
+resources that determine access. After tenant enrollment and provisioning,
+the tests create and remove workloads and Services through the virtual APIs.
+MisoKube derives the corresponding dataplane permissions from host ownership
+and live endpoints. The tenant isolation checks require no separate
+`NetworkPolicy` manifests.
+[Provisioning fixture](../hack/e2e/kind-release-provision.sh) ·
+[Workload fixture](../hack/e2e/vcluster-scale.py) ·
+[Architecture](vcluster-service-specification.md#automated-tenant-aware-dataplane-isolation) ·
+[Threat model](threat-model.md) · [Evidence limits](#scope-of-the-evidence)
 
-The original results compare the `thesis-evaluation-final` baseline at `960f6e6` with the Service feature at `2cbe5dc`. A follow-up run exercised Service VIP reuse and reran the ordinary Service, DNS and UDP revocation fixtures. Live tests used Kubernetes 1.33.1 in kind with one control plane, two workers, two tenants, and kube-proxy in iptables mode. [Feature commit](https://github.com/jovik31/misokube/commit/2cbe5dcf87d11652d39702bd539f397defc3d053) · [Recorded baseline and feature results](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/docs/service-implementation-plan.md#observed-baseline)
+## What the tests establish
 
-## Findings and implemented changes
+The table describes the [archived release](#qualified-kind-release).
+Its L2 case exercised kernel expiry. The current runner also requires
+[active policy withdrawal and scheduling recovery](vcluster-service-specification.md#worker-eligibility-and-attachment).
 
-The baseline already let unknown IPv4 destinations, including Service VIPs, enter Linux for kube-proxy processing. Service tests observed TCP timeouts and UDP replies sourced from the backend Pod IP. The TC fast path could deliver replies before Linux reversed Service NAT. The baseline also delivered some cross-tenant UDP requests to a backend despite client timeouts. Backend logs were therefore essential to establish whether denied requests had actually reached the application. [Baseline observations](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/docs/service-implementation-plan.md#observed-baseline)
+| Question | Change exercised | Observed result |
+| --- | --- | --- |
+| Who determines ownership? | Two tenants created identically named Services. A tenant supplied a misleading tenant label that reached the host. | The host Services had distinct UIDs and VIPs. The registered owner retained access and the foreign client was denied (S11, S12). |
+| Does isolation cover both paths? | Clients addressed Pods directly and through ClusterIP, on the same worker and across workers. | Owner probes succeeded. Foreign TCP and UDP probes produced no matching backend payloads (D1, S1–S3). |
+| Does access follow the Service? | A tenant deleted a virtual Service. | The agent removed the VIP from the guard. The original backend logged neither the TCP nor the UDP probe to the former VIP (S8). |
+| Can old permission survive address reuse? | A new Pod UID acquired a former backend IP under the same Service. | The generation advanced on both placements. The original TCP stream stayed closed while new TCP and UDP requests succeeded (L1). |
+| What happens when state goes stale? | One worker lost API access beyond the lease. A separate test deleted a bound Namespace with a running backend. | The isolated worker stopped forwarding the tested traffic and recovered on reconnection. During teardown, direct access stopped while the backend was still running (L2, L4). |
 
-CoreDNS had two distinct failures. It timed out reaching the Kubernetes API through its VIP during startup. After a diagnostic run made one resolver ready, headless names resolved through that resolver's Pod IP and queries through the `kube-dns` VIP still timed out. In the working feature configuration, the API bootstrap grant and the Service reply path were in place, and the kind Pod CIDR matched the actual addresses so the local masquerade rule applied. Both replicas reached readiness through the API VIP. [Baseline and default-on results](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/docs/service-implementation-plan.md#observed-baseline)
+The acceptance runner checks successful same-tenant traffic around denial
+probes and matches unique application payloads to backend logs. This catches
+both a broken positive path and a request that reached a backend whose reply
+was lost. The claim covers managed IPv4 TCP and UDP Pod traffic and supported
+selector-backed ClusterIP Services within the host and underlay trust boundary.
+[Acceptance cases](vcluster-service-specification.md#acceptance-checks) ·
+[Trust assumptions](vcluster-service-specification.md#deployment-trust-boundary)
 
-kube-proxy selects backends and applies destination NAT. MisoKube checks the managed source, original Service address and port, and selected backend after translation. The NodeAgent builds its grants from the administrator-controlled Namespace tenant binding and verified EndpointSlices. TC sends marked replies through Linux for grant revalidation and reverse NAT. [Policy compiler](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/policy.go#L53) · [Request and reply guard](../internal/servicepolicy/guard.go)
+### Automatic withdrawal and recovery
 
-The shared DNS grant allows eligible managed Pods to query `kube-system/kube-dns` through the VIP on TCP and UDP port 53. MisoKube blocks direct queries to CoreDNS Pod IPs. A separate grant lets verified CoreDNS Pods reach the Kubernetes API VIP on TCP 443, including during startup. MisoKube controls these network paths. DNS answer selection and authorization of records in any shared application belong to the service offering that data. [CoreDNS and API grants](https://github.com/jovik31/misokube/blob/2cbe5dcf87d11652d39702bd539f397defc3d053/internal/servicepolicy/dns.go#L34)
+In case S7 the client, Service and original backend stayed in place. The
+test harness used host privileges to add an extra EndpointSlice to Blue's
+Service. It advertised a Red Pod and carried an unrecognized manager identity.
 
 ```mermaid
-flowchart LR
-    C[Managed Pod sends to Service VIP] --> N[Linux applies kube-proxy DNAT rules]
-    N --> G{Source, backend and allocation checks pass?}
-    G -->|Yes| B[Backend Pod receives request]
-    G -->|No| X[Drop before backend delivery]
-    B --> T[TC passes marked reply to Linux]
-    T --> R{Grant and allocation still current?}
-    R -->|Yes| S[Reverse NAT restores the reply source VIP]
-    R -->|No| Y[Drop reply]
+sequenceDiagram
+    participant H as Host API
+    participant A as NodeAgent
+    participant G as Service guard
+    participant C as Blue client
+    C->>G: TCP and UDP probes
+    G-->>C: Blue backend replies
+    H-->>A: Extra slice observed
+    A->>G: Withdraw Blue grant
+    C->>G: Repeat probes
+    Note over G,C: Neither backend received a probe
+    H-->>A: Extra slice removed
+    A->>G: Restore verified grant
+    C->>G: Repeat probes
+    G-->>C: Blue backend replies
 ```
 
-See the [network topology](service-implementation-review.md#network-topology), [same-node packet walk](service-implementation-review.md#same-node-service-packet-flow), and [cross-node packet walk](service-implementation-review.md#cross-node-service-packet-flow) for the interfaces and return paths. The [CoreDNS diagram](service-implementation-review.md#shared-coredns-policy) shows the separate DNS query and API bootstrap connections.
+The NodeAgent logged `invalid_endpointslice_ownership`. The harness checked
+the grant in nftables, the client result and both backend logs. Removing the
+extra slice was sufficient to restore access. The operator never had to edit
+an isolation rule.
+[S7 fixture](../hack/e2e/vcluster-service.py) ·
+[Endpoint validation](vcluster-service-specification.md#service-endpoint-identity)
 
-## Verified behavior
+## Host network checks at c3554aa
 
-| Scenario | Observed result |
+On 12 December 2026 a fresh kind cluster ran
+[`c3554aa`](https://github.com/jovik31/misokube/commit/c3554aaba7d4a9c4a26658604163654c1578fca4)
+with the worker policy changes and the UDP forwarding fix from `63cf39d`.
+The cluster used Kubernetes 1.36.4, two workers, iptables kube-proxy and
+the packaged Helm chart. The [readiness check](../hack/install/verify-production.sh)
+passed tenant admission, cross-worker Pod IP access, Service access and DNS.
+
+The [host fixture](../hack/e2e/service-policy.py) used two tenants assigned
+to both workers. For local and remote backends, all 16 authorized TCP and
+UDP requests over Pod IPs and ClusterIPs reached their destinations and
+returned the expected replies. All 12 foreign-tenant probes through
+ClusterIPs and addresses resolved from headless Services timed out with
+no matching token in the intended backend log.
+
+For these host-native Namespaces, both tenants could resolve a foreign
+Service name. Knowing its address did not grant access. On both workers,
+the clients received TCP and UDP answers through the host DNS Service.
+Queries addressed directly to the CoreDNS Pods timed out. These checks
+measure DNS reachability and workload delivery separately.
+
+The same fixture in `--vip-reuse` mode denied all four held replies. It
+reassigned a ClusterIP to a different tenant for TCP and recreated the
+Service under the same tenant for UDP, once per backend placement. Each
+case confirmed a new Service UID and successful traffic to the replacement
+before releasing the old reply. Fresh TCP and UDP probes succeeded only
+for the current owner.
+
+In `--reply-revocation` mode, all four local and remote TCP and UDP
+controls received the held reply with a valid grant. After withdrawal,
+the fixture confirmed release at the backend, but none of the four
+replies reached the client. Fresh Service requests failed while direct
+Pod probes continued to succeed. Restoring the binding restored access.
+
+These probes used host Kubernetes objects. The vCluster acceptance suite
+and the larger worker lifecycle matrices below ran on earlier builds.
+
+## Worker partition test on 12 December 2026
+
+**All 21 [acceptance cases](vcluster-service-specification.md#acceptance-checks)
+passed** on the revised working tree based on `9c823fc`. This was a
+two-worker kind host with Kubernetes 1.36.4, iptables kube-proxy and
+two vClusters at 0.37.8. The [runner](../hack/e2e/vcluster-service.py)
+used separate fixtures for L2–L4 and the other 18 cases. In L1, new
+backend UIDs reused the local and remote addresses under a higher Service
+generation. The old TCP connections stayed closed and fresh TCP and UDP
+probes succeeded. The larger traffic matrices below were not repeated.
+
+L2 interrupted one worker's host API connection
+while leaving forwarded Pod traffic available. The host accepted an
+ordinary Pod in a bound Namespace. It denied both explicit and wildcard
+tolerations for the policy taint, an update adding a toleration, and a
+Pod claiming the native vCluster API selector. These server-side dry runs
+checked the named admission policies even without a Pod tenant label.
+After the suite, a separate StatefulSet rollout confirmed that the native
+controller could recreate its API Pod with a new UID. The restored virtual
+API returned its original `kube-system` Namespace UID.
+
+| Observation on the two-worker build | What it establishes |
 | --- | --- |
-| Same-tenant ClusterIP TCP and UDP | Both tenants reached their own backends on the same worker and across workers. Replies arrived from the Service VIP and port. Tenant A also reached an eligible Service in another Namespace owned by Tenant A. |
-| Cross-tenant ClusterIP TCP and UDP | Both directions were denied on both placements. The clients timed out and backend logs contained zero matching requests. |
-| Direct Pod traffic | Same-tenant pings using Pod IPs passed on both placements. Cross-tenant pings were denied in both directions. |
-| Shared DNS and DNS metadata | Both tenants resolved records through the DNS VIP on TCP and UDP. Local and remote resolver paths worked, and direct queries to resolver Pod IPs failed. Tenant A resolved Tenant B's regular and headless Service names. TCP and UDP probes to the returned VIPs and Pod IPs failed without reaching the backends. |
-| API VIP | Verified CoreDNS replicas initialized using the VIP. In a separate ad hoc probe, both ordinary tenant clients resolved the API Service name and timed out connecting to TCP 443. |
-| Delayed UDP reply after grant withdrawal | A held reply arrived from the VIP while the grant was active. After withdrawal, fresh requests and a reply released from an already authorized flow were blocked on both backend placements. Restoring the grant restored Service access. |
+| Within 12.2 seconds of confirming the outage, the worker's nftables generation map had lost the disposable VIP and a still-valid VIP. The local CNI readiness probe reported stale policy. | The agent acted before fallback expiry. A source timeout alone cannot remove the unchanged VIP from that map. |
+| TCP and UDP probes to the unchanged Service and both direct destinations failed. A healthy client sent probes past its worker's postrouting hook. The unchanged backend on the isolated worker logged neither payload. Healthy-worker controls succeeded. | The tested paths stopped delivering. The remote denial cannot be explained solely by a blocked reply or by stopping the sender. |
+| At a heartbeat age of 30.97 seconds the policy label was still present. At 32.32 seconds it was absent and the NoSchedule taint was present. Kubernetes still reported the worker Ready and the tenant label remained present. | Policy eligibility changed independently of kubelet health and tenant membership. The leader checks periodically. The observer read the Node, Lease and Pod separately about every 1.3 seconds. |
+| A Pod constrained to the affected hostname kept the stable tenant selector and tolerated the ordinary Kubernetes unavailable-node taints. It remained unbound with a scheduler `Unschedulable` condition. | New placement stopped without changing the Pod's tenant assignment. |
+| After reconnection the test observed current grants and restored eligibility within 3.3 seconds. The same Pod UID became Ready there. The deleted VIP stayed denied. | Scheduling and forwarding recovered using current state. Recovery required no manual policy edit. |
 
-The Service and grant-withdrawal fixtures can be rerun with `make kind-service-policy-test` and `make kind-service-revocation-test` on the prepared cluster. [Lab setup](service-implementation-review.md#reproducing-the-checked-in-tests) · [Service test fixture](../hack/e2e/service-policy.py) · [Connectivity fixture](../hack/e2e/connectivity.sh)
+These are sample times, with separate starting points for the outage,
+heartbeat age and reconnection. Delivery before detection remains
+unmeasured. An in-progress ADD crossing a fence was exercised with a fake
+network in the [CNI tests](../internal/cniserver/request_test.go).
+The live test exercised refusal by the local readiness probe, actual
+scheduling and a successful post-recovery attachment.
+
+In L3 the test kept the other worker stopped until the scheduling taint
+appeared. Remote Service TCP and UDP returned within 90.2 seconds of the
+start of that test, including the deliberate wait. Both vCluster APIs
+responded and both bound backend Pods retained their UIDs. In L4 the
+host veth went down and cross-worker TCP access stopped during Namespace
+teardown while the backend container was still running.
+
+**Why the test changed.** In an earlier three-worker rehearsal the host
+ran out of inotify instances on a restart. The longer interruption exposed
+a placement error. Kubelet rejected bound Pods with `NodeAffinity` when a
+temporary readiness selector no longer matched. The revised controller uses
+a [NoSchedule taint](vcluster-service-specification.md#worker-eligibility-and-attachment)
+and keeps the tenant selector stable. Initial admission probes also caught
+missing checks on Pods that relied on their Namespace for identity. Both
+Pod policies now evaluate Namespace data during validation. L2 requires
+the expected policy to deny each invalid request.
+
+The earlier release results below remain specific to their revision.
+
+## Qualified kind release
+
+The release rehearsal built [9c823fc](https://github.com/jovik31/misokube/commit/9c823fcf3978d82a8ebc1d07cd1066fa272189a5)
+with vCluster 0.37.8 and Kubernetes 1.36.4. The host used iptables kube-proxy.
+The cluster started with three workers and provisioned three vClusters. The
+worker membership checks temporarily added a fourth worker.
+
+| Check | Result |
+| --- | --- |
+| vCluster acceptance | All 21 cases passed. Positive controls succeeded, and the denied application probes produced no matching backend payloads. |
+| Traffic matrices | All 8,022 probes matched expectations across the three scenarios below. The baseline used 18 workload Pods and 12 workload Services. |
+| Policy observability | The foreign-tenant Service case recorded 12 packets in the tenant-mismatch chain. The unallocated VIP case recorded 3 packets in the unknown-VIP chain. These are packet deltas for the probe windows. |
+| Policy withdrawal and recovery | Held replies failed after withdrawal, and backend IP reuse invalidated old flows. The API partition check verified that a healthy worker forwarded probes to the isolated worker while the backend received neither after lease expiry. Worker restart and Namespace teardown passed. |
+| Worker membership and storage | Graceful removal and recovery after fencing an abruptly lost worker both passed. The vCluster PVC restore recovered the earlier virtual API state. |
+
+| Scenario | Phases | Expected allows | Expected denials | Mismatches |
+| --- | --- | ---: | ---: | ---: |
+| Three tenants on three workers | Baseline, one Service per tenant withdrawn, Services recreated | 1,422 | 936 | 0 |
+| Graceful worker removal | Baseline, fourth worker joined, worker drained and removed | 1,716 | 1,116 | 0 |
+| Abrupt worker loss | Baseline, fourth worker joined, lost worker fenced and removed | 1,716 | 1,116 | 0 |
+| **Total** | **Nine traffic rounds** | **4,854** | **3,168** | **0** |
+
+The harness checked client results and backend logs for 4,644 requests to
+active workload Services, 2,280 direct Pod requests and 54 requests to
+withdrawn VIPs. It also checked the client results for 696 DNS queries and
+348 TCP connection attempts to virtual APIs.
+
+In the worker tests the harness changed the requested worker count, joined
+or removed a node and verified peer routes, assignment and connectivity.
+In both removal scenarios, Kubernetes scheduled a replacement Pod on a
+surviving worker. The Service kept its UID and VIP, and the replacement
+answered TCP and UDP probes. These are functional checks on a single kind
+host. The counts measure individual probes across the rounds. Quantifying
+operator time, throughput and scaling limits requires separate measurements.
+[Traffic matrix](../hack/e2e/vcluster-scale.py) ·
+[Worker scenarios](../hack/e2e/kind-worker-lifecycle.py)
+
+The archive includes the exact source commit, image digest references, Helm
+package and checksums, plus the test results, policy snapshots and logs. The
+rehearsal and optional packet capture procedure are documented separately.
+[Release rehearsal](production-install.md#rehearse-on-kind-with-a-local-registry) ·
+[Acceptance and capture](vcluster-service-specification.md#acceptance-checks)
 
 ## Service VIP reuse
 
-A replacement Service can receive the same ClusterIP as a deleted Service while the client worker still tracks a connection to the old one. MisoKube records an allocation generation on each authorized Service connection. Once the client worker installs the replacement policy, a surviving connection tagged for the previous allocation fails the check. This also covers replacement Services that belong to the same tenant and use the same backend and ports. [Allocation lifecycle diagram](service-implementation-review.md#service-vip-reuse)
+The release ran held-reply cases with local and remote backends. For cross-tenant
+VIP reassignment, the old TCP reply was denied after the new tenant reached its
+own backend. For same-tenant VIP reuse, the old UDP reply was denied after a
+request proved the replacement grant was active. Fresh TCP and UDP then reached
+the current backend only for the current tenant.
 
-| Who owns the replacement? | How the fixture established the replacement was live | Result with a same-node and a cross-node backend |
+The separate grant-withdrawal fixture verified that each held reply worked
+while its grant was active. After withdrawal, fresh requests and released
+TCP and UDP replies were denied while the backend still answered direct probes.
+[Generation handling](vcluster-service-specification.md#service-vip-reuse) ·
+[Host-native test fixture](../hack/e2e/service-policy.py)
+
+### Comparison with Cilium
+
+The lifecycle pilot ran two repetitions per implementation on single-host kind
+clusters with Kubernetes 1.36.4 and iptables kube-proxy. Cilium 1.20.5 used VXLAN,
+cluster-wide same-tenant ingress policy and `toServices` egress policy, with
+`kubeProxyReplacement` set to `false`. The MisoKube DaemonSet used a rebuild of
+`9c823fc` with the working-tree CNI fixes.
+Each cluster had three workers, two of which hosted the fixture. The fixture
+created native host Pods and Services directly.
+[Cilium Service-aware policy](https://docs.cilium.io/en/stable/security/policy/layer3/) ·
+[Comparison fixture](../hack/e2e/service-policy.py)
+
+| Held reply after ClusterIP reuse | Backend | MisoKube deliveries | Cilium deliveries |
+| --- | --- | --- | --- |
+| UDP, same tenant and backend | Same worker | 0/2 | 2/2 |
+| UDP, same tenant and backend | Different worker | 0/2 | 2/2 |
+| TCP, VIP reassigned to another tenant | Same worker | 0/2 | 1/2 |
+| TCP, VIP reassigned to another tenant | Different worker | 0/2 | 1/2 |
+
+Every case verified a new Service UID and successful traffic through the
+replacement Service before releasing the held reply. Fresh TCP and UDP probes
+then passed the owner and foreign-tenant controls in all 16 cases. One Cilium
+UDP payload arrived from the backend Pod IP and the other three arrived from
+the VIP. The MisoKube worker recorded a stale-generation drop during each of the
+two sampled UDP cases in the repeat. In the TCP cases the held reply's recipient
+was the original client in the original tenant.
+
+The experiment covers the host dataplane. The qualified release above exercises
+the vCluster control-plane integration.
+
+### Isolation mechanisms and Service allocation
+
+Service allocation tracking extends automated isolation to replies on
+existing flows. The NodeAgent binds a grant to the host Service UID, the
+tenant identity and, where available, the allocator's `IPAddress` UID. It marks
+authorized conntrack flows with the allocation generation. Once the client
+worker installs a replacement generation, an old tracked reply fails the
+generation check even if the tenant, tested port, VIP and backend are reused.
+Fresh flows still have to qualify under the replacement grant.
+[Allocation identity and generation](vcluster-service-specification.md#service-vip-reuse) ·
+[Kubernetes object UIDs](https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#uids)
+
+Kubernetes leaves the effect of NetworkPolicy changes on existing connections
+to the implementation. For a selector-backed Service, Cilium's `toServices`
+uses the Service's selector to derive authorization for endpoints. In the
+same-tenant case above, the replacement selected the same backend under the
+same policy. The two allocations therefore presented the same inputs to that
+endpoint authorization. The measured distinction is that MisoKube also
+checked the lifetime of the allocation authorizing the held reply.
+[Kubernetes NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/#networkpolicy-s-impact-on-existing-connections) ·
+[Cilium Service-aware policy](https://docs.cilium.io/en/stable/security/policy/layer3/)
+
+The matrix uses project documentation checked on 12 December 2026. The live
+VIP reuse results come from the MisoKube and Cilium pilot above.
+
+| System | Isolation boundary | Service handling relevant to allocation reuse | Evidence |
+| --- | --- | --- | --- |
+| MisoKube | The NodeAgent derives Pod and Service permissions from administrator-owned Namespace bindings, live Kubernetes objects and CNI attachments on shared workers. | The host Service and allocation UIDs participate in the generation the worker checks against tracked replies. | Source and live pilot. [Trust boundary](vcluster-service-specification.md#deployment-trust-boundary) · [Allocation binding](../internal/servicepolicy/allocations.go) |
+| Capsule 0.15 | Tenant objects group Namespaces. Administrators can distribute NetworkPolicies and apply admission constraints to policy grants. | Packet enforcement and existing-flow behavior depend on the cluster network implementation. | Documentation. [Namespaces](https://release-0-15.projectcapsule.dev/docs/tenants/namespaces/) · [Replications](https://release-0-15.projectcapsule.dev/docs/replications/) · [Network rules](https://release-0-15.projectcapsule.dev/docs/rules/enforcement/network/) |
+| Cilium 1.20.5 | A `CiliumClusterwideNetworkPolicy` can select tenant endpoints across Namespaces. | For selector-backed Services, `toServices` derives an endpoint selector. The tested policy permitted the held same-tenant UDP payload after replacement in four of four attempts. | Documentation and live pilot. [Cluster-wide policy](https://docs.cilium.io/en/stable/security/policy/kubernetes/) · [Service matching](https://docs.cilium.io/en/stable/security/policy/layer3/) |
+| Calico 3.33 | `GlobalNetworkPolicy` applies ordered rules to selected endpoints across Namespaces. | Calico can reference a Service by Namespace and name with the Kubernetes datastore. Its Linux conntrack guidance describes previously allowed flow state persisting after a policy change. | Documentation. [Global policy](https://docs.tigera.io/calico/latest/reference/resources/globalnetworkpolicy) · [Service rules](https://docs.tigera.io/calico/latest/network-policy/policy-rules/service-policy) · [Conntrack](https://docs.tigera.io/calico/latest/reference/host-endpoints/conntrack) |
+| Antrea 2.7.0 | `ClusterNetworkPolicy` applies cluster-scoped rules to selected endpoints. | With Antrea Proxy, `toServices` refers to a Service by Namespace and name and matches its ClusterIP, port and protocol. Antrea Proxy also has a stale UDP Service conntrack cleanup feature enabled by default in this version. | Documentation. [Antrea policy](https://antrea.io/docs/v2.7.0/docs/antrea-network-policy/) · [UDP cleanup](https://antrea.io/docs/v2.7.0/docs/feature-gates/#cleanupstaleudpsvcconntrack) |
+| Kube-OVN 1.18.x | Custom VPCs use separate OVN logical routers and independently configured subnets and policies. | `SwitchLBRule` provides VPC-local load balancer addresses that can overlap across distinct VPCs. This supports a network boundary around VIPs. | Documentation. [VPC and load balancing rules](https://kubeovn.github.io/docs/v1.18.x/en/vpc/vpc/) |
+| Canal | The documented Canal deployment combines Flannel networking with Calico network policy enforcement. | The composition uses Calico for the policy applied to traffic. Service lifecycle behavior depends on the deployed Service and policy datapaths. | Documentation. [Canal installation](https://docs.tigera.io/calico/latest/getting-started/kubernetes/flannel/install-for-flannel) |
+| vCluster 0.37, shared nodes | Each tenant has a virtual control plane. Synced workloads share a host pod network and rely on host CNI policy enforcement. | The syncer projects enabled objects, including Services, into the host. The host network implementation determines packet enforcement. | Documentation. [Shared-node isolation and sync](https://www.vcluster.com/docs/vcluster/overview/isolation) · [vCluster policy configuration](https://www.vcluster.com/docs/vcluster/configure/vcluster-yaml/policies/) |
+
+The same-tenant UDP case supports a difference against the tested Cilium
+configuration. Antrea's documented UDP cleanup is a relevant comparison for
+the same fixture. An implementation can achieve the observed outcome through
+allocation-aware checks or timely removal of stale flow authorization. The
+lifecycle pilot establishes the MisoKube result for the tested IPv4 paths and
+the tested Cilium policy configuration.
+
+## Scope of the evidence
+
+The tested property is automated isolation for managed IPv4 Pod and
+selector-backed ClusterIP traffic. Once an operator enrolls a tenant, the
+NodeAgent updates the permissions when Pods and Services change. The
+operator does not need to maintain a separate isolation policy for each
+tenant or application. The [threat model](threat-model.md) defines the
+trust assumptions and the delivery observations that would disprove this
+claim.
+
+| Property | Evidence | Limits |
 | --- | --- | --- |
-| Tenant B receives Tenant A's old VIP | B reached its own backend through the reused VIP before A's old backend released a held TCP reply. | A received no old reply. Fresh TCP and UDP succeeded only for B. Neither backend logged A's denied requests. |
-| Tenant A recreates its own Service | A reached a UDP port unique to the replacement. The original UDP port and backend Pod stayed the same while the backend held a reply. | A received no old reply. Fresh TCP and UDP succeeded for A. Tenant B's requests reached neither backend. |
+| Tenant membership | Host registration and admission, unit tests of CNI binding after Pod label changes, live S12 for a Service label, and L2 admission checks. | Effective host permissions and admission exemptions depend on the deployment. The live cases cover only the tested changes. |
+| Cross-worker delivery | [Identity checks](threat-model.md#how-the-checks-compose), D1, S3, L2, routes and forwarding database checks. | The host and restricted underlay are trusted. A denial at the sender cannot demonstrate independent receiver rejection. The tests do not establish protection against every source impersonation, fragment or stale neighbor. |
+| Shared and external paths | [Traffic coverage](threat-model.md#traffic-coverage), tenant DNS, host DNS opt-in, virtual API checks, and denial of host API and metrics access. | Host networking, external exposure and hairpin cases have limited coverage. Application authorization and side channels fall outside the network claim. |
+| Service revocation | [Automatic withdrawal](#automatic-withdrawal-and-recovery) and the [Cilium comparison](#comparison-with-cilium). | The held replies targeted the original client. Neither configuration showed cross-tenant delivery in the pilot. The difference concerns the lifetime of an allocation. The comparison cannot establish that other systems lack an equivalent mechanism. |
+| Churn and recovery | [Map layout](threat-model.md#what-protects-the-enforcement-state), [recovery behavior](vcluster-service-specification.md#reconciliation-and-recovery), L1–L4 and worker membership changes. | The runs do not establish behavior at capacity, full Tenant deletion and recreation, mixed-version recovery or IPv6 support. |
+| Performance and operations | Functional probes and timing samples on a single kind host. | Probe counts measure coverage. They establish no throughput, scalability, operator-time or tail-latency advantage. |
 
-All four cases passed on the two-worker kind cluster. Run `make kind-service-vip-reuse-test` with the same cluster configuration to reproduce them. The Go suite (`make test`) also passed. It covers generation persistence across a store reopen, a changed allocation UID with otherwise identical policy, and refusal to reuse a generation when the counter is exhausted or its stored record is damaged. [Live fixture](../hack/e2e/service-policy.py) · [Watcher tests](../internal/servicepolicy/watcher_test.go) · [Generation tests](../internal/servicepolicy/generation_test.go)
-
-## vCluster acceptance and recovery
-
-The vCluster 0.36.0 fixture on Kubernetes 1.33.1 passed S1–S12 and the
-direct Pod-IP isolation check. Both tenants could reach local and remote
-Services and their own CoreDNS. The foreign Service probes produced neither
-replies nor backend log tokens. The wrong-tenant backend fixture withdrew
-the grant and logged `invalid_endpointslice_ownership`.
-[Test matrix and reproduction](vcluster-service-specification.md#acceptance-checks)
-
-The replacement backend kept its IPv4 address under a new Pod UID after the
-old backend grant was withdrawn. Fresh TCP and UDP probes succeeded after
-the host controller published the replacement. The compiler regression test
-holds the old EndpointSlice target UID constant and confirms that the reused
-IP alone cannot restore the grant.
-[Stale EndpointSlice regression](../internal/servicepolicy/policy_test.go#L90)
-
-During the worker's API outage, the connected worker withdrew a deleted
-Service's grant while the partitioned worker retained its cached grant and
-could reach an unchanged local Service. The isolated worker withdrew the old
-grant within 0.4 seconds of restoring API connectivity in the final run.
-Restarting the remote kind worker restored remote TCP and UDP Service traffic
-within 33.1 seconds. This run preceded the bounded policy lease. Physical-host
-reboot behavior remains open.
-[Reconciliation and recovery](vcluster-service-specification.md#reconciliation-and-recovery)
-
-All 16 live acceptance checks passed in that run. The median TCP connect
-and echo time for 20 probes per path was 0.249 ms direct and 0.303 ms through
-ClusterIP locally, and 0.368 ms direct and 0.424 ms through ClusterIP remotely.
-This sample describes the tested kind fixture.
-[Evidence and timing procedure](vcluster-service-specification.md#acceptance-checks)
-
-### Host services and bounded policy freshness
-
-All 18 live checks passed in the expanded kind suite. It denied host CoreDNS
-to both registered tenants over TCP
-and UDP. Setting the host Namespace opt-in allowed Blue to query the shared
-resolver while Red remained denied. Removing the annotation restored the
-denial. Both tenants could still use their virtual APIs, and ordinary Pods
-could reach neither the direct host API endpoint nor the host Metrics Server.
-
-The prolonged API partition showed that the isolated worker could briefly use
-its cached policy, then denied an unchanged Service when the kernel lease
-expired. After reconnect, the unchanged Service recovered and the deleted
-Service stayed denied. In that run, the 45-second lease applied to the
-managed IPv4 Linux path. The current release also expires the direct Pod
-identity snapshot used by TC at the sender and receiver.
-[Expanded test matrix](vcluster-service-specification.md#acceptance-checks)
-
-### Host Namespace binding
-
-On the Kubernetes 1.33.1 lab, admission refused to change the tenant binding,
-remove registration, register an existing unbound Namespace, or lower Pod
-Security below Baseline. The status and finalize subresources allowed normal
-updates and rejected registration changes. A temporary Namespace that already
-had the correct tenant label registered successfully and could be deleted
-normally. The policy also allowed the host DNS opt-in and its withdrawal.
-All 18 vCluster acceptance cases passed with the policy and the backend
-identity checks installed, including lease expiry during an API outage and
-TCP and UDP recovery after a worker restart.
-[Admission policy](../config/admission/vcluster-namespace.yaml)
-
-## Coverage of the IEEE Access comments
-
-| Comment | Addressed by the implementation and tests | Open scope |
-| --- | --- | --- |
-| Reviewer 1, comment 3, shared services | A narrow CoreDNS grant replaces the broad shared default-tenant path. Tests distinguish DNS discovery from access to the discovered application addresses. | DNS metadata confidentiality and data authorization within shared applications are service-level responsibilities. |
-| Reviewer 2, comment 4, traffic classes and negative tests | Tests cover cross-tenant ClusterIP delivery and delayed replies after VIP reassignment. Packet-flow diagrams cover ClusterIP and DNS, and a direct Pod smoke test covers ICMP. [VIP reuse results](#service-vip-reuse) | Host networking, NodePort, LoadBalancer ingress, aliases, hairpin traffic, fragments, non-IPv4 traffic and broader overlay behavior need separate validation. |
-| Reviewer 2, comment 8, comparable features and performance | The Service feature boundary is explicit. kube-proxy provides backend selection and NAT, and MisoKube enforces tenant network access. | A matched-settings feature comparison and measurements of direct Pod-IP versus ClusterIP overhead remain open. The kind results establish functional behavior. |
-| Reviewer 3, Service reachability and external paths | The baseline trace explains how VIP traffic reaches Linux. Tests cover ClusterIP and shared DNS. At the API VIP, verified CoreDNS Pods could connect and ordinary tenant clients were denied. | Direct node and control-plane addresses need separate validation. External-IP pings passed, and the subsequent Internet HTTP check failed to resolve `example.com`. |
-
-The VIP reuse tests cover surviving Service flows once the client worker has
-installed the replacement policy. In the follow-up L1 test, the allocator
-withheld each retired address while the old policy could still be active.
-Both same-worker and cross-worker TCP streams stopped at backend replacement.
-With the same Service UID and backend IP, the replacement Pod received a new
-generation and fresh TCP and UDP reached it. L4 observed the host veth down
-and direct traffic denied while the terminating Namespace's backend container
-still ran. The grant-withdrawal fixture holds replies on established TCP
-connections and UDP flows, confirms fresh VIP requests are denied, and checks
-that the backend still answers direct requests.
-[Policy and recovery](vcluster-service-specification.md#reconciliation-and-recovery) ·
-[Acceptance scenarios](vcluster-service-specification.md#acceptance-checks)
-
-In the same lab, host admission refused general NodePort and LoadBalancer
-Services and external IPs. The registered API Service stayed available and
-the syncer could set its CIDR annotation. Issuing a new webhook serving
-certificate changed its serial under the same CA on the same Pod. A fresh
-vCluster kept its PVC and virtual ConfigMap when its control-plane Pod was
-replaced.
-[Host Service admission](../config/admission/vcluster-services.yaml) ·
-[Webhook TLS](webhook-credential-exposure.md) ·
-[Storage requirements](../tenant-api/README.md)
-
-## Admin release isolation review
-
-The claim is tenant isolation for managed IPv4 Pod traffic and the specified
-Services on fully upgraded workers. It depends on trusted host administration,
-syncers, workers and enforcement of the VXLAN underlay boundary. The external
-vCluster API uses kube-proxy. Admission reserves its selector for native
-controller Pods, and preflight checks the live backend identities and addresses
-before an upgrade. Tenant deletion waits for bound Namespaces, and a restore
-uses the original tenant principal. [Deployment assumptions](vcluster-service-specification.md#deployment-trust-boundary) · [Pod admission](../config/admission/vcluster-services.yaml) · [Preflight](../hack/install/preflight.sh)
-
-The six-tenant kind run covered 72 workload Pods and 60 workload Services.
-All 10,062 matrix probes across baseline, withdrawal and restoration met their
-expected outcomes. The daemon recorded 54–184 Kubernetes API requests per
-worker per minute in the sampled windows. This qualifies the tested scale on
-kind. The direct-identity table limit is 4,095 relevant Pod IPs per worker,
-and packet forwarding and API-load capacity need qualification on the intended
-node and storage profile. [Scale runner](../hack/e2e/vcluster-scale.py) · [API request counters](../cmd/daemon/api_usage.go)
-
-The worker partition case closed both local and cross-worker direct Pod paths
-after lease expiry and recovered them when it could read the API again.
-Packet captures of a subsequent TCP timeout showed that a direct SYN-ACK
-matched a surviving Service conntrack tuple and arrived with the Service VIP
-as its source. Authorized direct TCP and UDP now join the Service flows in
-Linux conntrack after TC authorization. In the follow-up kind run, an ordinary
-TCP port reuse hit the same conditions. Conntrack assigned the direct flow a
-distinct on-wire source port, and both requests reached the same backend and
-received their expected replies. Acceptance case D5 checks the direct and
-Service entries for TCP and UDP on both placements. [Direct Pod traffic](service-implementation-review.md#direct-pod-traffic) · [Acceptance checks](vcluster-service-specification.md#acceptance-checks)
-
-The IEEE Access draft describes the original TC forwarding path and measures
-cross-node TCP throughput with iperf3 and direct Pod HTTP latency with Fortio.
-Measurements intended to describe the current dataplane need to use the new
-conntrack path. Repeat functional and capacity checks on the target physical or
-VM workers before qualifying the release for that environment.
+The [release procedure](production-install.md#rehearse-on-kind-with-a-local-registry)
+and [acceptance matrix](vcluster-service-specification.md#acceptance-checks)
+describe how to reproduce the checks. Each result applies to its recorded
+build, topology and workload.

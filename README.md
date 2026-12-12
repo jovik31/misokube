@@ -1,30 +1,66 @@
 # MisoKube
 
-MisoKube provides tenant network isolation on Kubernetes clusters operated by
-cluster administrators. Its Tenant API provisions per-tenant vClusters on
-shared workers. The CNI, NodeAgent and orchestrator use administrator-owned
-host Namespace bindings to enforce tenant access to managed Pod networks and
-supported Services.
+MisoKube's primary contribution is **automated tenant-aware dataplane isolation**.
+A cluster administrator enrolls a host Namespace and provisions a tenant.
+From then on, the tenant deploys ordinary Kubernetes workloads and Services
+through its vCluster. MisoKube derives and enforces the tenant boundary as
+those resources change, without requiring per-tenant or per-application
+`NetworkPolicy` objects.
 
 ## Architecture
 
-- **Tenant API and orchestrator.** Provision a vCluster in its registered host
-  Namespace and assign its tenant to eligible workers.
-- **CNI and NodeAgent.** Bind Pod identities to their interfaces, configure
-  networking and publish policy from current host Kubernetes state.
-- **Service dataplane.** Authorize supported IPv4 TCP/UDP ClusterIP traffic
-  against the original Service tuple and the backend selected by kube-proxy.
-  The tenant's API and CoreDNS use scoped access grants.
+```mermaid
+flowchart TD
+    Admin["Cluster administrator"] -->|Enroll| Binding["Host Namespace binding"]
+    Admin -->|Provision| API["Tenant API and orchestrator"]
+    API --> Cluster["vCluster on assigned workers"]
+    Binding --> Agent["NodeAgent on each worker"]
+    Cluster -->|Synced Pods and Services| Agent
+    Agent -->|Policy heartbeat| Lease["Host Lease for worker eligibility"]
+    CNI["Local CNI attachments"] --> Agent
+    Agent --> Direct["eBPF checks Pod identity and tenant"]
+    Agent --> Service["nftables checks Service access and replies"]
+```
 
-The supported deployment, traffic classes and trust assumptions are described
-in the [vCluster Service specification](docs/vcluster-service-specification.md).
-MisoKube builds on [TenantCNI](https://github.com/jovik31/TenantCNI).
+When a tenant adds a replica, the NodeAgent verifies the new Pod's identity
+and updates the Service's authorized backends. If the tenant deletes the
+Service, the agent withdraws its grant on reconciliation. All tenants on a
+worker share one VXLAN tunnel endpoint. This design assumes trusted workers,
+host control-plane components and an underlay restricted to authorized peers.
+
+A worker that loses the host API rejects new network attachments when live
+checks fail. On a failed policy refresh, the NodeAgent attempts to withdraw
+existing permissions. A separate heartbeat lets the scheduler avoid stale
+workers. Kernel deadlines limit stale access if the agent stalls. Detection
+takes time and a partition can interrupt legitimate traffic.
+
+## Validation
+
+The [two-worker host checks](docs/service-review-findings.md#host-network-checks-at-c3554aa)
+at `c3554aa` exercised the worker policy changes together with the UDP
+forwarding fix. The cluster passed cross-worker Pod IP, Service, DNS and
+tenant admission readiness checks.
+
+The 12 December worker-policy build based on `9c823fc` passed all 21
+acceptance cases across two runs on a two-worker kind cluster with two
+vClusters. The partition test caught loss of policy eligibility while
+Kubernetes still reported the worker Ready.
+[Worker eligibility and recovery](docs/vcluster-service-specification.md#worker-eligibility-and-attachment) ·
+[Partition test evidence](docs/service-review-findings.md#worker-partition-test-on-12-december-2026)
+
+The archived release rehearsal at `9c823fc` tested managed IPv4 Pod traffic and selector-backed
+TCP and UDP ClusterIP Services across three vClusters. All 8,022 probes
+matched expectations through Service changes and worker joins and removals.
+[How isolation works](docs/vcluster-service-specification.md#automated-tenant-aware-dataplane-isolation) ·
+[Threat model and security invariants](docs/threat-model.md) ·
+[Results and scope](docs/service-review-findings.md#qualified-kind-release)
 
 ## Install and verify
 
 - [Operator installation, Helm and kind release rehearsal](docs/production-install.md)
 - [Tenant API and vCluster provisioning](tenant-api/README.md)
-- [Service acceptance tests and packet paths](docs/vcluster-service-specification.md#acceptance-checks)
+- [Service packet paths](docs/vcluster-service-specification.md#control-plane-and-packet-path)
+- [Acceptance tests](docs/vcluster-service-specification.md#acceptance-checks)
 - [Service decisions and packet counters](docs/vcluster-service-specification.md#inspect-a-decision)
 
 NodeAgents write Service policy decisions and reconciliation summaries to their

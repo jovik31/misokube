@@ -1,15 +1,98 @@
-# MisoKube vCluster Service specification
+# MisoKube tenant isolation and vCluster Services
 
-MisoKube allows managed Pods to reach selector-backed IPv4 ClusterIP Services
-belonging to their tenant, with TCP and UDP support for local and remote
-backends. The host Kubernetes Service implementation selects the backend and
-performs NAT. MisoKube authorizes the original Service tuple and the translated
-backend tuple on the client worker before any backend receives the request.
-The initial Service study used vCluster 0.36.0 on Kubernetes 1.33.1. The
-release rehearsal uses the bundled vCluster 0.37.8 chart on Kubernetes 1.36.4.
-Both configurations use kube-proxy in iptables mode. [Kubernetes Service proxy behavior](https://kubernetes.io/docs/reference/networking/virtual-ips/#proxy-mode-iptables) · [Release rehearsal](../hack/e2e/kind-release.sh)
+## Automated tenant-aware dataplane isolation
+
+MisoKube's primary contribution is **automated tenant-aware dataplane isolation**.
+The administrator establishes who owns a host Namespace. MisoKube carries that
+ownership into packet forwarding on shared workers and maintains it as Pods,
+Services and endpoints change.
+
+For managed IPv4 TCP and UDP traffic between tenant workloads, **the client
+and destination Pods must belong to the same tenant**. A request through a
+ClusterIP must also match a Service owned by that tenant and a verified
+backend of that Service. On the reply path the client worker checks that the
+grant and the Service allocation are still valid. Each worker enforces its
+installed state until reconciliation replaces it or its lease expires.
+The [threat model](threat-model.md) defines the adversary, eight security
+invariants and the evidence needed to evaluate each one.
+
+The basic isolation boundary requires **zero additional Kubernetes
+`NetworkPolicy` objects**. An application still declares its usual Service
+selector and ports. Those fields describe the application backends. The host
+Namespace binding determines which tenant may use them. A **grant** is the
+authorization the NodeAgent derives and installs on a worker. It exists as
+local enforcement state and requires no Kubernetes custom resource of its own.
+[Policy inputs](../internal/servicepolicy/snapshot.go) ·
+[Direct Pod identities](../internal/servicepolicy/direct.go) ·
+[Service policy compiler](../internal/servicepolicy/policy.go)
+
+### From enrollment to the virtual API
+
+After platform installation, the administrator enrolls a host Namespace and
+requests a tenant by name and desired worker count (`zones`). Enrollment
+records the binding and grants the provisioner permissions in that Namespace.
+The orchestrator assigns eligible workers. Kubernetes schedules the Pods.
+
+```mermaid
+sequenceDiagram
+    actor Admin as Operator
+    participant API as Tenant API
+    participant Host as Host API
+    participant Ctrl as Orchestrator
+    Admin->>Host: Enroll the host Namespace
+    Admin->>API: Tenant name and zones
+    API->>Host: Verify enrollment
+    API->>Host: Create or update Tenant
+    Host-->>Ctrl: Tenant change
+    Ctrl->>Host: Assign workers
+    Host-->>API: Assignment ready
+    API->>Host: Install vCluster
+    API->>Host: Verify API backend
+    API-->>Admin: Kubeconfig and endpoint
+```
+
+In the registered vCluster path, tenants use the virtual API. The syncer
+projects workloads into the bound host Namespace. Host admission uses the
+binding to require a stable tenant assignment in the Pod's node selector.
+A separate worker taint blocks new placement during policy loss. Admission
+rejects conflicting placement, tolerations for the policy taint and host
+networking. A label supplied by the workload cannot change its owner.
+[Enrollment](../hack/install/enroll-tenant.sh) ·
+[Provisioning](../tenant-api/tenant-api/server/handlers.go) ·
+[Assignment](../internal/tenantcontroller/assignement.go) ·
+[Pod admission](../internal/webhook/pod_validation.go)
+
+### How isolation follows a workload
+
+Suppose Blue and Red each deploy a Service named `payments`. Blue then adds
+a replica on a worker that also runs Red Pods. The Service's virtual IP
+(VIP) stays the same as the set of ready backends changes.
+
+| Event | Automatic action | Isolation property |
+| --- | --- | --- |
+| The new Blue Pod attaches | The CNI and NodeAgent associate its Pod UID, IPv4 address, host-side virtual Ethernet interface (veth) and tenant. Other relevant workers reconcile the remote Pod entry. | The worker can verify which Pod interface originated a packet. Sharing the worker gives Red no access to the Blue Pod. |
+| The replica becomes ready | The NodeAgent verifies the host Service, controller-owned EndpointSlice, Pod identity and ports. It adds the backend to Blue's grant on workers with Blue clients. | A matching Service name or application label in Red cannot confer Blue's access. |
+| A client sends traffic | For direct Pod traffic, the eBPF program at the traffic control (TC) hook checks the tenant pair. For Service traffic, the client worker checks the requested frontend and the backend selected by kube-proxy. | A Red client is denied whether it addresses the Blue Pod directly or uses Blue's ClusterIP. |
+| Blue's Service is recreated and the host reuses its VIP | The worker advances the generation, a number that distinguishes successive allocations of that address. | Once the worker installs the replacement, tracked replies from the old allocation fail the generation check. |
+
+These updates use the existing overlay. Each worker has **one shared VXLAN
+tunnel endpoint (VTEP)**. Adding a tenant requires no tenant-specific bridge or
+tunnel device. The worker still stores Pod identities, Service grants and
+connection state. The number of entries depends on the workloads and flows
+the worker handles.
+[Pod attachment](../internal/podnetwork/configurator.go) ·
+[Remote Pod reconciliation](../internal/podwatcher/reconcile.go) ·
+[Worker VXLAN interface](../internal/noderouting/vxlan.go) ·
+[Lifecycle evidence](service-review-findings.md#qualified-kind-release)
 
 ## Ownership and scope
+
+The supported Service path covers selector-backed IPv4 ClusterIP Services
+over TCP and UDP with local and remote backends. Kubernetes selects the
+backend and performs NAT. The release rehearsal used vCluster 0.37.8 on
+Kubernetes 1.36.4 with kube-proxy in iptables mode.
+[Kubernetes Service proxy behavior](https://kubernetes.io/docs/reference/networking/virtual-ips/#proxy-mode-iptables) ·
+[Release rehearsal](../hack/e2e/kind-release.sh)
 
 The Tenant API provisions one vCluster per dedicated host Namespace. The
 Namespace label `misokube.com/tenant` references a live MisoKube Tenant by name.
@@ -21,24 +104,36 @@ eligible host Services by their registered Namespace, including Services created
 directly by authorized host users in that Namespace. vCluster sync metadata
 helps correlate the virtual and host objects during inspection.
 On Kubernetes 1.30 and later, the host admission policy freezes a registered
-Namespace's tenant and requires Baseline or Restricted Pod Security. It allows
-provisioning to register an existing Namespace with the same tenant binding.
+Namespace's tenant and requires a Baseline or Restricted Pod Security label.
+Effective Pod Security Admission enforcement is a deployment prerequisite.
+An existing Namespace with the same tenant binding can be enrolled after
+its workloads have been reviewed.
 To move a vCluster to a different tenant, provision a fresh Namespace after
 draining the old workloads. Legacy Namespaces without a registration continue
 to use the existing binding rules.
 Host Service admission controls exposure separately. The platform provisioner
 can create the registered vCluster control-plane Service with its chart ports.
 Tenant workload Services are limited to ClusterIP and ExternalName, with
-external IPs denied.
+external IPs denied. The native API Service selects Pods by `app=vcluster`
+and `release=<registered release>`. Host Pod validation reserves this pair
+in the registered Namespace. It requires the release service account and a
+native controller owner. Creation requires the expected controller identity.
+Updates can preserve the established selector and owner references. The
+provisioner and policy compiler separately verify the live backend identity.
 [Namespace registration](../tenant-api/tenant-api/k8s/namespace.go) ·
 [Namespace admission policy](../config/admission/vcluster-namespace.yaml) ·
-[Service admission policy](../config/admission/vcluster-services.yaml) ·
+[Service and Pod admission policies](../config/admission/vcluster-services.yaml) ·
 [vCluster Service sync](https://www.vcluster.com/docs/vcluster/configure/sync/to-host/networking/services)
 
 ### Deployment trust boundary
 
+Use the [deployment conditions](threat-model.md#conditions-for-applying-the-claim)
+to verify the assumptions below. The [traffic coverage table](threat-model.md#traffic-coverage)
+distinguishes tested paths from remaining security questions.
+
 Give tenant users the virtual API and keep host Namespace, Pod, EndpointSlice
-and node metadata writes with trusted platform components. Restrict workload
+and node metadata writes with trusted platform components. Enforce Baseline
+or Restricted Pod Security for tenant workloads on the host. Restrict workload
 creation in unregistered host Namespaces to trusted users because legacy
 tenancy can derive from a Pod label.
 
@@ -86,13 +181,13 @@ from workload DNS access.
 
 ### Direct egress and shared services
 
-The managed IPv4 Linux path permits approved Service tuples and denies other
-connections initiated by Pods in registered vCluster Namespaces. The verified
-syncer can reach its configured host API IPv4 address and TCP port. The
-NodeAgent checks the registered StatefulSet or legacy Deployment and ReplicaSet
-owner UIDs and requires their syncer endpoint settings to agree with the Pod.
-Existing direct egress
-behavior is retained for legacy namespaces during normal operation.
+The managed IPv4 Linux path permits authorized direct Pod traffic, approved
+Service tuples, and a dedicated host API grant for the verified syncer.
+Other connections initiated by Pods in registered vCluster Namespaces are
+denied. The NodeAgent checks the registered StatefulSet or legacy Deployment
+and ReplicaSet owner UIDs and requires their syncer endpoint settings to agree
+with the Pod.
+Unregistered host Namespaces follow the host-native direct egress policy.
 
 Platform DNS, metrics, logging and observability all need an explicit network
 access decision before exposure to tenants. Shared services use their own
@@ -105,30 +200,34 @@ services require a separately designed upstream and egress policy.
 
 ## Control plane and packet path
 
-```mermaid
-flowchart LR
-    VC["vCluster workload and Service"] --> Sync["Host Pods and Services"]
-    Sync --> Slice["Host EndpointSlice controller"]
-    Provision["Tenant API"] --> NS["Host Namespace binding and live Tenant"]
-    NS --> Agent["NodeAgent validates sources and backends"]
-    Sync --> Agent
-    Slice --> Agent
-    CNI["Local Pod UID, IPv4 and host ifindex"] --> Agent
-    Agent --> Guard["nftables source and backend tuples"]
-    Agent --> Gen["Persisted Service and backend generation"]
-    Gen --> Guard
+On each worker, kubelet invokes the CNI plugin, which calls the NodeAgent
+through a local Unix socket. The agent allocates the Pod IP, creates the veth
+pair and installs the tenant identity. It reconciles host API changes with
+these local attachments and publishes the resulting checks in the kernel.
+Packets use the worker's installed state. They require no call to the Tenant
+API or the Kubernetes API.
+[CNI attachment](../internal/podnetwork/configurator.go) ·
+[Policy reconciliation](../internal/servicepolicy/watcher.go)
 
-    Client["Client Pod"] --> TC["Pod veth TC verifies source IP"]
-    TC --> NAT["Linux kube-proxy DNAT and conntrack"]
-    NAT --> Guard
-    Guard --> Drop["Drop unauthorized tuple before routing"]
-    Guard --> Local["Local backend veth identity check"]
-    Guard --> VX["VXLAN and remote Pod tenant check"]
-    VX --> Remote["Remote backend"]
-    Local --> Reply["Reply via TC and nftables on client worker"]
-    Remote --> Reply
-    Reply --> Reverse["Linux reverse NAT restores VIP and port"]
-    Reverse --> Client
+The diagram traces ordinary managed IPv4 TCP and UDP requests. A failed
+identity, lease, grant or forwarding check stops delivery. Shared host DNS
+and platform access have separate, scoped grants.
+
+```mermaid
+flowchart TD
+    TC["TC checks the source IP on the client veth"]
+    TC -->|Pod IP| Pair["Check tenant identities and leases"]
+    TC -->|ClusterIP| NAT["kube-proxy selects a backend via DNAT"]
+    NAT --> Guard["Check the Service grant and generation"]
+    Pair -->|Denied| DropPod["Drop at TC"]
+    Pair -->|Allowed| Route{"Local Pod?"}
+    Guard -->|Allowed| Route
+    Guard -->|Denied| DropService["Drop at nftables"]
+    Route -->|No| Overlay["Forward over VXLAN"]
+    Overlay --> Receive["Peer checks tenants and leases"]
+    Route -->|Yes| Out["Verify destination veth"]
+    Receive --> Out
+    Out --> Target["Deliver to Pod"]
 ```
 
 1. The NodeAgent builds policy from host Tenants, Namespaces, Services,
@@ -156,7 +255,9 @@ flowchart LR
    Pod UID takes over a previously authorized backend IP.
 
 TC checks the source interface and both tenant leases for direct TCP and UDP
-Pod traffic. After authorization, it hands these packets to Linux conntrack.
+Pod traffic. After authorization, the [Pod TC program](../pkg/ebpf/bpf/tc_router.c)
+sets the packet type to `PACKET_HOST` before marking it for Linux forwarding.
+If the packet type change fails, TC drops the packet.
 Sharing conntrack with Service flows lets Linux allocate a distinct source port
 when a direct and a translated Service flow would have the same reply tuple.
 The host guard checks that Linux routes the packet to the verified local veth
@@ -168,8 +269,43 @@ The native Service policy state lives in `table ip misokube_service`. The
 `tc_podIDs` eBPF map records Pod identities, and TC also maintains the routing
 state needed for registered VTEP peers and the host DNS path.
 [Guard and tuple encoding](../internal/servicepolicy/guard.go) ·
-[VIP allocation identity](../internal/servicepolicy/allocations.go) ·
-[Full packet walks](service-implementation-review.md#service-request-and-reply-processing)
+[VIP allocation identity](../internal/servicepolicy/allocations.go)
+
+### Service request and reply
+
+```mermaid
+sequenceDiagram
+    participant C as Client Pod
+    participant W as Client worker
+    participant R as Remote worker
+    participant B as Backend Pod
+    C->>W: Request to Service VIP via Pod veth
+    W->>W: Verify source in TC and apply kube-proxy DNAT
+    W->>W: Check original VIP, translated endpoint and generation
+    alt Grant fails
+        W->>W: Drop before backend delivery
+    else Local backend
+        W->>W: Verify output veth against backend identity
+        W->>B: Deliver to backend IP and port
+        B-->>W: Reply through backend veth
+    else Remote backend
+        W->>R: Forward translated request over VXLAN
+        R->>R: Check both Pod tenant identities
+        R->>B: Deliver to backend IP and port
+        B-->>R: Reply
+        R-->>W: VXLAN return
+    end
+    opt Reply on an authorized Service flow
+        W->>W: Recheck the grant and generation, then reverse NAT
+        W-->>C: Reply from Service VIP and port
+    end
+```
+
+The client worker's post-translation guard is authoritative for the Service
+tuple. The remote worker receives Pod addresses after translation and applies
+its tenant and identity lease checks. Both placements use the client worker's
+connection state to steer replies through the guard.
+[Pod veth TC](../pkg/ebpf/bpf/tc_router.c) · [VXLAN TC](../pkg/ebpf/bpf/node_router.c)
 
 ### Decisions relative to the original specification
 
@@ -200,30 +336,148 @@ trust boundary. [Acceptance suite](#acceptance-checks) ·
 
 ## Reconciliation and recovery
 
-| Condition | Required behavior on a worker |
+| Condition | How MisoKube responds |
 | --- | --- |
+| A worker joins and publishes its tunnel endpoint | Reconcile peer routes and forwarding entries. A new assignment also requires Node readiness, schedulability and a fresh policy heartbeat. |
+| An operator drains and removes a worker, or fences and removes a lost worker | Reconcile peer and Pod state after Node removal. When Kubernetes reschedules a workload, verify its new attachment and endpoints before granting access. |
 | Service appears before valid backends | Keep the VIP without grants while waiting for the controller and Pod state. |
 | Backend ownership, UID, selector or port validation fails | Withdraw the Service grant on reconciliation. A stale target UID stays invalid if another Pod acquires its IP. |
 | Service, Tenant or Namespace binding disappears | Withdraw affected grants when the worker observes the change. |
 | Namespace begins terminating | Refuse CNI ADD, bring surviving local Pod veths down on reconciliation, and withdraw remote endpoint entries. |
-| CNI DEL completes for a Pod | Purge local host conntrack state and reserve the address. Begin the reuse wait after a current API read observes the old Pod UID gone or terminating. |
+| CNI ADD repeats for a reserved attachment | Reject the repeated request and preserve the original allocation and veth. If a new ADD fails, hold its address while veth cleanup is incomplete. |
+| CNI DEL for a Pod | Disable and remove the veth before clearing local datapath state. If removal fails, keep the datapath state and allocation for retry. After cleanup and conntrack purge, retire the address. Begin the reuse wait after a current API read observes the old Pod UID gone or terminating. |
 | A VIP needs another generation after reaching 16,383 | Persist the retirement and withdraw that VIP on the affected worker. Continue publishing unrelated grants. Recover access using a Service with a different VIP and retain the retired record. |
-| NodeAgent restarts | Install deny-only Service policy during startup. Rebuild grants from current informer and local CNI state after initial sync. Recover VIP generations from the state store. |
+| NodeAgent restarts | Install deny-only Service policy during startup. Rebuild grants from a fresh host API snapshot and local CNI state. Recover VIP generations from the state store. |
 | Worker restarts | Reattach the dataplane and restore current grants as the node, workloads and policy recover. |
-| Host API is temporarily unavailable | Use the last authorized IPv4 Linux-path policy while its kernel lease is active. Refresh it from the API after reconnect. |
+| A live attachment check fails | Deny ADD. DEL still uses local state. A Pod bound before the failure may wait for a network sandbox. |
+| A policy refresh fails | Block ADD, clear the direct identity map, replace Service and egress rules with deny-only policy and clear shared DNS backend identities. Retry failed cleanup and refresh. |
+| A worker stops publishing heartbeats | On expiry the leader removes the policy-ready label and sets a NoSchedule taint. Existing tenant memberships stay in place. |
+| Connectivity returns | Recompute policy from a fresh host snapshot. Publish the heartbeat and resume attachment. The leader restores eligibility when the heartbeat and tunnel endpoint are valid. |
 | Policy is stale for 45 seconds | nftables expires managed Pod-originated IPv4 Linux-path access and marked Service replies. TC denies direct forwarding after the expiry captured before the current API snapshot. |
-| Reconciliation fails | Attempt to install a deny-only snapshot and retry. |
 
-Informer notifications trigger API reads, batched in two-second windows. An
-idle worker also refreshes on a ten-second cadence. Only a complete, successful
-read of the current policy inputs can publish or renew the 45-second nftables
-lease and the separate direct Pod identity snapshot. The TC programs check both
-Pod addresses against the fresh snapshot and its kernel boot-time deadline at
-the sender and receiver. Timed entries expire even if the agent stalls.
+Worker membership and tenant placement are separate decisions. The operator
+manages cluster membership and fencing. The orchestrator reconciles tenant
+assignments and defers scale-down on workers with active tenant Pods. On
+Tenant deletion, its finalizer waits for bound Namespaces and active Pods to
+clear before removing the tenant's worker labels.
+[Peer reconciliation](../internal/nodewatcher/reconcile.go) ·
+[Tenant reconciliation](../internal/tenantcontroller/reconcile.go) ·
+[Worker lifecycle test](../hack/e2e/kind-worker-lifecycle.py)
+
+### Worker eligibility and attachment
+
+A worker may still report Kubernetes `Ready` when its NodeAgent can no longer
+read policy. MisoKube checks placement and attachment separately. This covers
+a scheduler using an older Node view and a Pod that was already bound when
+the partition began.
+
+```mermaid
+sequenceDiagram
+    participant H as Host API
+    participant W as NodeAgent
+    participant K as Worker kernel
+    participant O as Orchestrator leader
+    participant S as Scheduler
+    W->>H: Read Node UID and policy
+    W->>K: Publish worker policy
+    W->>H: Renew Lease for this Node UID
+    O->>H: Mark eligible and clear policy taint
+    S->>H: Bind by tenant selector and taint checks
+    W->>H: Verify live assignment and UID
+    W->>K: Attach while still ready
+    H--xW: Policy refresh fails
+    W->>W: Close local attachment gate
+    W->>K: Withdraw permissions
+    O->>H: Set NoSchedule on heartbeat expiry
+    Note over S,H: An eligible peer can take new Pods
+    W->>H: Read current state after recovery
+    W->>K: Rebuild permissions
+    W->>H: Renew Lease
+    W->>W: Reopen local gate
+    O->>H: Restore eligibility and clear taint
+```
+
+1. **Publish health.** After initial routing and Pod identity reconciliation,
+   the NodeAgent reads its Node by name and verifies the startup UID on every
+   policy snapshot. It publishes a namespaced Kubernetes
+   [Lease](https://kubernetes.io/docs/concepts/architecture/leases/) named
+   `misokube-policy-<node UID>`. The Node owns this Lease. Its holder is the
+   UID. At startup and after a failed heartbeat write the agent first verifies
+   write access with an undated Lease. Only after a successful policy update
+   does it set `renewTime` to the **start** of the snapshot.
+2. **Select eligible workers.** The elected orchestrator checks labeled
+   Leases every two seconds, including when there are no events. It requires a
+   matching Node owner, UID and holder, a 30-second duration, an age under
+   30 seconds, and `misokube.com/vtep-ready=true`. Renewal timestamps more
+   than two seconds in the future are rejected. For participating Nodes the
+   leader updates `misokube.com/policy-ready=true` and the inverse taint
+   `misokube.com/policy-unavailable=true:NoSchedule` in a single patch using
+   Node UID and resource version. It preserves unrelated taints.
+   On a Lease list failure it attempts to remove eligibility. API outages,
+   leader changes, clock error, patch conflicts and scheduler caches can
+   delay the visible change.
+3. **Constrain placement.** The Pod CREATE webhook requires
+   `misokube.com/tenant.<tenant>=true` for non-default tenants and rejects
+   direct `spec.nodeName` placement, conflicting tenant selectors and a
+   `policy-ready` node selector. The scheduler checks the
+   [NoSchedule taint](https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/).
+   Host admission reserves the taint key and disallows wildcard tolerations
+   covering NoSchedule on tenant Pods at CREATE and UPDATE. The policy
+   checks the host Namespace binding even when the Pod carries no tenant
+   label. Other workloads
+   without a matching toleration also wait. NodeAgents and orchestrators
+   tolerate this taint so they can restore service. An eligible assigned
+   peer can take new replicas.
+4. **Authorize CNI ADD locally.** Every ADD checks the local 30-second
+   boot-time deadline and the pinned direct policy. With a five-second
+   timeout it reads the live Pod and Namespace, checking UID, local placement,
+   host networking, termination and ownership. Non-default tenants also need
+   a live Tenant listing this worker in `status.assignedNodes` and a matching
+   Node UID with the tenant, VTEP and policy labels. Default platform
+   attachments can bootstrap without tenant placement labels. The agent
+   checks the same uninterrupted ready interval before the reads, before
+   attachment and after attachment. If it changed, the agent rejects ADD
+   and attempts local rollback. A failed cleanup is reported for retry.
+   DEL requires no API reads or heartbeat. The DaemonSet readiness probe
+   asks the running agent for its local admission status over the CNI socket.
+   It leaves the Pod-specific checks to ADD.
+
+**Why use a taint for scheduling?** A temporary readiness label in the Pod's
+required selector caused kubelet to reject already-bound Pods with
+`NodeAffinity` on a slow restart. The worker had lost its heartbeat before
+kubelet readmitted the Pods. A NoSchedule taint keeps the stable tenant
+selector intact, leaves existing bindings alone and lets local CNI ADD wait
+for fresh policy. Loss of readiness still withdraws packet permissions.
+The taint itself never authorizes or revokes a packet.
+
+[Worker admission policy](../config/admission/vcluster-services.yaml) ·
+[Heartbeat writer](../internal/policyhealth/lease.go) ·
+[Leader reconciliation](../internal/tenantcontroller/policy_health.go) ·
+[Pod placement](../internal/webhook/pod_validation.go) ·
+[CNI request processing](../internal/cniserver/request.go)
+
+### Policy withdrawal and time bounds
+
+Informer notifications trigger API reads in two-second batches. An idle
+worker refreshes about every ten seconds. Each refresh has a five-second
+context. The first detected read, publication or heartbeat failure closes
+the local gate. The NodeAgent attempts all three withdrawals even if one
+fails, retries failed cleanup, and forces a complete rebuild on recovery
+even when the API objects are unchanged. During an outage, valid tenant
+traffic can also stop. This trades availability for shorter exposure to
+stale permissions.
+
+The kernel provides a fallback when a process stalls, crashes or cannot
+clear policy. Direct identities expire 45 seconds from the start of the
+snapshot on the kernel boot clock. The nftables source timeout is 45 seconds
+from installation or renewal. TC checks both Pod addresses at the sender and
+receiver. These timers are independent of the scheduling heartbeat. No timer
+starts at the instant an API object is edited. Policy reads, the kernel
+updates, Lease renewal and scheduling are separate operations. Packets may
+still pass during detection and in-flight work.
+
 Each worker caches relevant tenants' identities only. The direct snapshot
-supports up to 4,095 relevant Pod IPs per worker. If publication fails during
-steady state, the worker clears direct forwarding and reports its readiness
-failure. The ordinary Linux-path rules keep their own lease.
+supports up to 4,095 relevant Pod IPs per worker.
 The read cadence trades a bounded authorization lifetime for recurring Kubernetes
 API reads per worker. The worker persists backend IP and UID history across
 temporary endpoint withdrawal and NodeAgent restarts. A backend IP reused by a
@@ -243,6 +497,17 @@ lease guarantee after all workers load the revised TC programs.
 [Generation handling](../internal/servicepolicy/generation.go) ·
 [Dataplane startup](../cmd/daemon/run.go)
 
+### Service VIP reuse
+
+A different Service allocation can reuse the same VIP, port and backend. The
+worker binds the generation to the Service UID, tenant identity and, where
+available, the matching IPAddress allocation UID. On an older allocator the
+Service and tenant identity distinguish a deleted and recreated Service.
+Conntrack entries tagged for the previous allocation fail the generation check
+after the replacement publishes. Fresh connections must pass the new grant.
+[Allocation binding](../internal/servicepolicy/allocations.go) ·
+[VIP reuse evidence](service-review-findings.md#service-vip-reuse)
+
 ## Acceptance checks
 
 Run the suite against a disposable kind cluster with the branch deployed, two
@@ -257,7 +522,7 @@ namespace in each vCluster. S7 creates a temporary host EndpointSlice, S9
 rolls the NodeAgent DaemonSet, and lifecycle tests include an API partition,
 a Docker worker restart, and teardown of a temporary host Namespace. Use a
 single-control-plane lab for L2.
-[Kind setup](service-implementation-review.md#reproducing-the-checked-in-tests) ·
+[Kind setup](production-install.md#rehearse-on-kind-with-a-local-registry) ·
 [Tenant API setup](../tenant-api/README.md)
 
 ```bash
@@ -314,8 +579,8 @@ exhaustion. They run separately from the live traffic checks.
 | D4 | Registered virtual API Service VIP | The tenant connects on port 443 from its workload. The other tenant's TCP handshake is denied. The tenant kubeconfig also retrieves the fixture Namespace. |
 | D5 | Direct Pod and ClusterIP traffic to the same backend | Local and remote TCP and UDP return the expected peer and payload. The client worker tracks distinct direct and Service flows, preserving the client Pod IP. |
 | L1 | Replace a backend Pod under the same Service, locally and remotely | During quarantine a new Pod uses a different IP. After retirement, a new UID reuses the backend IP under a higher Service generation. The original TCP stream stays closed and fresh TCP and UDP succeed. Missing IP reuse yields BLOCKED. |
-| L2 | Interrupt one worker's API connection past lease expiration | After expiry, the isolated worker denies an unchanged Service and direct traffic from its local client. A client on the healthy worker sends TCP and UDP probes that reach postrouting on that worker. The unchanged backend on the isolated worker logs neither probe, while healthy-worker controls pass. On reconnect, forwarding in both directions recovers and the deleted Service stays denied. |
-| L3 | Restart the remote Docker worker | Confirm the container restarted and time successful TCP and UDP remote Service traffic. |
+| L2 | Interrupt one worker's API connection and delete a disposable Service | First verify that host admission accepts an ordinary Pod and denies reserved API labels and policy tolerations, including an update. Observe removal of the deleted and unchanged VIPs in under 30 seconds and a local readiness refusal for stale policy. Verify denied TCP and UDP Service and direct probes, healthy controls, sender postrouting and no receiver payload. Confirm heartbeat loss, taint installation and an unschedulable Pod constrained to the worker. After reconnection the same Pod becomes Ready, current paths recover and the deleted VIP stays denied. |
+| L3 | Keep the remote worker stopped until the scheduling taint appears, then start it | Confirm that the taint clears, both previously bound remote Pods keep their UIDs, the virtual APIs respond and remote Service TCP and UDP recover. |
 | L4 | Delete a temporary registered host Namespace | Confirm direct same-tenant traffic stops while the backend container is still running. |
 
 The focused Go test
@@ -363,6 +628,11 @@ Service. [Scale runner](../hack/e2e/vcluster-scale.py)
 
 ## Inspect a decision
 
+Service observability is available through NodeAgent logs and the worker's
+nftables counters. Operators can read both from the host cluster. Kubernetes
+Metrics Server provides inputs to tenant placement, and the Tenant API's
+`/health` endpoint reports API process health.
+
 With the intended host context selected, find the client worker's NodeAgent.
 Set `platform` to its namespace and `worker` to the client Pod's host node.
 
@@ -380,9 +650,12 @@ ordinary compiler. `granted`, `skipped`, and `rejected` are per-worker
 snapshot counts. Services outside the ordinary policy, including shared host
 DNS, plus eligible Services without local sources are skipped. The
 `rejectedByReason` breakdown uses bounded reason names. `withdrawals` counts
-previous grants observed leaving the granted state in successful snapshots
-since NodeAgent startup. API read failures and publication failures appear in
-separate logs.
+previous grants withdrawn since NodeAgent startup, including successful
+deny-only replacements with reason `worker_fenced`. Correlate
+`Service policy refresh failed`, `worker policy withdrawn` and
+`Service policy refresh recovered` with the leader's
+`worker policy readiness changed` events. A failed kernel withdrawal can
+leave the previous policy in effect until expiry.
 
 For one Service, match the `namespace`, `service`, `tenant`, `vip` and
 `reason` log fields to the host Namespace binding, Service and EndpointSlices.

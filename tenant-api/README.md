@@ -1,122 +1,91 @@
-# MIsoKube tenant API
+# MisoKube Tenant API
 
-The API creates a MIsoKube `Tenant`, waits until the Tenant is assigned,
-installs the bundled vCluster Helm chart in the registered `misokube-NAME`
-namespace, and returns its kubeconfig. Kubernetes allocates the virtual API's
-HTTPS NodePort and the API preserves it on subsequent releases. Provisioning
-waits for a ready HTTPS EndpointSlice. Clients can briefly need to retry while
+The Tenant API provisions one vCluster in its registered host Namespace. A
+host administrator enrolls the Namespace first. On `POST /tenant`, the
+API creates or updates the MisoKube Tenant, waits for worker assignment and
+installs the bundled vCluster chart. The response includes the virtual API
+endpoint and its kubeconfig.
+
+New assignments require workers with current policy. An existing assignment
+can survive an API outage while new Pods wait for an eligible worker. Check
+[worker policy readiness](../docs/production-install.md#inspect-worker-policy-readiness)
+when provisioning stalls.
+
+Kubernetes allocates the virtual API's HTTPS NodePort. The provisioner
+preserves the port on upgrade. Before returning it, the API verifies that the
+HTTPS EndpointSlice belongs to the API Service and points to a ready Pod
+owned by the expected StatefulSet. Clients may need a short retry while
 kube-proxy programs the NodePort.
+[Readiness checks](tenant-api/k8s/vcluster.go) ·
+[vCluster Service and DNS policy](../docs/vcluster-service-specification.md#service-endpoint-identity)
 
-Standard images bundle vCluster 0.37.8. The API checks the existing Helm
-release before provisioning and returns HTTP 409 for an unsupported version
-transition. [Upgrade and recovery](../docs/production-install.md#upgrade-and-recover)
+The standard image bundles vCluster 0.37.8. Each new vCluster uses a
+StatefulSet with a retained PVC, so the host needs a default StorageClass.
+The API returns HTTP 409 for an unsupported upgrade or downgrade. Export
+and migrate Deployment-backed vClusters before using this provisioning path.
+[Version guard and recovery](../docs/production-install.md#upgrade-and-recover)
 
-The Tenant CRD accepts `spec.zones` and uses `metadata.name` for tenant
-identity. A platform operator enrolls each host namespace before calling the
-API. Enrollment establishes the Namespace binding, applies Pod Security
-Baseline or preserves Restricted, and grants the API Helm and syncer
-delegation permissions in that namespace. The API has cluster-scope access
-to read Namespaces and manage Tenant records. Admission uses the Namespace
-binding to assign the corresponding `misokube.com/tenant.NAME=true` node
-selector. [Tenant API roles](tenant-api/deploy/rbac.yaml)
+## Provision a tenant
 
-On Kubernetes 1.30 and later, install the host admission policy with
-`kubectl apply -f config/admission/vcluster-namespace.yaml` from the repository
-root. The kind deployment target installs it automatically. Check that existing
-registered Namespaces have matching tenant and registration values and enforce
-at least Baseline before enabling the policy. A registered Namespace keeps its
-tenant binding for its lifetime.
-[Namespace admission policy](../config/admission/vcluster-namespace.yaml)
-
-The Tenant API runs on the control-plane node with host networking and binds
-HTTPS to `127.0.0.1:8080` by default. Operators connect with Kubernetes
-port-forward through Kubernetes RBAC. Apply the updated Service manifest to
-remove the old provisioning NodePort. The bearer token for `/tenant` gives
-operator access across tenants. Distribute it to platform operators only.
-
-Keep kube-proxy for Kubernetes Service translation and external NodePort access
-to the provisioned virtual APIs. The vCluster control plane runs on the Pod network
-and uses the configured host API IPv4 address on TCP 6443 to bootstrap. Set
-`VCLUSTER_HOST_API_IP` if this differs from `VCLUSTER_EXTERNAL_HOST` or if the
-external address is a DNS name. The host API route is restricted to the
-verified vCluster syncer. The Service
-guard permits access to the vCluster's registered API VIP on TCP 443 from its
-own tenant, including its CoreDNS Pods.
-
-New vClusters use a StatefulSet with a retained PVC. The host needs a default
-StorageClass that can bind the claim. The provisioner sets the host API
-endpoint before starting the syncer. For an existing Deployment-backed
-release, export the virtual cluster state and migrate it before using the
-persistent provisioning path. Keep the existing Pod and its data through
-the export.
-
-The host Service admission policy blocks external IPs and general NodePort
-and LoadBalancer Services in registered Namespaces. The platform provisioner
-can create the registered control-plane Service with the chart's HTTPS and
-kubelet proxy ports. The syncer can cache its Service CIDR without changing
-those ports or selectors.
-Restrict those NodePorts to authorized client networks and keep VXLAN traffic
-within the trusted node underlay.
-[Service admission policy](../config/admission/vcluster-services.yaml) ·
+Follow the [host installation guide](../docs/production-install.md) to
+deploy the API and create its TLS and bearer-token Secrets in
+`misokube-system`. Configure `VCLUSTER_EXTERNAL_HOST` for clients and
+`VCLUSTER_HOST_API_IP` for the host API address that the syncer uses on
+TCP 6443. Restrict virtual API NodePorts to authorized client networks.
 [Deployment trust boundary](../docs/vcluster-service-specification.md#deployment-trust-boundary)
 
-## Operator access
-
-After deploying the API and its roles, run enrollment on the host context.
-For `make install-production`, use `TENANT_API_NAMESPACE=misokube-system`.
-Enroll existing tenant Namespaces before upgrading their API permissions.
-
-```bash
-make enroll-tenant CONTEXT=my-host TENANT_API_NAMESPACE=default TENANT=demo
-```
-
-Create the bearer and TLS Secrets from files supplied by your secret store or
-certificate issuer. The token file must contain only the token. Use a serving
-certificate valid for `tenant-api.default.svc` and keep its CA certificate
-available to operator clients.
+Enroll the tenant on the same host context. Enrollment establishes its
+`misokube-NAME` Namespace binding and delegates Helm and syncer permissions
+in that Namespace. For an existing Namespace, review the workloads and verify
+effective Pod Security Admission before enrollment.
+[Enrollment script](../hack/install/enroll-tenant.sh) · [Tenant API roles](tenant-api/deploy/rbac.yaml)
 
 ```bash
-kubectl create secret generic tenant-api-auth \
-  --namespace default \
-  --from-file=token=/secure/path/tenant-api-token
-kubectl create secret tls tenant-api-tls \
-  --namespace default \
-  --cert=/secure/path/tls.crt \
-  --key=/secure/path/tls.key
+make enroll-tenant CONTEXT=my-host TENANT_API_NAMESPACE=misokube-system TENANT=demo
 ```
 
-Set `VCLUSTER_EXTERNAL_HOST` and, for a DNS endpoint or different host API
-address, `VCLUSTER_HOST_API_IP` when deploying the default-namespace lab
-manifest. For the production namespace and TLS names, use the
-[production installer](../docs/production-install.md). Start the port-forward
-in the namespace where the API runs.
+The provisioner binds HTTPS to `127.0.0.1:8080` by default. Start a
+port-forward using an operator account with Kubernetes port-forward access.
 
 ```bash
-kubectl --namespace default port-forward deployment/tenant-api 8080:8080
+kubectl --context my-host -n misokube-system \
+  port-forward --address 127.0.0.1 deployment/tenant-api 8080:8080
 ```
 
-In another shell, connect with certificate verification enabled.
+In a second Bash shell, use the public CA for the provisioner's certificate
+and the operator bearer token from the installation step. The example saves
+the returned kubeconfig in a private local file.
 
 ```bash
-curl --cacert /secure/path/ca.crt \
-  --resolve tenant-api.default.svc:8080:127.0.0.1 \
-  https://tenant-api.default.svc:8080/health
+(
+  set -euo pipefail
+  umask 077
+  api_host=tenant-api.misokube-system.svc
+  reply=$(mktemp)
+  trap 'rm -f -- "$reply"' EXIT
 
-printf 'Authorization: Bearer %s\n' "$(cat /secure/path/tenant-api-token)" |
-curl --cacert /secure/path/ca.crt \
-  --resolve tenant-api.default.svc:8080:127.0.0.1 \
-  -X POST https://tenant-api.default.svc:8080/tenant \
-  -H @- \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"demo","zones":2}'
+  printf 'Authorization: Bearer %s\n' "$(cat /secure/tenant-api/token)" |
+    curl --silent --show-error --fail --noproxy '*' \
+      --cacert /secure/tenant-api/ca.crt \
+      --resolve "$api_host:8080:127.0.0.1" \
+      -H @- -H 'Content-Type: application/json' \
+      -d '{"name":"demo","zones":2}' \
+      --output "$reply" "https://$api_host:8080/tenant"
+
+  mkdir -p "$HOME/.kube"
+  kubeconfig=$(mktemp "$HOME/.kube/misokube-demo.XXXXXX")
+  python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["kubeconfig"], end="")' \
+    "$reply" > "$kubeconfig"
+  printf 'Tenant kubeconfig saved to %s\n' "$kubeconfig"
+  kubectl --kubeconfig "$kubeconfig" --request-timeout=5s get namespace kube-system
+)
 ```
 
-Restrict access to both Secrets and enable encryption at rest for the host
-cluster's Kubernetes Secrets. Restart the Deployment after replacing the
-serving certificate to load the new key pair.
+Keep the kubeconfig and bearer token private. The bearer token grants
+provisioning access across enrolled tenants. The API's `GET /health` reports
+process health. Service policy decisions and traffic counters are available
+through [NodeAgent observability](../docs/vcluster-service-specification.md#inspect-a-decision).
 
-For an existing, privately reachable ingress deployment, the optional legacy
-NGINX example uses verified HTTPS to reach the backend. Replace the example
-hostname, supply the backend CA in the `ca.crt` field of
-`default/tenant-api-backend-trust`, and set `TENANT_API_LISTEN_ADDRESS=:8080`
-only when the control-plane endpoint is restricted to that operator network.
+The repository also includes a [default-namespace ingress example](nginx/ingress.yaml)
+for existing private operator deployments. The Service and certificate DNS
+name in that example follow the layout of the default-namespace lab.
