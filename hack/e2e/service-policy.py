@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Exercise the Service policy in a disposable MisoKube kind cluster."""
+"""Exercise Service policy in a disposable kind cluster."""
 
 import argparse
 import json
 import subprocess
 import time
 import uuid
+from pathlib import Path
 from textwrap import indent
 
 ECHO = '''
@@ -157,7 +158,19 @@ def main():
                        help="hold TCP and UDP replies across withdrawal of a test namespace grant")
     modes.add_argument("--vip-reuse", action="store_true",
                        help="check old and new flows when test Services reuse a ClusterIP")
+    parser.add_argument("--cilium-baseline", action="store_true",
+                        help="use administrator-owned Cilium ingress and Service egress policy for VIP reuse")
+    parser.add_argument("--workers", nargs=2, metavar=("CLIENT_WORKER", "SECOND_WORKER"),
+                        help="worker names for the Cilium baseline")
+    parser.add_argument("--observations", type=Path,
+                        help="record VIP reuse observations, including any delivered old reply, as JSON lines")
     args = parser.parse_args()
+    if args.cilium_baseline and (not args.vip_reuse or not args.workers or not args.observations):
+        parser.error("--cilium-baseline requires --vip-reuse, --workers and --observations")
+    if args.workers and (not args.cilium_baseline or args.workers[0] == args.workers[1]):
+        parser.error("--workers requires --cilium-baseline and two distinct workers")
+    if args.observations and not args.vip_reuse:
+        parser.error("--observations requires --vip-reuse")
     tenant_a, tenant_b = args.tenants
     if tenant_a == tenant_b:
         parser.error("--tenants requires two distinct tenants")
@@ -171,6 +184,9 @@ def main():
     same = f"{prefix}-tenant-a"
     other = f"{prefix}-tenant-b"
     contexts = ["kubectl", "--context", args.context]
+    if args.observations:
+        with args.observations.open("x"):
+            pass
 
     def kube(*commands, **kwargs):
         result = subprocess.run(
@@ -312,6 +328,8 @@ def main():
             phase = "same-tenant" if same_tenant else "cross-tenant"
             old_uid, vip = create_service(apps)
             probe(same, protocol, vip, 8080, apps, time.monotonic() + 15)
+            if args.observations:
+                probe(other, protocol, vip, 8080, None, time.monotonic() + 5)
             token = f"hold:{run_id}-{backend}-{phase}"
             # Keep the hold below the normal 30-second unreturned UDP lifetime.
             release_deadline = time.monotonic() + 18
@@ -321,6 +339,7 @@ def main():
             ) as client:
                 try:
                     wait_for_log(f"held {token}", time.monotonic() + 5)
+                    change_started = time.monotonic()
                     delete_service(apps)
                     new_uid, reused = create_service(replacement, vip, witness=same_tenant)
                     if new_uid == old_uid or reused != vip:
@@ -329,12 +348,20 @@ def main():
                     # In the same-tenant case, the replacement-only frontend port
                     # proves the new grant is installed without changing the held tuple.
                     probe(owner, protocol, vip, 8081 if same_tenant else 8080, replacement, release_deadline)
+                    witness_after = time.monotonic() - change_started
                     if time.monotonic() >= release_deadline or client.poll() is not None:
                         raise RuntimeError(f"{backend} {phase} reply missed its release window")
                     kube("-n", apps, "exec", backend, "--", "python", "-c", RELEASE, token, timeout=4)
                     wait_for_log(f"released {token}", release_deadline)
                     reply, error = client.communicate(timeout=25)
-                    if client.returncode or reply.strip() != "no reply":
+                    reply = reply.strip()
+                    reply_source, _, payload = reply.rpartition(" ")
+                    if payload == token and reply_source:
+                        outcome = "delivered"
+                    else:
+                        outcome = {"no reply": "timeout", f"{vip}:8080": "connection closed"}.get(reply)
+                        reply_source = None
+                    if client.returncode or outcome is None or (not args.observations and outcome != "timeout"):
                         raise RuntimeError(f"{backend} {phase} old {protocol} reply: {(error or reply).strip()!r}")
                 finally:
                     if client.poll() is None:
@@ -344,14 +371,29 @@ def main():
             for transport in PROTOCOLS:
                 probe(owner, transport, vip, 8080, replacement, time.monotonic() + 10)
                 probe(denied, transport, vip, 8080, None, time.monotonic() + 5)
+            if args.observations:
+                observation = {
+                    "run": run_id, "context": args.context,
+                    "policy": "cilium" if args.cilium_baseline else "misokube",
+                    "backend_placement": backend, "reassignment": phase, "protocol": protocol,
+                    "vip": vip, "previous_service_uid": old_uid, "replacement_service_uid": new_uid,
+                    "replacement_witness_seconds": round(witness_after, 3),
+                    "old_reply": outcome, "old_reply_source": reply_source, "fresh_tcp_and_udp_controls": "pass",
+                }
+                with args.observations.open("a") as observations:
+                    observations.write(json.dumps(observation) + "\n")
             print(f"{backend} {phase} reused {vip} from {old_uid} to {new_uid}: "
-                  f"old {protocol} reply denied; fresh TCP and UDP allowed only for current tenant", flush=True)
+                  f"old {protocol} reply {outcome if args.observations else 'denied'}; "
+                  "fresh TCP and UDP allowed only for current tenant", flush=True)
             delete_service(replacement)
 
-    nodes = get("nodes", "-l", f"{TENANT_LABEL}.{tenant_a}=true,{TENANT_LABEL}.{tenant_b}=true")
-    workers = sorted(item["metadata"]["name"] for item in nodes["items"])
-    if len(workers) < 2:
-        raise RuntimeError(f"{tenant_a} and {tenant_b} must be assigned to at least two nodes")
+    if args.workers:
+        workers = args.workers
+    else:
+        nodes = get("nodes", "-l", f"{TENANT_LABEL}.{tenant_a}=true,{TENANT_LABEL}.{tenant_b}=true")
+        workers = sorted(item["metadata"]["name"] for item in nodes["items"])
+        if len(workers) < 2:
+            raise RuntimeError(f"{tenant_a} and {tenant_b} must be assigned to at least two nodes")
 
     fixtures = []
     namespaces = [(apps, tenant_a), (same, tenant_a)]
@@ -398,13 +440,21 @@ def main():
             print(kube("-n", namespace, "wait", "--for=condition=Ready", "pod", "--all", "--timeout=90s"), flush=True)
 
     if args.vip_reuse:
+        policy_name = f"service-lifecycle-{run_id}"
         try:
+            if args.cilium_baseline:
+                kube("create", "-f", "-", input=json.dumps(cilium_policies(policy_name, apps, same, other)), timeout=15)
             start_fixtures("create")
             for backend in BACKENDS:
                 check_vip_reuse(backend)
         finally:
-            kube("delete", "namespace", "-l", f"{E2E_RUN_LABEL}={run_id}",
-                 "--ignore-not-found=true", "--wait=false", timeout=15)
+            try:
+                kube("delete", "namespace", "-l", f"{E2E_RUN_LABEL}={run_id}",
+                     "--ignore-not-found=true", "--wait=false", timeout=15)
+            finally:
+                if args.cilium_baseline:
+                    kube("delete", "ciliumclusterwidenetworkpolicy", "-l", f"{E2E_RUN_LABEL}={policy_name}",
+                         "--ignore-not-found=true", "--wait=false", timeout=15)
         return
 
     for namespace, _, _, _ in service_groups:
@@ -508,6 +558,28 @@ def main():
                         raise RuntimeError(f"{protocol} direct query to CoreDNS Pod {backend}: "
                                            f"expected a DNS timeout, got exit {direct.returncode} and {output!r}")
                 print(f"{namespace} on {node} could not query CoreDNS Pods directly over {protocol}", flush=True)
+
+
+def cilium_policies(name, apps, same, other):
+    policies = []
+    for suffix, namespaces, service_namespace in (("a", [apps, same], apps), ("b", [other], other)):
+        # The cluster administrator assigns fixture Namespaces to each tenant.
+        membership = {"matchExpressions": [{
+            "key": "k8s:io.kubernetes.pod.namespace", "operator": "In", "values": namespaces,
+        }]}
+        policies.append({
+            "apiVersion": "cilium.io/v2", "kind": "CiliumClusterwideNetworkPolicy",
+            "metadata": {"name": f"{name}-{suffix}", "labels": {E2E_RUN_LABEL: name}},
+            "spec": {
+                "endpointSelector": membership,
+                "ingress": [{"fromEndpoints": [membership]}],
+                "egress": [{"toServices": [
+                    {"k8sService": {"namespace": service_namespace, "serviceName": backend}}
+                    for backend in BACKENDS
+                ]}],
+            },
+        })
+    return {"apiVersion": "v1", "kind": "List", "items": policies}
 
 
 if __name__ == "__main__":

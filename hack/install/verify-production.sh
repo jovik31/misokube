@@ -54,6 +54,14 @@ metadata:
     pod-security.kubernetes.io/enforce: baseline
 EOF
 namespace_created=true
+# Exercise the admission policy on a Pod identified only by its Namespace.
+# A generic API or webhook error must not count as a successful denial.
+if denial=$(k -n "$probe" run policy-check --image="$image" --dry-run=server \
+    --overrides '{"spec":{"tolerations":[{"operator":"Exists"}]}}' 2>&1) ||
+    [[ "$denial" != *misokube-worker-eligibility* || "$denial" != *"denied request"* ]]; then
+    printf 'Expected the worker policy to deny a wildcard toleration. Received %s\n' "$denial" >&2
+    exit 1
+fi
 make_pod() {
     local name=$1 node=$2
     shift 2
@@ -73,6 +81,12 @@ k -n "$probe" wait --for=condition=Ready pod/echo pod/client --timeout=120s
 for name in echo client; do
     tenant=$(k -n "$probe" get pod "$name" -o "jsonpath={.spec.nodeSelector.misokube\\.com/tenant\\.$probe}")
     [[ "$tenant" == true ]]
+    volatile_selector=$(k -n "$probe" get pod "$name" -o 'jsonpath={.spec.nodeSelector.misokube\.com/policy-ready}')
+    [[ -z "$volatile_selector" ]]
+    worker=$(k -n "$probe" get pod "$name" -o 'jsonpath={.spec.nodeName}')
+    [[ $(k get node "$worker" -o 'jsonpath={.metadata.labels.misokube\.com/policy-ready}') == true ]]
+    effects=$(k get node "$worker" -o 'jsonpath={.spec.taints[?(@.key=="misokube.com/policy-unavailable")].effect}')
+    [[ "$effects" != *NoSchedule* ]]
 done
 edge_ip=$(k -n "$probe" get pod echo -o 'jsonpath={.status.podIP}')
 observed_source=$(k -n "$probe" get pod client -o 'jsonpath={.spec.nodeName}')

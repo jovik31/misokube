@@ -15,6 +15,11 @@ func TestNodeAssignmentReconsidersVTEPAndTaintChanges(t *testing.T) {
 	if !nodeAssignmentStateChanged(node, published) {
 		t.Fatal("VTEP publication did not trigger tenant assignment")
 	}
+	eligible := published.DeepCopy()
+	eligible.Labels[tenantmeta.NodePolicyReadyLabel] = "true"
+	if !nodeAssignmentStateChanged(published, eligible) || !nodeAssignmentStateChanged(eligible, published) {
+		t.Fatal("policy readiness changes did not trigger tenant assignment")
+	}
 	tainted := published.DeepCopy()
 	tainted.Spec.Taints = []corev1.Taint{{Key: "maintenance", Effect: corev1.TaintEffectNoSchedule}}
 	if !nodeAssignmentStateChanged(tainted, published) {

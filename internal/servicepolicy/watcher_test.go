@@ -20,8 +20,9 @@ import (
 )
 
 type testPolicyGuard struct {
-	replace func(context.Context, Policy) error
-	renewed int
+	replace  func(context.Context, Policy) error
+	renewed  int
+	renewErr error
 }
 
 func (g *testPolicyGuard) Replace(ctx context.Context, policy Policy) (map[string]struct{}, error) {
@@ -30,7 +31,7 @@ func (g *testPolicyGuard) Replace(ctx context.Context, policy Policy) (map[strin
 
 func (g *testPolicyGuard) Renew(context.Context, []Source) error {
 	g.renewed++
-	return nil
+	return g.renewErr
 }
 
 func TestWatcherWithdrawsPolicyOnEndpointSliceDeletion(t *testing.T) {
@@ -169,36 +170,165 @@ func TestWatcherReplacesIdenticalTupleAfterAllocationChanges(t *testing.T) {
 	}
 }
 
-func TestFailedAuthoritativeReadDoesNotRenewLease(t *testing.T) {
-	f := newPolicyFixture()
-	input := policyInputs{tenants: f.tenants, namespaces: f.namespaces, pods: f.pods,
-		services: []*corev1.Service{f.service}, slices: []*discoveryv1.EndpointSlice{f.slice}}
-	apiErr := errors.New("API unavailable")
-	var readErr error
-	var installed int
-	guard := &testPolicyGuard{replace: func(context.Context, Policy) error { installed++; return nil }}
+type testHeartbeat struct {
+	prepare func() error
+	renew   func(time.Time) error
+}
+
+func (p testHeartbeat) Prepare(context.Context) error                  { return p.prepare() }
+func (p testHeartbeat) Renew(_ context.Context, began time.Time) error { return p.renew(began) }
+
+func TestWorkerFencesAndRebuildsAfterFailure(t *testing.T) {
+	for _, failure := range []string{"read", "rules", "direct", "heartbeat"} {
+		t.Run(failure, func(t *testing.T) {
+			f := newPolicyFixture()
+			f.pods[0].Spec.NodeName = "local"
+			input := policyInputs{nodeName: "local", tenants: f.tenants, namespaces: f.namespaces, pods: f.pods,
+				services: []*corev1.Service{f.service}, slices: []*discoveryv1.EndpointSlice{f.slice}}
+			fault := errors.New("unavailable")
+			var failing bool
+			var service, direct bool
+			var heartbeats, clears, installs int
+			guard := &testPolicyGuard{replace: func(ctx context.Context, p Policy) error {
+				if err := ctx.Err(); err != nil {
+					t.Fatal(err)
+				}
+				service = len(p.Services) > 0
+				if service {
+					installs++
+				} else {
+					clears++
+				}
+				return nil
+			}}
+			read := func(context.Context) (policyInputs, error) {
+				if failing && failure == "read" {
+					return input, fault
+				}
+				return input, nil
+			}
+			w, err := newWatcher(klog.Background(), netip.MustParsePrefix("10.96.0.0/12"), read, nil,
+				func() []LocalPod { return f.locals }, guard, func([]netip.Addr) error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.replaceDirect = func(ids map[netip.Addr]string, deadline uint64) error {
+				if deadline != 0 && failing && failure == "direct" {
+					return fault
+				}
+				direct = deadline != 0 && ids[f.locals[0].IP] == "blue"
+				return nil
+			}
+			w.heartbeat = testHeartbeat{prepare: func() error {
+				if failure == "heartbeat" && failing && clears > 0 {
+					return fault
+				}
+				return nil
+			}, renew: func(began time.Time) error {
+				if !service || !direct || began.IsZero() {
+					t.Fatal("heartbeat before policy publication")
+				}
+				if failing && failure == "heartbeat" {
+					return fault
+				}
+				heartbeats++
+				return nil
+			}}
+			if w.AttachmentEpoch() != 0 {
+				t.Fatal("admitted before first snapshot")
+			}
+			ctx := t.Context()
+			if err := w.reconcile(ctx); err != nil || w.AttachmentEpoch() == 0 || heartbeats != 1 {
+				t.Fatalf("startup: %v", err)
+			}
+			initialEpoch := w.AttachmentEpoch()
+			failing = true
+			if failure == "rules" {
+				guard.renewErr = fault
+			}
+			for range 2 {
+				if err := w.reconcile(ctx); !errors.Is(err, fault) {
+					t.Fatalf("expected injected failure, got %v", err)
+				}
+				if w.AttachmentEpoch() != 0 || service || direct || heartbeats != 1 || w.installed || clears == 0 {
+					t.Fatalf("fence failed: service=%t direct=%t heartbeats=%d clears=%d", service, direct, heartbeats, clears)
+				}
+				if failure == "rules" {
+					break
+				}
+			}
+			if failure == "heartbeat" && (installs != 1 || clears != 1) {
+				t.Fatal("republished rules despite failed heartbeat preflight")
+			}
+			if failure == "read" && (guard.renewed != 0 || clears != 1) {
+				t.Fatal("failed read renewed or repeatedly cleared rules")
+			}
+			failing = false
+			guard.renewErr = nil
+			previous := installs
+			if err := w.reconcile(ctx); err != nil || w.AttachmentEpoch() == 0 || heartbeats != 2 || installs != previous+1 || w.AttachmentEpoch() == initialEpoch {
+				t.Fatalf("expected a full rebuild before admitting after recovery: %v", err)
+			}
+			recovered := w.AttachmentEpoch()
+			if err := w.reconcile(ctx); err != nil || w.AttachmentEpoch() != recovered || heartbeats != 3 {
+				t.Fatalf("normal renewal interrupted a valid ADD: %v", err)
+			}
+		})
+	}
+}
+
+func TestWithdrawalRetriesEveryFailedCleanup(t *testing.T) {
+	failure := errors.New("read failed")
+	cleanup := errors.New("direct cleanup failed")
+	var dns, service, direct int
+	guard := &testPolicyGuard{replace: func(ctx context.Context, p Policy) error {
+		service++
+		if ctx.Err() != nil || !reflect.DeepEqual(p, Policy{}) {
+			t.Fatal("expected independent deny-only transaction")
+		}
+		return nil
+	}}
 	w, err := newWatcher(klog.Background(), netip.MustParsePrefix("10.96.0.0/12"),
-		func(context.Context) (policyInputs, error) { return input, readErr }, nil,
-		func() []LocalPod { return f.locals }, guard, func([]netip.Addr) error { return nil })
+		func(context.Context) (policyInputs, error) { return policyInputs{}, failure }, nil, nil, guard,
+		func(ips []netip.Addr) error { dns++; return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := context.Background()
-	if err := w.reconcile(ctx); err != nil {
+	w.replaceDirect = func(ids map[netip.Addr]string, deadline uint64) error {
+		direct++
+		if deadline != 0 || len(ids) != 0 {
+			t.Fatal("did not clear direct identities")
+		}
+		if direct == 1 {
+			return cleanup
+		}
+		return nil
+	}
+	w.attachment.Store(&attachmentWindow{since: 1, until: 1})
+	if w.AttachmentEpoch() != 0 {
+		t.Fatal("stale policy allowed attachment")
+	}
+	if err := w.reconcile(t.Context()); !errors.Is(err, failure) || !errors.Is(err, cleanup) {
+		t.Fatalf("missing failures: %v", err)
+	}
+	for range 2 {
+		if err := w.reconcile(t.Context()); !errors.Is(err, failure) || errors.Is(err, cleanup) {
+			t.Fatalf("retry failed: %v", err)
+		}
+	}
+	if dns != 2 || service != 2 || direct != 2 || !w.fenced || w.AttachmentEpoch() != 0 {
+		t.Fatalf("withdrawal counts: %d %d %d", dns, service, direct)
+	}
+}
+
+func TestSnapshotRefusesReplacementWorker(t *testing.T) {
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", UID: "new"}}
+	r := SnapshotReader{Kubernetes: kubefake.NewSimpleClientset(node), Tenants: tenantfake.NewSimpleClientset(), NodeName: node.Name, NodeUID: "previous"}
+	if _, err := r.read(t.Context()); err == nil {
+		t.Fatal("old agent renewed policy for replacement worker")
+	}
+	r.NodeUID = node.UID
+	if _, err := r.read(t.Context()); err != nil {
 		t.Fatal(err)
-	}
-	readErr = apiErr
-	if err := w.reconcile(ctx); !errors.Is(err, apiErr) {
-		t.Fatalf("reconcile error = %v, want %v", err, apiErr)
-	}
-	if installed != 1 || guard.renewed != 0 {
-		t.Fatalf("API failure changed or renewed policy: installs %d, renewals %d", installed, guard.renewed)
-	}
-	readErr = nil
-	if err := w.reconcile(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if installed != 1 || guard.renewed != 1 {
-		t.Fatalf("recovery should renew the identical snapshot: installs %d, renewals %d", installed, guard.renewed)
 	}
 }

@@ -371,7 +371,8 @@ func nodeEligible(
 		return false
 	}
 
-	if node.Labels[tenantmeta.NodeVTEPReadyLabel] != "true" {
+	if node.DeletionTimestamp != nil || node.Labels[tenantmeta.NodeVTEPReadyLabel] != "true" ||
+		node.Labels[tenantmeta.NodePolicyReadyLabel] != "true" {
 		return false
 	}
 

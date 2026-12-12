@@ -18,6 +18,9 @@ import (
 
 const maxInterfaceNameLength = 15
 
+// ErrVethCleanupIncomplete means a failed setup may still have a live veth.
+var ErrVethCleanupIncomplete = errors.New("veth cleanup incomplete")
+
 var (
 	getNS = ns.GetNS
 
@@ -36,6 +39,7 @@ var (
 	linkSetGroup = netlink.LinkSetGroup
 	linkSetMTU   = netlink.LinkSetMTU
 	linkSetUp    = netlink.LinkSetUp
+	linkSetDown  = netlink.LinkSetDown
 	linkDelete   = netlink.LinkDel
 	routeReplace = netlink.RouteReplace
 	neighborSet  = netlink.NeighSet
@@ -252,20 +256,13 @@ func (n *Linux) DeleteVeth(netnsPath, ifName string) error {
 	return netnsHandle.Do(func(_ ns.NetNS) error {
 		link, err := linkByName(ifName)
 		if err != nil {
-			if errors.Is(err, syscall.ENOENT) {
+			if linkMissing(err) {
 				return nil
 			}
 			return fmt.Errorf("lookup veth %q: %w", ifName, err)
 		}
 
-		if err := linkDelete(link); err != nil {
-			if errors.Is(err, syscall.ENOENT) {
-				return nil
-			}
-			return fmt.Errorf("delete veth %q: %w", ifName, err)
-		}
-
-		return nil
+		return removeVethLink(link)
 	})
 }
 
@@ -367,17 +364,35 @@ func cleanupVeth(hostName string, setupErr error) error {
 
 	link, err := linkByName(hostName)
 	if err != nil {
-		if errors.Is(err, syscall.ENOENT) {
+		if linkMissing(err) {
 			return setupErr
 		}
-		return errors.Join(setupErr, fmt.Errorf("cleanup host veth %q: lookup: %w", hostName, err))
+		return errors.Join(setupErr, ErrVethCleanupIncomplete, fmt.Errorf("lookup host veth %q for cleanup: %w", hostName, err))
 	}
 
-	if err := linkDelete(link); err != nil && !errors.Is(err, syscall.ENOENT) {
-		return errors.Join(setupErr, fmt.Errorf("cleanup host veth %q: delete: %w", hostName, err))
+	if err := removeVethLink(link); err != nil {
+		return errors.Join(setupErr, ErrVethCleanupIncomplete, err)
 	}
 
 	return setupErr
+}
+
+func removeVethLink(link netlink.Link) error {
+	disableErr := linkSetDown(link)
+	err := linkDelete(link)
+	if err == nil || linkMissing(err) {
+		return nil
+	}
+	deleteErr := fmt.Errorf("delete veth %q: %w", link.Attrs().Name, err)
+	if disableErr == nil || linkMissing(disableErr) {
+		return deleteErr
+	}
+	return errors.Join(deleteErr, fmt.Errorf("disable veth %q: %w", link.Attrs().Name, disableErr))
+}
+
+func linkMissing(err error) bool {
+	return errors.As(err, new(netlink.LinkNotFoundError)) ||
+		errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENODEV)
 }
 
 func ipv4HostNetwork(addr netip.Addr) *net.IPNet {

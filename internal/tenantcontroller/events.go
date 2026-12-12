@@ -142,6 +142,8 @@ func nodeAssignmentStateChanged(oldNode, newNode *corev1.Node) bool {
 		return true
 	}
 	if oldNode.Labels[tenantmeta.NodeVTEPReadyLabel] != newNode.Labels[tenantmeta.NodeVTEPReadyLabel] ||
+		oldNode.Labels[tenantmeta.NodePolicyReadyLabel] != newNode.Labels[tenantmeta.NodePolicyReadyLabel] ||
+		(oldNode.DeletionTimestamp == nil) != (newNode.DeletionTimestamp == nil) ||
 		hasBlockingTaint(oldNode) != hasBlockingTaint(newNode) {
 		return true
 	}

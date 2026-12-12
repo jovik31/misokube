@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"syscall"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -81,8 +80,7 @@ func (n *Linux) FindPodVeth(podIP netip.Addr) (Veth, error) {
 
 	link, err := linkByIndex(route.LinkIndex)
 	if err != nil {
-		if errors.Is(err, syscall.ENOENT) ||
-			errors.Is(err, syscall.ENODEV) {
+		if linkMissing(err) {
 			return Veth{}, fmt.Errorf(
 				"%w: route for %s points to missing ifindex %d",
 				ErrPodVethNotFound,
@@ -138,17 +136,35 @@ func (n *Linux) FindPodVeth(podIP netip.Addr) (Veth, error) {
 
 // DisablePodVeth revokes a recovered veth without releasing or deleting it.
 func (n *Linux) DisablePodVeth(veth Veth) error {
-	link, err := linkByName(veth.HostName)
-	if errors.As(err, new(netlink.LinkNotFoundError)) || errors.Is(err, syscall.ENODEV) {
-		return nil
-	}
-	if err != nil {
+	link, err := findPodVethLink(veth)
+	if err != nil || link == nil {
 		return err
 	}
-	if link.Type() != "veth" || link.Attrs().Index != veth.HostIfIndex {
-		return fmt.Errorf("Pod veth %q changed since discovery", veth.HostName)
+	return linkSetDown(link)
+}
+
+// RemovePodVeth takes the host link down before deleting the pair so a failed
+// deletion can leave the link disabled. The sandbox namespace need not exist.
+func (n *Linux) RemovePodVeth(veth Veth) error {
+	link, err := findPodVethLink(veth)
+	if err != nil || link == nil {
+		return err
 	}
-	return netlink.LinkSetDown(link)
+	return removeVethLink(link)
+}
+
+func findPodVethLink(veth Veth) (netlink.Link, error) {
+	link, err := linkByName(veth.HostName)
+	if linkMissing(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if link.Type() != "veth" || link.Attrs().Index != veth.HostIfIndex {
+		return nil, fmt.Errorf("Pod veth %q changed since discovery", veth.HostName)
+	}
+	return link, nil
 }
 
 func isLocalPodHostRoute(

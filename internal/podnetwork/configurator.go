@@ -42,6 +42,7 @@ type networkOps interface {
 		mtu int,
 	) (network.Veth, error)
 	DeleteVeth(netnsPath, ifName string) error
+	RemovePodVeth(network.Veth) error
 	CheckVeth(netnsPath, ifName string, podIP netip.Addr) error
 	FindPodVeth(podIP netip.Addr) (network.Veth, error)
 	PurgePodConnections(podIP netip.Addr) error
@@ -139,6 +140,9 @@ func (c *Configurator) AddPod(ctx context.Context, req Request) (Result, error) 
 	if _, revoked := c.revoked[owner]; revoked {
 		return Result{}, fmt.Errorf("Pod attachment has been revoked")
 	}
+	if existing, ok := c.ipam.Get(owner); ok {
+		return Result{}, fmt.Errorf("Pod attachment already holds IP %s", existing.IP)
+	}
 	allocation, err := c.ipam.Allocate(ctx, nodeipam.Request{
 		Owner:    owner,
 		PodUID:   req.PodUID,
@@ -156,14 +160,11 @@ func (c *Configurator) AddPod(ctx context.Context, req Request) (Result, error) 
 		c.mtu,
 	)
 	if err != nil {
-		releaseErr := c.ipam.Release(ctx, owner)
-		if releaseErr != nil {
-			return Result{}, errors.Join(
-				fmt.Errorf("setup pod network: %w", err),
-				fmt.Errorf("rollback pod IP %s: %w", allocation.IP, releaseErr),
-			)
+		setupErr := fmt.Errorf("setup pod network: %w", err)
+		if errors.Is(err, network.ErrVethCleanupIncomplete) {
+			return Result{}, setupErr
 		}
-		return Result{}, fmt.Errorf("setup pod network: %w", err)
+		return Result{}, errors.Join(setupErr, wrapError("rollback pod IP", c.ipam.Release(ctx, owner)))
 	}
 
 	pod := LocalPod{
@@ -175,14 +176,11 @@ func (c *Configurator) AddPod(ctx context.Context, req Request) (Result, error) 
 	}
 
 	if err := c.datapath.AddLocalPod(ctx, pod); err != nil {
-		deleteErr := c.network.DeleteVeth(req.NetNS, req.IfName)
-		releaseErr := c.ipam.Release(ctx, owner)
-
-		return Result{}, errors.Join(
-			fmt.Errorf("configure local datapath: %w", err),
-			wrapError("rollback pod network", deleteErr),
-			wrapError("rollback pod IP", releaseErr),
-		)
+		datapathErr := fmt.Errorf("configure local datapath: %w", err)
+		if err := c.network.RemovePodVeth(veth); err != nil {
+			return Result{}, errors.Join(datapathErr, fmt.Errorf("rollback pod network: %w", err))
+		}
+		return Result{}, errors.Join(datapathErr, wrapError("rollback pod IP", c.ipam.Release(ctx, owner)))
 	}
 
 	return Result{
@@ -193,7 +191,7 @@ func (c *Configurator) AddPod(ctx context.Context, req Request) (Result, error) 
 	}, nil
 }
 
-// DelPod removes datapath and network state before it releases the IP.
+// DelPod removes the link before clearing datapath state and retiring the IP.
 // NetNS may be empty because CNI DEL can run after the pod namespace is gone.
 func (c *Configurator) DelPod(ctx context.Context, req Request) error {
 	if err := validateOwnerRequest(req); err != nil {
@@ -211,20 +209,20 @@ func (c *Configurator) DelPod(ctx context.Context, req Request) error {
 		return nil
 	}
 
-	var datapathErr error
+	// Use the host link when it survives sandbox teardown. Fall back to the
+	// sandbox interface for partially configured attachments without a host route.
+	veth, err := c.network.FindPodVeth(allocation.IP)
+	switch {
+	case err == nil:
+		err = c.network.RemovePodVeth(veth)
+	case errors.Is(err, network.ErrPodVethNotFound):
+		err = c.network.DeleteVeth(req.NetNS, req.IfName)
+	}
+	if err != nil {
+		return fmt.Errorf("remove Pod veth for %s: %w", allocation.IP, err)
+	}
 	if err := c.datapath.DeleteLocalPod(ctx, allocation.IP); err != nil {
-		datapathErr = fmt.Errorf("delete local datapath: %w", err)
-	}
-
-	var networkErr error
-	if err := c.network.DeleteVeth(req.NetNS, req.IfName); err != nil {
-		networkErr = fmt.Errorf("delete pod network: %w", err)
-	}
-
-	// Keep the allocation if required cleanup failed. This prevents the IP from
-	// being reused while stale network or datapath state can still exist.
-	if datapathErr != nil || networkErr != nil {
-		return errors.Join(datapathErr, networkErr)
+		return fmt.Errorf("delete local datapath: %w", err)
 	}
 
 	if err := c.network.PurgePodConnections(allocation.IP); err != nil {

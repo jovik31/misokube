@@ -123,8 +123,10 @@ func (ws *WebhookServer) admitPod(
 		}
 	}
 
-	if pod.Spec.NodeSelector[tenantNodeLabel] ==
-		"true" {
+	if _, specified := pod.Spec.NodeSelector[tenantmeta.NodePolicyReadyLabel]; specified {
+		return createAdmissionResponse(false, tenantNodeSelectorConflict), nil
+	}
+	if pod.Spec.NodeSelector[tenantNodeLabel] == "true" {
 		return createAdmissionResponse(
 			true,
 			podIsValid,

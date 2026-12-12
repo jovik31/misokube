@@ -36,6 +36,7 @@ type networkHooks struct {
 	linkSetGroup  func(netlink.Link, int) error
 	linkSetMTU    func(netlink.Link, int) error
 	linkSetUp     func(netlink.Link) error
+	linkSetDown   func(netlink.Link) error
 	linkDelete    func(netlink.Link) error
 	routeReplace  func(*netlink.Route) error
 	neighborSet   func(*netlink.Neigh) error
@@ -53,6 +54,7 @@ func saveNetworkHooks() networkHooks {
 		linkSetGroup:  linkSetGroup,
 		linkSetMTU:    linkSetMTU,
 		linkSetUp:     linkSetUp,
+		linkSetDown:   linkSetDown,
 		linkDelete:    linkDelete,
 		routeReplace:  routeReplace,
 		neighborSet:   neighborSet,
@@ -70,6 +72,7 @@ func restoreNetworkHooks(h networkHooks) {
 	linkSetGroup = h.linkSetGroup
 	linkSetMTU = h.linkSetMTU
 	linkSetUp = h.linkSetUp
+	linkSetDown = h.linkSetDown
 	linkDelete = h.linkDelete
 	routeReplace = h.routeReplace
 	neighborSet = h.neighborSet
@@ -242,11 +245,14 @@ func testSetupVeth(t *testing.T, group uint32) {
 }
 
 func TestSetupVethCleansUpPartialVeth(t *testing.T) {
-	t.Run("Pod address", func(t *testing.T) { testSetupVethCleanup(t, 0) })
-	t.Run("host group", func(t *testing.T) { testSetupVethCleanup(t, 100) })
+	t.Run("Pod address", func(t *testing.T) { testSetupVethCleanup(t, 0, nil) })
+	t.Run("host group", func(t *testing.T) { testSetupVethCleanup(t, 100, nil) })
+	t.Run("cleanup failed", func(t *testing.T) {
+		testSetupVethCleanup(t, 0, errors.New("link deletion failed"))
+	})
 }
 
-func testSetupVethCleanup(t *testing.T, group uint32) {
+func testSetupVethCleanup(t *testing.T, group uint32, deleteErr error) {
 	t.Helper()
 	hooks := saveNetworkHooks()
 	defer restoreNetworkHooks(hooks)
@@ -286,10 +292,18 @@ func testSetupVethCleanup(t *testing.T, group uint32) {
 		return setupErr
 	}
 
-	deleted := false
-	linkDelete = func(link netlink.Link) error {
-		deleted = link.Attrs().Name == "veth-host"
+	disabled := false
+	linkSetDown = func(link netlink.Link) error {
+		disabled = link == hostLink
 		return nil
+	}
+	deleteAttempted := false
+	linkDelete = func(link netlink.Link) error {
+		if !disabled {
+			t.Fatal("deletion ran before disabling the partial veth")
+		}
+		deleteAttempted = link == hostLink
+		return deleteErr
 	}
 
 	network := NewLinux()
@@ -304,8 +318,14 @@ func testSetupVethCleanup(t *testing.T, group uint32) {
 	if !errors.Is(err, setupErr) {
 		t.Fatalf("got %v, want wrapped setup error", err)
 	}
-	if !deleted {
-		t.Fatal("partial host veth was not deleted")
+	if !deleteAttempted {
+		t.Fatal("partial host veth deletion was not attempted")
+	}
+	if incomplete := errors.Is(err, ErrVethCleanupIncomplete); incomplete != (deleteErr != nil) {
+		t.Fatalf("unexpected cleanup status for delete error %v: %v", deleteErr, err)
+	}
+	if deleteErr != nil && !errors.Is(err, deleteErr) {
+		t.Fatalf("got %v, want wrapped deletion error", err)
 	}
 }
 
@@ -334,6 +354,7 @@ func TestDeleteVeth(t *testing.T) {
 	}
 
 	deleted := false
+	linkSetDown = func(netlink.Link) error { return nil }
 	linkDelete = func(netlink.Link) error {
 		deleted = true
 		return nil

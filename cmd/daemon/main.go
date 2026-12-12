@@ -2,13 +2,13 @@ package main
 
 import (
 	"context"
-	"net"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
-	"github/misokube/pkg/ebpf/loader"
+	"github/misokube/pkg/transport/uds"
+	"github/misokube/pkg/wire"
 	"k8s.io/klog/v2"
 )
 
@@ -24,14 +24,16 @@ func main() {
 	klog.InitFlags(nil)
 	cfg := parseConfig()
 	if cfg.checkReady {
-		connection, err := net.DialTimeout("unix", cfg.socketPath, time.Second)
-		if err != nil {
-			klog.ErrorS(err, "CNI request socket is unavailable")
+		// Query the running agent so the probe observes the same local
+		// deadline and pinned direct policy as ADD, even with a live socket.
+		req := wire.Request{Cmd: wire.CmdSTATUS, TimeoutSeconds: 1}
+		var response wire.Response
+		if err := uds.NewClientJSON().Call(cfg.socketPath, time.Second, &req, &response); err != nil {
+			klog.ErrorS(err, "CNI status request failed")
 			os.Exit(1)
 		}
-		connection.Close()
-		if err := loader.CheckDirectIdentities(); err != nil {
-			klog.ErrorS(err, "node policy readiness check failed")
+		if !response.OK {
+			klog.ErrorS(nil, "node policy readiness check failed", "reason", response.Message)
 			os.Exit(1)
 		}
 		return

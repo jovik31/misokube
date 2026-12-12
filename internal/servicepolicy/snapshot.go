@@ -13,6 +13,7 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -20,6 +21,7 @@ type SnapshotReader struct {
 	Kubernetes           kubernetes.Interface
 	Tenants              tenantclient.Interface
 	NodeName             string
+	NodeUID              types.UID
 	TrackAddresses       bool
 	ReconcileAttachments func(context.Context, time.Time, []*corev1.Pod, []*corev1.Namespace) error
 }
@@ -45,6 +47,18 @@ func (r SnapshotReader) read(ctx context.Context) (policyInputs, error) {
 	parent := ctx
 	group, ctx := errgroup.WithContext(ctx)
 	options := metav1.ListOptions{}
+	if r.NodeUID != "" {
+		group.Go(func() error {
+			node, err := r.Kubernetes.CoreV1().Nodes().Get(ctx, r.NodeName, metav1.GetOptions{})
+			if err != nil {
+				return fmt.Errorf("verify local Node registration: %w", err)
+			}
+			if node.UID != r.NodeUID || node.DeletionTimestamp != nil {
+				return fmt.Errorf("local Node %q registration changed", r.NodeName)
+			}
+			return nil
+		})
+	}
 	vclusters := metav1.ListOptions{LabelSelector: "app=vcluster"}
 	group.Go(func() error {
 		list, err := r.Tenants.MIsoKubeV1().Tenants().List(ctx, options)

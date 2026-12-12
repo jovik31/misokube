@@ -260,6 +260,9 @@ func TestAdmitPodAddsTenantNodeSelector(
 		)
 	}
 
+	if _, found := patch[0].Value[tenantmeta.NodePolicyReadyLabel]; found {
+		t.Fatal("volatile readiness must not be a Pod selector")
+	}
 	if patch[0].Value["kubernetes.io/arch"] !=
 		"amd64" {
 		t.Fatal(
@@ -341,6 +344,18 @@ func TestAdmitPodRejectsConflictingTenantSelector(
 			response.Result.Message,
 			tenantNodeSelectorConflict,
 		)
+	}
+}
+
+func TestAdmitPodRejectsVolatilePolicySelector(t *testing.T) {
+	server := newTestWebhookServer(readyTenant("tenant-a", 1))
+	for _, value := range []string{"true", "false"} {
+		pod := tenantPod("tenant-a")
+		pod.Spec.NodeSelector = map[string]string{tenantmeta.NodePolicyReadyLabel: value}
+		resp, err := server.admitPod(t.Context(), podAdmissionRequest(t, pod))
+		if err != nil || resp.Allowed || resp.Result.Message != tenantNodeSelectorConflict {
+			t.Fatalf("reserved policy selector: %+v %v", resp, err)
+		}
 	}
 }
 

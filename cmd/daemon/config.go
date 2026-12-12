@@ -20,6 +20,7 @@ type config struct {
 	checkReady bool
 	kubeconfig string
 	nodeName   string
+	namespace  string
 
 	socketPath string
 	stateDir   string
@@ -35,6 +36,10 @@ type config struct {
 
 func parseConfig() config {
 	var cfg config
+	cfg.namespace = os.Getenv("POD_NAMESPACE")
+	if cfg.namespace == "" {
+		cfg.namespace = "default"
+	}
 
 	flag.StringVar(
 		&cfg.kubeconfig,
@@ -85,7 +90,7 @@ func parseConfig() config {
 		"shared informer resync period; 0 disables periodic resync",
 	)
 
-	flag.BoolVar(&cfg.checkReady, "check-ready", false, "check the CNI request socket and exit")
+	flag.BoolVar(&cfg.checkReady, "check-ready", false, "check local CNI admission readiness and exit")
 	flag.Parse()
 	return cfg
 }

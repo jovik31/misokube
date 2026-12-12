@@ -12,6 +12,36 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestRemovePodVethDisablesLinkBeforeAttemptingDeletion(t *testing.T) {
+	hooks := saveNetworkHooks()
+	defer restoreNetworkHooks(hooks)
+
+	veth := Veth{HostName: "veth-pod", HostIfIndex: 42}
+	hostLink := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: veth.HostName, Index: veth.HostIfIndex}}
+	linkByName = func(name string) (netlink.Link, error) {
+		if name != veth.HostName {
+			t.Fatalf("looked up %q, want %q", name, veth.HostName)
+		}
+		return hostLink, nil
+	}
+	disabled := false
+	linkSetDown = func(link netlink.Link) error {
+		disabled = link == hostLink
+		return nil
+	}
+	deleteErr := errors.New("link deletion failed")
+	linkDelete = func(link netlink.Link) error {
+		if !disabled || link != hostLink {
+			t.Fatal("wrong link or deletion ran before disabling the veth")
+		}
+		return deleteErr
+	}
+
+	if err := NewLinux().RemovePodVeth(veth); !errors.Is(err, deleteErr) {
+		t.Fatalf("got %v, want wrapped deletion error", err)
+	}
+}
+
 func TestFindPodVeth(t *testing.T) {
 	t.Run("unconfigured group", func(t *testing.T) { testFindPodVeth(t, 0, 0, nil) })
 	t.Run("configured group", func(t *testing.T) { testFindPodVeth(t, 100, 0, nil) })

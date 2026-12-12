@@ -3,11 +3,14 @@ package cniserver
 import (
 	"context"
 	"fmt"
+	"slices"
+	"time"
 
 	"github/misokube/internal/podnetwork"
 	"github/misokube/pkg/tenantmeta"
 	"github/misokube/pkg/wire"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func (s *Server) handleRequest(
@@ -31,6 +34,9 @@ func (s *Server) handleRequest(
 		return s.handleCheck(ctx, req)
 
 	case wire.CmdSTATUS:
+		if s.authority.AttachmentEpoch() == 0 {
+			return failure("worker policy is unavailable or stale")
+		}
 		return success("ready")
 
 	case wire.CmdGC:
@@ -58,93 +64,35 @@ func (s *Server) handleAdd(
 		return failure(err.Error())
 	}
 
-	pod, err := s.pods.
-		Pods(req.PodNamespace).
-		Get(req.PodName)
-	if err != nil {
-		return failure(
-			fmt.Sprintf(
-				"get Pod %s/%s: %v",
-				req.PodNamespace,
-				req.PodName,
-				err,
-			),
-		)
+	epoch := s.authority.AttachmentEpoch()
+	if epoch == 0 {
+		return failure("worker policy is unavailable or stale")
 	}
-
-	if string(pod.UID) != req.PodUID {
-		return failure(
-			fmt.Sprintf(
-				"Pod UID mismatch for %s/%s: got %s, want %s",
-				req.PodNamespace,
-				req.PodName,
-				req.PodUID,
-				pod.UID,
-			),
-		)
-	}
-
-	if pod.DeletionTimestamp != nil {
-		return failure("cannot attach a network to a terminating Pod")
-	}
-	var namespace *corev1.Namespace
-	if s.namespaces != nil {
-		namespace, err = s.namespaces.Get(pod.Namespace)
-		if err != nil {
-			return failure(fmt.Sprintf("get Namespace %s: %v", pod.Namespace, err))
-		}
-		if namespace.DeletionTimestamp != nil || namespace.Status.Phase == corev1.NamespaceTerminating {
-			return failure("cannot attach a network in a terminating Namespace")
-		}
-	}
-	tenantID, err := tenantmeta.TenantForPod(pod, namespace)
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	tenantID, err := s.authorizeAdd(readCtx, req)
+	cancel()
 	if err != nil {
 		return failure(err.Error())
 	}
-
-	if tenantID != tenantmeta.DefaultTenant {
-		node, err := s.nodes.Get(s.nodeName)
-		if err != nil {
-			return failure(
-				fmt.Sprintf(
-					"get local Node %s: %v",
-					s.nodeName,
-					err,
-				),
-			)
-		}
-
-		if !tenantmeta.HasTenant(
-			node.Labels,
-			tenantID,
-		) {
-			return failure(
-				fmt.Sprintf(
-					"tenant %q is not assigned to Node %q",
-					tenantID,
-					s.nodeName,
-				),
-			)
-		}
+	if s.authority.AttachmentEpoch() != epoch {
+		return failure("worker policy changed during attachment authorization")
 	}
-
-	result, err := s.podNetwork.AddPod(
-		ctx,
-		podnetwork.Request{
-			ContainerID: req.ContainerID,
-			NetNS:       req.NetNS,
-			IfName:      req.IfName,
-			PodUID:      req.PodUID,
-			TenantID:    tenantID,
-		},
-	)
+	attachment := podnetwork.Request{
+		ContainerID: req.ContainerID, NetNS: req.NetNS, IfName: req.IfName,
+		PodUID: req.PodUID, TenantID: tenantID,
+	}
+	result, err := s.podNetwork.AddPod(ctx, attachment)
 	if err != nil {
-		return failure(
-			fmt.Sprintf(
-				"add Pod network: %v",
-				err,
-			),
-		)
+		return failure(fmt.Sprintf("add Pod network: %v", err))
+	}
+	// A concurrent withdrawal must not leave a newly attached workload.
+	if s.authority.AttachmentEpoch() != epoch {
+		cleanupCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer stop()
+		if err := s.podNetwork.DelPod(cleanupCtx, attachment); err != nil {
+			return failure(fmt.Sprintf("worker fenced during ADD, cleanup failed: %v", err))
+		}
+		return failure("worker fenced during ADD")
 	}
 
 	encoded, err := encodeAddResult(
@@ -167,6 +115,48 @@ func (s *Server) handleAdd(
 		Message: "add ok",
 		Result:  encoded,
 	}
+}
+
+// Read each identity directly. An informer may still contain the last
+// valid assignment after a partition, even before the next refresh fails.
+func (s *Server) authorizeAdd(ctx context.Context, req *wire.Request) (string, error) {
+	a := s.authority
+	pod, err := a.Core.Pods(req.PodNamespace).Get(ctx, req.PodName, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("verify Pod: %w", err)
+	}
+	if string(pod.UID) != req.PodUID || pod.DeletionTimestamp != nil ||
+		pod.Spec.HostNetwork || pod.Spec.NodeName != s.nodeName {
+		return "", fmt.Errorf("Pod %s/%s is not a live local attachment for UID %s", req.PodNamespace, req.PodName, req.PodUID)
+	}
+	namespace, err := a.Core.Namespaces().Get(ctx, pod.Namespace, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("verify Namespace: %w", err)
+	}
+	if namespace.DeletionTimestamp != nil || namespace.Status.Phase == corev1.NamespaceTerminating {
+		return "", fmt.Errorf("cannot attach in a terminating Namespace")
+	}
+	id, err := tenantmeta.TenantForPod(pod, namespace)
+	if err != nil || id == tenantmeta.DefaultTenant {
+		return id, err
+	}
+	tenant, err := a.Tenants.Get(ctx, id, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("verify Tenant: %w", err)
+	}
+	if tenant.DeletionTimestamp != nil || !slices.Contains(tenant.Status.AssignedNodes, s.nodeName) {
+		return "", fmt.Errorf("Tenant %q has no active assignment on %q", id, s.nodeName)
+	}
+	node, err := a.Core.Nodes().Get(ctx, s.nodeName, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("verify Node: %w", err)
+	}
+	if node.UID != a.NodeUID || node.DeletionTimestamp != nil ||
+		node.Labels[tenantmeta.NodeVTEPReadyLabel] != "true" || node.Labels[tenantmeta.NodePolicyReadyLabel] != "true" ||
+		!tenantmeta.HasTenant(node.Labels, id) {
+		return "", fmt.Errorf("Node %q is not authorized for Tenant %q", s.nodeName, id)
+	}
+	return id, ctx.Err()
 }
 
 func (s *Server) handleDel(

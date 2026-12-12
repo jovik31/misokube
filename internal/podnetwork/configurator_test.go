@@ -59,6 +59,27 @@ func TestAddPod(t *testing.T) {
 	}
 }
 
+func TestAddPodRejectsRepeatedAttachmentWithoutChangingOwnership(t *testing.T) {
+	ipam := &fakeNodeIPAM{allocation: testAllocation()}
+	networkOps := &fakeNetwork{veth: network.Veth{HostName: "veth1234", HostIfIndex: 42}}
+	datapath := &fakeDatapath{}
+	configurator := newTestConfigurator(t, ipam, networkOps, datapath)
+	ctx := context.Background()
+
+	if _, err := configurator.AddPod(ctx, testRequest()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := configurator.AddPod(ctx, testRequest()); err == nil {
+		t.Fatal("expected repeated ADD to fail")
+	}
+	if !ipam.hasOwner || ipam.releaseCalls != 0 || ipam.allocateCalls != 1 {
+		t.Fatal("repeated ADD changed the original allocation")
+	}
+	if networkOps.setupCalls != 1 || networkOps.removeCalls != 0 || datapath.addCalls != 1 {
+		t.Fatal("repeated ADD changed the original attachment")
+	}
+}
+
 func TestAddPodRollsBackIPAMWhenNetworkFails(t *testing.T) {
 	ipam := &fakeNodeIPAM{allocation: testAllocation()}
 	network := &fakeNetwork{setupErr: errors.New("setup failed")}
@@ -96,11 +117,50 @@ func TestAddPodRollsBackNetworkAndIPAMWhenDatapathFails(t *testing.T) {
 		t.Fatal("expected ADD error")
 	}
 
-	if network.deleteCalls != 1 {
-		t.Fatalf("Delete called %d times, want 1", network.deleteCalls)
+	if network.removeCalls != 1 || network.removedVeth != network.veth {
+		t.Fatalf("rollback removed %+v in %d calls, want %+v in one call", network.removedVeth, network.removeCalls, network.veth)
 	}
 	if ipam.releaseCalls != 1 {
 		t.Fatalf("Release called %d times, want 1", ipam.releaseCalls)
+	}
+}
+
+func TestAddPodKeepsAllocationWhenVethCleanupFails(t *testing.T) {
+	cleanupErr := errors.New("veth deletion failed")
+	datapathErr := errors.New("datapath setup failed")
+	for _, test := range []struct {
+		name        string
+		setupErr    error
+		datapathErr error
+	}{
+		{name: "setup rollback", setupErr: errors.Join(network.ErrVethCleanupIncomplete, cleanupErr)},
+		{name: "datapath rollback", datapathErr: datapathErr},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ipam := &fakeNodeIPAM{allocation: testAllocation()}
+			veth := network.Veth{HostName: "veth1234", HostIfIndex: 42}
+			networkOps := &fakeNetwork{
+				veth: veth, setupErr: test.setupErr, removeErr: cleanupErr,
+				vethByIP: map[netip.Addr]network.Veth{ipam.allocation.IP: veth},
+			}
+			configurator := newTestConfigurator(t, ipam, networkOps, &fakeDatapath{addErr: test.datapathErr})
+			ctx := context.Background()
+
+			_, err := configurator.AddPod(ctx, testRequest())
+			if !errors.Is(err, cleanupErr) || (test.datapathErr != nil && !errors.Is(err, test.datapathErr)) {
+				t.Fatalf("ADD returned %v, want setup and cleanup failures", err)
+			}
+			if !ipam.hasOwner || ipam.releaseCalls != 0 {
+				t.Fatal("failed cleanup released the address")
+			}
+			networkOps.removeErr = nil
+			if err := configurator.DelPod(ctx, testRequest()); err != nil {
+				t.Fatal(err)
+			}
+			if ipam.hasOwner || ipam.retireCalls != 1 || ipam.releaseCalls != 0 {
+				t.Fatal("DEL did not retire the address after cleanup recovered")
+			}
+		})
 	}
 }
 
@@ -128,8 +188,8 @@ func TestDelPod(t *testing.T) {
 	if network.deleteCalls != 1 {
 		t.Fatalf("Delete called %d times, want 1", network.deleteCalls)
 	}
-	if ipam.releaseCalls != 1 {
-		t.Fatalf("Release called %d times, want 1", ipam.releaseCalls)
+	if ipam.retireCalls != 1 || ipam.releaseCalls != 0 {
+		t.Fatal("DEL must retire the address without immediately releasing it")
 	}
 }
 
@@ -144,27 +204,44 @@ func TestDelPodUnknownOwnerIsIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if datapath.deleteCalls != 0 || network.deleteCalls != 0 || ipam.releaseCalls != 0 {
+	if datapath.deleteCalls != 0 || network.deleteCalls != 0 || ipam.releaseCalls != 0 || ipam.retireCalls != 0 {
 		t.Fatal("DEL changed state for an unknown owner")
 	}
 }
 
 func TestDelPodKeepsAllocationWhenCleanupFails(t *testing.T) {
+	allocation := testAllocation()
 	ipam := &fakeNodeIPAM{
-		allocation: testAllocation(),
+		allocation: allocation,
 		hasOwner:   true,
 	}
-	network := &fakeNetwork{deleteErr: errors.New("delete failed")}
+	cleanupErr := errors.New("delete failed")
+	veth := network.Veth{HostName: "veth1234", HostIfIndex: 42}
+	networkOps := &fakeNetwork{
+		removeErr: cleanupErr,
+		vethByIP:  map[netip.Addr]network.Veth{allocation.IP: veth},
+	}
 	datapath := &fakeDatapath{}
 
-	configurator := newTestConfigurator(t, ipam, network, datapath)
+	configurator := newTestConfigurator(t, ipam, networkOps, datapath)
+	req := testRequest()
+	req.NetNS = ""
 
-	if err := configurator.DelPod(context.Background(), testRequest()); err == nil {
-		t.Fatal("expected DEL error")
+	if err := configurator.DelPod(context.Background(), req); !errors.Is(err, cleanupErr) {
+		t.Fatalf("DEL returned %v, want veth removal failure", err)
 	}
-
-	if ipam.releaseCalls != 0 {
-		t.Fatalf("Release called %d times, want 0", ipam.releaseCalls)
+	if networkOps.removeCalls != 1 || networkOps.removedVeth != veth || networkOps.deleteCalls != 0 {
+		t.Fatal("DEL did not remove the surviving host veth directly")
+	}
+	if datapath.deleteCalls != 0 || ipam.retireCalls != 0 || ipam.releaseCalls != 0 || !ipam.hasOwner {
+		t.Fatal("failed veth removal cleared datapath state or retired the address")
+	}
+	networkOps.removeErr = nil
+	if err := configurator.DelPod(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if datapath.deleteCalls != 1 || ipam.retireCalls != 1 || ipam.releaseCalls != 0 || ipam.hasOwner {
+		t.Fatal("retry did not clear datapath state and retire the address")
 	}
 }
 
@@ -176,14 +253,14 @@ func TestDelPodKeepsAllocationUntilConnectionsArePurged(t *testing.T) {
 	if err := configurator.DelPod(context.Background(), testRequest()); !errors.Is(err, connectionError) {
 		t.Fatalf("DEL returned %v, want conntrack purge failure", err)
 	}
-	if ipam.releaseCalls != 0 || !ipam.hasOwner {
+	if ipam.releaseCalls != 0 || ipam.retireCalls != 0 || !ipam.hasOwner {
 		t.Fatal("address was released before the conntrack purge succeeded")
 	}
 	network.purgeErr = nil
 	if err := configurator.DelPod(context.Background(), testRequest()); err != nil {
 		t.Fatal(err)
 	}
-	if ipam.releaseCalls != 1 || ipam.hasOwner {
+	if ipam.retireCalls != 1 || ipam.releaseCalls != 0 || ipam.hasOwner {
 		t.Fatal("retry did not retire the address after purging conntrack")
 	}
 }
@@ -304,6 +381,7 @@ type fakeNodeIPAM struct {
 
 	allocateCalls int
 	releaseCalls  int
+	retireCalls   int
 }
 
 func (f *fakeNodeIPAM) Allocate(
@@ -327,8 +405,10 @@ func (f *fakeNodeIPAM) Release(_ context.Context, _ nodeipam.Owner) error {
 	return nil
 }
 
-func (f *fakeNodeIPAM) Retire(ctx context.Context, owner nodeipam.Owner) error {
-	return f.Release(ctx, owner)
+func (f *fakeNodeIPAM) Retire(_ context.Context, _ nodeipam.Owner) error {
+	f.retireCalls++
+	f.hasOwner = false
+	return nil
 }
 
 func (f *fakeNodeIPAM) Get(_ nodeipam.Owner) (nodeipam.Allocation, bool) {
@@ -343,7 +423,7 @@ type fakeNetwork struct {
 	veth network.Veth
 
 	setupErr  error
-	deleteErr error
+	removeErr error
 	purgeErr  error
 	checkErr  error
 	findErr   error
@@ -352,10 +432,12 @@ type fakeNetwork struct {
 
 	setupCalls  int
 	deleteCalls int
+	removeCalls int
 	checkCalls  int
 
 	lastDeleteNetNS string
 	lastCheckIP     netip.Addr
+	removedVeth     network.Veth
 }
 
 func (f *fakeNetwork) SetupVeth(
@@ -373,7 +455,13 @@ func (f *fakeNetwork) SetupVeth(
 func (f *fakeNetwork) DeleteVeth(netnsPath, _ string) error {
 	f.deleteCalls++
 	f.lastDeleteNetNS = netnsPath
-	return f.deleteErr
+	return nil
+}
+
+func (f *fakeNetwork) RemovePodVeth(veth network.Veth) error {
+	f.removeCalls++
+	f.removedVeth = veth
+	return f.removeErr
 }
 
 func (f *fakeNetwork) CheckVeth(_, _ string, podIP netip.Addr) error {

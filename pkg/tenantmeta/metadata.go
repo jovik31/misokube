@@ -33,6 +33,12 @@ const (
 	// metadata for the Node.
 	NodeVTEPReadyLabel = "misokube.com/vtep-ready"
 
+	// NodePolicyReadyLabel is maintained by the elected orchestrator.
+	NodePolicyReadyLabel = "misokube.com/policy-ready"
+	// The controller reserves this key for a NoSchedule taint. Existing
+	// Pods can be readmitted by kubelet while local policy is rebuilding.
+	NodePolicyTaint = "misokube.com/policy-unavailable"
+
 	// NodeVTEPIPAnnotation stores the node VTEP IP address.
 	NodeVTEPIPAnnotation = "misokube.com/vtep-ip"
 

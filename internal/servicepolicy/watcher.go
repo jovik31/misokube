@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
+	"sync/atomic"
 	"time"
 
+	"github/misokube/internal/policyhealth"
 	"golang.org/x/sys/unix"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -28,6 +30,11 @@ type policyGuard interface {
 	Renew(context.Context, []Source) error
 }
 
+type heartbeatPublisher interface {
+	Prepare(context.Context) error
+	Renew(context.Context, time.Time) error
+}
+
 // Watcher batches informer notifications and publishes policy from current API
 // snapshots. A periodic refresh also reconciles missed events and CNI changes.
 type Watcher struct {
@@ -41,6 +48,9 @@ type Watcher struct {
 	changed       chan struct{}
 	ready         chan struct{}
 	installed     bool
+	fenced        bool
+	attachment    atomic.Pointer[attachmentWindow]
+	heartbeat     heartbeatPublisher
 	last          Policy
 	lastDNS       []netip.Addr
 	exhausted     map[string]struct{}
@@ -59,10 +69,15 @@ type serviceDecisionSummary struct {
 func NewWatcher(logger klog.Logger, serviceCIDR netip.Prefix, reader SnapshotReader,
 	informers []cache.SharedIndexInformer, localPods func() []LocalPod, guard *Guard,
 	replaceDNS func([]netip.Addr) error, replaceDirect func(map[netip.Addr]string, uint64) error,
+	heartbeat *policyhealth.Publisher,
 ) (*Watcher, error) {
+	if reader.NodeUID == "" || guard == nil || replaceDirect == nil || replaceDNS == nil || heartbeat == nil {
+		return nil, errors.New("incomplete worker policy publisher")
+	}
 	w, err := newWatcher(logger, serviceCIDR, reader.read, informers, localPods, guard, replaceDNS)
 	if err == nil {
 		w.replaceDirect = replaceDirect
+		w.heartbeat = heartbeat
 	}
 	return w, err
 }
@@ -137,49 +152,100 @@ func (w *Watcher) Run(ctx context.Context) error {
 	}
 }
 
+// A continuous run of successful publications has one nonzero start time.
+// An ADD spanning even a brief fence must retry against fresh API state.
+type attachmentWindow struct {
+	since, until uint64
+}
+
+func (w *Watcher) AttachmentEpoch() uint64 {
+	var now unix.Timespec
+	if unix.ClockGettime(unix.CLOCK_BOOTTIME, &now) != nil {
+		return 0
+	}
+	window := w.attachment.Load()
+	if window == nil || uint64(now.Nano()) >= window.until {
+		return 0
+	}
+	return window.since
+}
+
 func (w *Watcher) reconcile(ctx context.Context) error {
+	if err := w.refresh(ctx); err != nil {
+		w.attachment.Store(nil)
+		if ctx.Err() != nil || w.fenced {
+			return err
+		}
+		// Never reuse the expired read context for local enforcement.
+		// Attempt every withdrawal even if one of the kernel updates fails.
+		w.installed = false
+		var withdrawErr error
+		if w.replaceDirect != nil {
+			withdrawErr = w.replaceDirect(nil, 0)
+		}
+		closeCtx, cancel := context.WithTimeout(ctx, refreshTimeout)
+		defer cancel()
+		_, guardErr := w.guard.Replace(closeCtx, Policy{})
+		if guardErr == nil {
+			w.recordDecisions(nil)
+		}
+		withdrawErr = errors.Join(withdrawErr, guardErr, w.replaceDNS(nil))
+		w.fenced = withdrawErr == nil
+		if withdrawErr != nil {
+			return errors.Join(err, fmt.Errorf("withdraw worker policy: %w", withdrawErr))
+		}
+		w.logger.Info("worker policy withdrawn", "reason", err.Error())
+		return err
+	}
+	return nil
+}
+
+func (w *Watcher) refresh(ctx context.Context) error {
 	readCtx, cancel := context.WithTimeout(ctx, refreshTimeout)
 	defer cancel()
+	began := time.Now()
 	var started unix.Timespec
-	if w.replaceDirect != nil {
-		if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &started); err != nil {
-			return fmt.Errorf("read direct Pod policy clock: %w", err)
-		}
+	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &started); err != nil {
+		return fmt.Errorf("read direct Pod policy clock: %w", err)
 	}
 	input, err := w.read(readCtx)
 	if err != nil {
-		// Keep the last snapshot for short interruptions. Its kernel lease
-		// expires independently of this process if the API stays unavailable.
 		return err
 	}
-	err = w.apply(readCtx, input)
-	if err != nil {
-		if ctx.Err() != nil {
-			return err
+	if err := readCtx.Err(); err != nil {
+		return err
+	}
+	if w.heartbeat != nil {
+		if err := w.heartbeat.Prepare(readCtx); err != nil {
+			return fmt.Errorf("prepare worker policy heartbeat: %w", err)
 		}
-		if _, closeErr := w.guard.Replace(ctx, Policy{}); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("install deny-only Service policy: %w", closeErr))
-		}
-		if w.replaceDirect != nil {
-			if closeErr := w.replaceDirect(nil, 0); closeErr != nil {
-				err = errors.Join(err, fmt.Errorf("clear direct Pod policy: %w", closeErr))
-			}
-		}
-		w.installed = false
-		w.decisions = nil
-		w.logger.Info("Service policy publication failed", "reason", "reconcile_error")
+	}
+	w.fenced = false
+	if err := w.apply(readCtx, input); err != nil {
 		return err
 	}
 	if w.replaceDirect != nil {
 		deadline := uint64(started.Nano()) + uint64(policyLease)
 		if err := w.replaceDirect(directPodIdentities(input), deadline); err != nil {
-			err = fmt.Errorf("publish direct Pod policy: %w", err)
-			if closeErr := w.replaceDirect(nil, 0); closeErr != nil {
-				err = errors.Join(err, fmt.Errorf("clear direct Pod policy: %w", closeErr))
-			}
-			return err
+			return fmt.Errorf("publish direct Pod policy: %w", err)
 		}
 	}
+	if err := readCtx.Err(); err != nil {
+		return err
+	}
+	if w.heartbeat != nil {
+		if err := w.heartbeat.Renew(readCtx, began); err != nil {
+			return fmt.Errorf("publish worker policy heartbeat: %w", err)
+		}
+	}
+	if err := readCtx.Err(); err != nil {
+		return err
+	}
+	since := w.AttachmentEpoch()
+	if since == 0 {
+		since = uint64(started.Nano())
+	}
+	w.attachment.Store(&attachmentWindow{since: since, until: uint64(started.Nano()) + uint64(policyhealth.Duration)})
 	return nil
 }
 
@@ -279,6 +345,9 @@ func (w *Watcher) recordDecisions(decisions map[types.NamespacedName]serviceDeci
 			reason := current.reason
 			if reason == "" {
 				reason = "service_absent"
+				if decisions == nil {
+					reason = "worker_fenced"
+				}
 			}
 			w.logger.Info("Service policy withdrawn", "namespace", name.Namespace, "service", name.Name,
 				"tenant", previous.tenant, "vip", previous.vip, "reason", reason)

@@ -13,7 +13,9 @@ import (
 	"github/misokube/pkg/transport/uds"
 	"github/misokube/pkg/wire"
 
-	corev1listers "k8s.io/client-go/listers/core/v1"
+	tenantclient "github/misokube/pkg/generated/clientset/versioned/typed/misokube.com/v1"
+	"k8s.io/apimachinery/pkg/types"
+	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
 )
 
 const (
@@ -28,28 +30,29 @@ type podNetwork interface {
 	CheckPod(context.Context, podnetwork.Request) error
 }
 
+// Authority supplies live API reads for ADD. Cleanup must work without it.
+type Authority struct {
+	Core    coreclient.CoreV1Interface
+	Tenants tenantclient.TenantInterface
+	NodeUID types.UID
+	// AttachmentEpoch returns zero while fenced and changes on recovery.
+	AttachmentEpoch func() uint64
+}
+
 // Server receives CNI requests through a Unix domain socket.
 type Server struct {
 	socketPath        string
 	nodeName          string
-	pods              corev1listers.PodLister
-	namespaces        corev1listers.NamespaceLister
-	nodes             corev1listers.NodeLister
+	authority         Authority
 	podNetwork        podNetwork
 	defaultCNIVersion string
-}
-
-// SetNamespaceLister configures the authoritative binding lookup before Run.
-func (s *Server) SetNamespaceLister(namespaces corev1listers.NamespaceLister) {
-	s.namespaces = namespaces
 }
 
 // New creates a CNI server.
 func New(
 	socketPath string,
 	nodeName string,
-	pods corev1listers.PodLister,
-	nodes corev1listers.NodeLister,
+	authority Authority,
 	podNetwork podNetwork,
 	defaultCNIVersion string,
 ) (*Server, error) {
@@ -61,12 +64,8 @@ func New(
 		return nil, errors.New("cniserver: node name is empty")
 	}
 
-	if pods == nil {
-		return nil, errors.New("cniserver: pod lister is nil")
-	}
-
-	if nodes == nil {
-		return nil, errors.New("cniserver: node lister is nil")
+	if authority.Core == nil || authority.Tenants == nil || authority.AttachmentEpoch == nil || authority.NodeUID == "" {
+		return nil, errors.New("cniserver: incomplete attachment authority")
 	}
 
 	if podNetwork == nil {
@@ -80,8 +79,7 @@ func New(
 	return &Server{
 		socketPath:        socketPath,
 		nodeName:          nodeName,
-		pods:              pods,
-		nodes:             nodes,
+		authority:         authority,
 		podNetwork:        podNetwork,
 		defaultCNIVersion: defaultCNIVersion,
 	}, nil

@@ -65,7 +65,8 @@ func TestScaleUpCandidatesSkipAssignedAndUnavailableNodes(
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "not-ready",
 			Labels: map[string]string{
-				tenantmeta.NodeVTEPReadyLabel: "true",
+				tenantmeta.NodeVTEPReadyLabel:   "true",
+				tenantmeta.NodePolicyReadyLabel: "true",
 			},
 		},
 	}
@@ -383,7 +384,8 @@ func readyNode(
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name,
 			Labels: map[string]string{
-				tenantmeta.NodeVTEPReadyLabel: "true",
+				tenantmeta.NodeVTEPReadyLabel:   "true",
+				tenantmeta.NodePolicyReadyLabel: "true",
 			},
 		},
 

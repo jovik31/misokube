@@ -51,8 +51,8 @@ func (m *Manager) AddLocalPod(ctx context.Context, pod podnetwork.LocalPod) erro
 			)
 		}
 
-		// Duplicate CNI ADD is idempotent. Refreshing the shared endpoint map is
-		// cheap and repairs the map if it was externally removed.
+		// Refreshing the same local endpoint repairs the shared map if its
+		// entry was removed.
 		if err := m.deps.upsertEndpoint(
 			pod.IP,
 			pod.TenantID,

@@ -15,6 +15,7 @@ import (
 	"github/misokube/internal/nodewatcher"
 	"github/misokube/internal/podnetwork"
 	"github/misokube/internal/podwatcher"
+	"github/misokube/internal/policyhealth"
 	"github/misokube/internal/servicepolicy"
 	"github/misokube/pkg/ebpf/loader"
 	tenantclient "github/misokube/pkg/generated/clientset/versioned"
@@ -28,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
+	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 )
@@ -229,18 +231,6 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 		return fmt.Errorf("create Node watcher: %w", err)
 	}
 
-	cniServer, err := cniserver.New(
-		cfg.socketPath,
-		cfg.nodeName,
-		podInformer.Lister(),
-		nodeInformer.Lister(),
-		podNetwork,
-		"",
-	)
-	if err != nil {
-		return fmt.Errorf("create CNI server: %w", err)
-	}
-	cniServer.SetNamespaceLister(namespaceInformer.Lister())
 	tenantAPIClient, err := tenantclient.NewForConfig(restConfig)
 	if err != nil {
 		return fmt.Errorf("create Service policy Tenant client: %w", err)
@@ -253,10 +243,11 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 	if trackAddresses {
 		policyInformers = append(policyInformers, coreFactory.Networking().V1().IPAddresses().Informer())
 	}
+	publisher := policyhealth.NewPublisher(kubeClient.CoordinationV1().Leases(cfg.namespace), node)
 	serviceWatcher, err := servicepolicy.NewWatcher(
 		logger, serviceCIDR,
 		servicepolicy.SnapshotReader{
-			Kubernetes: kubeClient, Tenants: tenantAPIClient, NodeName: cfg.nodeName, TrackAddresses: trackAddresses,
+			Kubernetes: kubeClient, Tenants: tenantAPIClient, NodeName: cfg.nodeName, NodeUID: node.UID, TrackAddresses: trackAddresses,
 			ReconcileAttachments: func(ctx context.Context, began time.Time, pods []*corev1.Pod, namespaces []*corev1.Namespace) error {
 				if err := revokeTerminatingNamespaces(ctx, ipam, podNetwork, pods, namespaces); err != nil {
 					return err
@@ -270,10 +261,32 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 				return ipam.ReapRetired(ctx, began, live, servicepolicy.PodIPReuseDelay)
 			},
 		},
-		policyInformers, datapath.LocalServicePods, serviceGuard, loader.ReplaceDNSBackends, loader.ReplaceDirectIdentities,
+		policyInformers, datapath.LocalServicePods, serviceGuard, loader.ReplaceDNSBackends, loader.ReplaceDirectIdentities, publisher,
 	)
 	if err != nil {
 		return fmt.Errorf("create Service policy watcher: %w", err)
+	}
+
+	// Keep CNI bursts from consuming the policy refresh client's rate budget.
+	attachmentCore, err := coreclient.NewForConfig(restConfig)
+	if err != nil {
+		return fmt.Errorf("create CNI API client: %w", err)
+	}
+	attachmentTenants, err := tenantclient.NewForConfig(restConfig)
+	if err != nil {
+		return fmt.Errorf("create CNI tenant client: %w", err)
+	}
+	cniServer, err := cniserver.New(cfg.socketPath, cfg.nodeName, cniserver.Authority{
+		Core: attachmentCore, Tenants: attachmentTenants.MIsoKubeV1().Tenants(), NodeUID: node.UID,
+		AttachmentEpoch: func() uint64 {
+			if loader.CheckDirectIdentities() != nil {
+				return 0
+			}
+			return serviceWatcher.AttachmentEpoch()
+		},
+	}, podNetwork, "")
+	if err != nil {
+		return fmt.Errorf("create CNI server: %w", err)
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -293,7 +306,17 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 		nodeWatcherErr <- routingWatcher.Run(runCtx)
 	}()
 	serviceWatcherErr := make(chan error, 1)
-	go func() { serviceWatcherErr <- serviceWatcher.Run(runCtx) }()
+	// Never advertise a heartbeat before routing and identities are ready.
+	go func() {
+		for _, ready := range []<-chan struct{}{remotePodWatcher.Ready(), routingWatcher.Ready()} {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-ready:
+			}
+		}
+		serviceWatcherErr <- serviceWatcher.Run(runCtx)
+	}()
 
 	// Expose CNI after identity, routing and Service policy are reconciled.
 	podReady := remotePodWatcher.Ready()

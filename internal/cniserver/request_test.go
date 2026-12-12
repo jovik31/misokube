@@ -6,10 +6,13 @@ import (
 	"net/netip"
 	"testing"
 
+	misokubev1 "github/misokube/pkg/api/misokube.com/v1"
+	tenantfake "github/misokube/pkg/generated/clientset/versioned/fake"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	corev1listers "k8s.io/client-go/listers/core/v1"
-	"k8s.io/client-go/tools/cache"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 
 	"github/misokube/internal/podnetwork"
 	"github/misokube/pkg/tenantmeta"
@@ -17,7 +20,7 @@ import (
 )
 
 func TestHandleAddUsesPodMetadata(t *testing.T) {
-	pods := newPodLister(t, &corev1.Pod{
+	pods := testPods(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "default",
 			Name:      "pod-a",
@@ -84,8 +87,154 @@ func TestHandleAddUsesPodMetadata(t *testing.T) {
 	}
 }
 
+func TestHandleAddRequiresRegisteredNamespaceOwner(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "workloads", Name: "client", UID: "client-uid",
+			Labels: map[string]string{tenantmeta.PodTenantLabel: "red"},
+		},
+		Spec: corev1.PodSpec{NodeName: "node-a"},
+	}
+	request := &wire.Request{
+		Cmd: wire.CmdADD, CNIVersion: "1.1.0", ContainerID: "container-a",
+		NetNS: "/var/run/netns/client", IfName: "eth0",
+		PodNamespace: pod.Namespace, PodName: pod.Name, PodUID: string(pod.UID),
+	}
+	for _, tc := range []struct {
+		name        string
+		assignment  []string
+		binding     string
+		terminating bool
+		allow       bool
+	}{
+		{name: "both tenants assigned", assignment: []string{"blue", "red"}, binding: "blue", allow: true},
+		{name: "only claimed tenant assigned", assignment: []string{"red"}, binding: "blue"},
+		{name: "registration disagrees", assignment: []string{"blue", "red"}, binding: "red"},
+		{name: "namespace terminating", assignment: []string{"blue", "red"}, binding: "blue", terminating: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+				Name:        pod.Namespace,
+				Labels:      map[string]string{tenantmeta.NamespaceTenantLabel: tc.binding},
+				Annotations: map[string]string{tenantmeta.VClusterAnnotation: "blue"},
+			}}
+			if tc.terminating {
+				ns.Status.Phase = corev1.NamespaceTerminating
+			}
+			network := &fakePodNetwork{addResult: podnetwork.Result{IP: netip.MustParseAddr("10.244.0.10")}}
+			node := nodeWithTenants(t, "node-a", tc.assignment...)
+			authority := testAuthority(node, pod, ns)
+			server, err := New("/tmp/misokube-test.sock", "node-a", authority, network, "1.1.0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			response := server.handleRequest(t.Context(), request)
+			if !tc.allow {
+				if response.OK || network.addCalls != 0 {
+					t.Fatalf("unexpected attachment: response=%+v calls=%d", response, network.addCalls)
+				}
+				return
+			}
+			if !response.OK || network.addCalls != 1 || network.addReq.TenantID != "blue" {
+				t.Fatalf("expected one blue attachment: response=%+v calls=%d request=%+v", response, network.addCalls, network.addReq)
+			}
+		})
+	}
+}
+
+func TestFenceDuringAttachment(t *testing.T) {
+	req := &wire.Request{Cmd: wire.CmdADD, CNIVersion: "1.1.0", ContainerID: "box", NetNS: "/var/run/netns/box",
+		IfName: "eth0", PodNamespace: "default", PodName: "client", PodUID: "uid"}
+	for _, tc := range []struct {
+		name   string
+		failAt int
+	}{
+		{"fenced before reads", 1},
+		{"fenced after reads", 2},
+		{"fenced after ADD", 3},
+		{"fenced and recovered during ADD", 3},
+		{"Namespace read failed", 0},
+		{"policy label missing", 0},
+		{"Node replaced", 0},
+		{"assignment revoked", 0},
+		{"wrong worker", 0},
+		{"Pod deleting", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: req.PodNamespace, Name: req.PodName,
+				UID: "uid", Labels: map[string]string{tenantmeta.PodTenantLabel: "blue"}},
+				Spec: corev1.PodSpec{NodeName: "node-a"}}
+			node := nodeWithTenants(t, "node-a", "blue")
+			authority := testAuthority(node)
+			switch tc.name {
+			case "policy label missing":
+				delete(node.Labels, tenantmeta.NodePolicyReadyLabel)
+			case "Node replaced":
+				node.UID = "new"
+			case "assignment revoked":
+				authority.Tenants = tenantfake.NewSimpleClientset(&misokubev1.Tenant{ObjectMeta: metav1.ObjectMeta{Name: "blue"}}).MIsoKubeV1().Tenants()
+			case "wrong worker":
+				pod.Spec.NodeName = "node-b"
+			case "Pod deleting":
+				now := metav1.Now()
+				pod.DeletionTimestamp = &now
+			}
+			client := fake.NewSimpleClientset(pod, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: req.PodNamespace}}, node)
+			if tc.name == "Namespace read failed" {
+				client.PrependReactor("get", "namespaces", func(clienttesting.Action) (bool, runtime.Object, error) {
+					return true, nil, errors.New("API unavailable")
+				})
+			}
+			authority.Core = client.CoreV1()
+			checks := 0
+			authority.AttachmentEpoch = func() uint64 {
+				checks++
+				if tc.failAt == 0 || checks < tc.failAt {
+					return 1
+				}
+				if tc.name == "fenced and recovered during ADD" {
+					return 2
+				}
+				return 0
+			}
+			network := &fakePodNetwork{addResult: podnetwork.Result{IP: netip.MustParseAddr("10.244.0.10")}}
+			server, err := New("/tmp/server.sock", "node-a", authority, network, "1.1.0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp := server.handleRequest(t.Context(), req)
+			if resp.OK {
+				t.Fatal("ADD succeeded")
+			}
+			if tc.failAt == 1 && len(client.Actions()) > 0 {
+				t.Fatal("fenced request consulted API")
+			}
+			if tc.failAt == 3 {
+				if network.addCalls != 1 || network.delCalls != 1 || network.addReq != network.delReq {
+					t.Fatalf("missing rollback: %+v", network)
+				}
+			} else if network.addCalls != 0 || network.delCalls != 0 {
+				t.Fatalf("unauthorized mutation: %+v", network)
+			}
+		})
+	}
+}
+
+func TestDeleteDoesNotRequirePolicyOrAPI(t *testing.T) {
+	network := &fakePodNetwork{}
+	server := newTestServer(t, nil, network)
+	server.authority = Authority{AttachmentEpoch: func() uint64 { return 0 }}
+	if server.handleRequest(t.Context(), &wire.Request{Cmd: wire.CmdSTATUS}).OK {
+		t.Fatal("reported ready while fenced")
+	}
+	resp := server.handleRequest(t.Context(), &wire.Request{Cmd: wire.CmdDEL, ContainerID: "box", IfName: "eth0"})
+	if !resp.OK || network.delCalls != 1 {
+		t.Fatalf("DEL failed: %+v", resp)
+	}
+}
+
 func TestHandleAddRejectsPodUIDMismatch(t *testing.T) {
-	pods := newPodLister(t, &corev1.Pod{
+	pods := testPods(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "default",
 			Name:      "pod-a",
@@ -127,7 +276,7 @@ func TestHandleAddRejectsPodUIDMismatch(t *testing.T) {
 func TestHandleAddUsesDefaultTenantForUnlabeledPod(
 	t *testing.T,
 ) {
-	pods := newPodLister(t, &corev1.Pod{
+	pods := testPods(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "default",
 			Name:      "pod-a",
@@ -182,7 +331,7 @@ func TestHandleAddUsesDefaultTenantForUnlabeledPod(
 func TestHandleAddUsesDefaultTenantForKubeSystemPod(
 	t *testing.T,
 ) {
-	pods := newPodLister(t, &corev1.Pod{
+	pods := testPods(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "kube-system",
 			Name:      "coredns-a",
@@ -240,7 +389,7 @@ func TestHandleAddUsesDefaultTenantForKubeSystemPod(
 func TestHandleAddRejectsTenantNotAssignedToLocalNode(
 	t *testing.T,
 ) {
-	pods := newPodLister(t, &corev1.Pod{
+	pods := testPods(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "default",
 			Name:      "pod-a",
@@ -253,20 +402,7 @@ func TestHandleAddRejectsTenantNotAssignedToLocalNode(
 
 	podNetwork := &fakePodNetwork{}
 
-	server, err := New(
-		"/tmp/misokube-test.sock",
-		"node-a",
-		pods,
-		newNodeLister(
-			t,
-			nodeWithTenants(t, "node-a", "tenant-a"),
-		),
-		podNetwork,
-		"1.1.0",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
+	server := newTestServer(t, pods, podNetwork)
 
 	response := server.handleRequest(
 		context.Background(),
@@ -298,7 +434,7 @@ func TestHandleDelDoesNotNeedPodMetadata(t *testing.T) {
 	podNetwork := &fakePodNetwork{}
 	server := newTestServer(
 		t,
-		newPodLister(t),
+		nil,
 		podNetwork,
 	)
 
@@ -340,7 +476,7 @@ func TestHandleCheck(t *testing.T) {
 	podNetwork := &fakePodNetwork{}
 	server := newTestServer(
 		t,
-		newPodLister(t),
+		nil,
 		podNetwork,
 	)
 
@@ -373,7 +509,7 @@ func TestHandlePodNetworkError(t *testing.T) {
 
 	server := newTestServer(
 		t,
-		newPodLister(t),
+		nil,
 		podNetwork,
 	)
 
@@ -391,71 +527,29 @@ func TestHandlePodNetworkError(t *testing.T) {
 	}
 }
 
-func newTestServer(
-	t *testing.T,
-	pods corev1listers.PodLister,
-	podNetwork podNetwork,
-) *Server {
+func newTestServer(t *testing.T, pods []runtime.Object, network podNetwork) *Server {
 	t.Helper()
-
-	server, err := New(
-		"/tmp/misokube-test.sock",
-		"node-a",
-		pods,
-		newNodeLister(
-			t,
-			nodeWithTenants(t, "node-a", "tenant-a"),
-		),
-		podNetwork,
-		"1.1.0",
-	)
+	auth := testAuthority(nodeWithTenants(t, "node-a", "tenant-a"), pods...)
+	server, err := New("/tmp/misokube-test.sock", "node-a", auth, network, "1.1.0")
 	if err != nil {
 		t.Fatal(err)
 	}
-
 	return server
 }
 
-func newPodLister(
-	t *testing.T,
-	pods ...*corev1.Pod,
-) corev1listers.PodLister {
-	t.Helper()
-
-	indexer := cache.NewIndexer(
-		cache.MetaNamespaceKeyFunc,
-		cache.Indexers{
-			cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
-		},
-	)
-
-	for _, pod := range pods {
-		if err := indexer.Add(pod); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	return corev1listers.NewPodLister(indexer)
+func testPods(pod *corev1.Pod) []runtime.Object {
+	pod.Spec.NodeName = "node-a"
+	return []runtime.Object{pod, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: pod.Namespace}}}
 }
 
-func newNodeLister(
-	t *testing.T,
-	nodes ...*corev1.Node,
-) corev1listers.NodeLister {
-	t.Helper()
-
-	indexer := cache.NewIndexer(
-		cache.MetaNamespaceKeyFunc,
-		cache.Indexers{},
-	)
-
-	for _, node := range nodes {
-		if err := indexer.Add(node); err != nil {
-			t.Fatal(err)
-		}
+func testAuthority(node *corev1.Node, objects ...runtime.Object) Authority {
+	tenant := func(name string) *misokubev1.Tenant {
+		return &misokubev1.Tenant{ObjectMeta: metav1.ObjectMeta{Name: name},
+			Status: misokubev1.TenantStatus{AssignedNodes: []string{node.Name}}}
 	}
-
-	return corev1listers.NewNodeLister(indexer)
+	tenants := tenantfake.NewSimpleClientset(tenant("tenant-a"), tenant("tenant-b"), tenant("red"), tenant("blue"))
+	return Authority{Core: fake.NewSimpleClientset(append(objects, node)...).CoreV1(),
+		Tenants: tenants.MIsoKubeV1().Tenants(), NodeUID: node.UID, AttachmentEpoch: func() uint64 { return 1 }}
 }
 
 func nodeWithTenants(
@@ -467,8 +561,8 @@ func nodeWithTenants(
 
 	node := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:   name,
-			Labels: map[string]string{},
+			Name: name, UID: "node-uid",
+			Labels: map[string]string{tenantmeta.NodePolicyReadyLabel: "true", tenantmeta.NodeVTEPReadyLabel: "true"},
 		},
 	}
 

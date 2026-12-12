@@ -31,6 +31,42 @@ func TestCompileTenantServicePolicy(t *testing.T) {
 	}
 }
 
+func TestRegisteredWorkloadLabelsCannotTransferAccess(t *testing.T) {
+	f := newPolicyFixture()
+	blue, red, backend := f.pods[0], f.pods[1], f.pods[2]
+	// Each virtual cluster projects into one registered host Namespace.
+	blue.Namespace = backend.Namespace
+	f.namespaces = f.namespaces[1:]
+	for _, ns := range f.namespaces {
+		ns.Annotations = map[string]string{tenantmeta.VClusterAnnotation: ns.Labels[namespaceTenantLabel]}
+	}
+	blue.Spec.NodeName, red.Spec.NodeName, backend.Spec.NodeName = "local", "local", "remote"
+	red.Labels = nil
+	input := policyInputs{nodeName: "local", namespaces: f.namespaces, tenants: f.tenants, pods: f.pods}
+	wantIDs := map[netip.Addr]string{
+		f.locals[0].IP: "blue", f.locals[1].IP: "red", netip.MustParseAddr(backend.Status.PodIP): "blue",
+	}
+	wantSources := []Source{{IP: f.locals[0].IP, IfIndex: f.locals[0].IfIndex}}
+	check := func(stage string) {
+		t.Helper()
+		if got := directPodIdentities(input); !reflect.DeepEqual(got, wantIDs) {
+			t.Fatalf("%s: direct identities = %v, want %v", stage, got, wantIDs)
+		}
+		got := f.compile()
+		if len(got) != 1 || got[0].Tenant != "blue" || !reflect.DeepEqual(got[0].Sources, wantSources) ||
+			len(got[0].Backends) != 1 || got[0].Backends[0].PodUID != backend.UID {
+			t.Fatalf("%s: expected only the blue client and backend, got %+v", stage, got)
+		}
+	}
+	check("initial ownership")
+	red.Labels = map[string]string{tenantmeta.PodTenantLabel: "blue"}
+	check("foreign client claims blue")
+	blue.Labels = map[string]string{tenantmeta.PodTenantLabel: "red"}
+	backend.Labels[tenantmeta.PodTenantLabel] = "red"
+	f.service.Labels = map[string]string{namespaceTenantLabel: "red"}
+	check("blue workloads and Service claim red")
+}
+
 func TestBindLocalBackendsUsesExactPodIdentity(t *testing.T) {
 	f := newPolicyFixture()
 	policies := f.compile()

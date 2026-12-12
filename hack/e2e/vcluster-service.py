@@ -748,8 +748,94 @@ def backend_ip_reuse():
     return status, local_details + remote_details
 
 
+POLICY_TAINT = "misokube.com/policy-unavailable"
+POLICY_READY = "misokube.com/policy-ready"
+
+
+def worker_state(node):
+    return json.loads(kube("host", "get", "node", node, "-o", "json"))
+
+
+def policy_blocked(worker):
+    return (POLICY_READY not in worker["metadata"]["labels"] and
+            any(t["key"] == POLICY_TAINT and t["effect"] == "NoSchedule" and t.get("value") == "true"
+                for t in worker["spec"].get("taints", [])))
+
+
+def policy_eligible(worker):
+    return (worker["metadata"]["labels"].get(POLICY_READY) == "true" and
+            not any(t["key"] == POLICY_TAINT and t["effect"] == "NoSchedule"
+                    for t in worker["spec"].get("taints", [])))
+
+
+def verify_pod_admission(namespace, name, node):
+    def expect_denial(*args, policy="misokube-worker-eligibility", **kwargs):
+        try:
+            kube("host", *args, "--dry-run=server", **kwargs)
+        except RuntimeError as err:
+            if policy not in str(err) or "denied request" not in str(err):
+                raise
+            return
+        raise RuntimeError(f"Expected {policy} to deny the tenant Pod")
+
+    obj = pod(name, node)
+    obj["metadata"]["namespace"] = namespace
+    obj["spec"]["serviceAccountName"] = "default"
+    # Exercise Namespace-based admission even when the Pod has no tenant label.
+    obj["metadata"].pop("labels", None)
+    kube("host", "create", "-f", "-", "--dry-run=server", data=obj)
+    for toleration in ({"operator": "Exists"},
+                       {"key": POLICY_TAINT, "value": "true", "effect": "NoSchedule"}):
+        obj["spec"]["tolerations"] = [toleration]
+        expect_denial("create", "-f", "-", data=obj)
+    existing = find_host("blue", "pods", "client")
+    tolerations = existing["spec"].get("tolerations", [])
+    tolerations.append({"key": POLICY_TAINT, "operator": "Exists"})
+    expect_denial("-n", namespace, "patch", "pod", existing["metadata"]["name"], "--type=merge",
+                  "-p", json.dumps({"spec": {"tolerations": tolerations}}))
+    obj["spec"].pop("tolerations")
+    obj["metadata"]["labels"] = {"app": "vcluster", "release": TENANTS["blue"]}
+    expect_denial("create", "-f", "-", data=obj, policy="misokube-vcluster-api-pods")
+
+
 def api_watch_outage():
+    probe_name = f"{NS}-fencing"
+    try:
+        return check_worker_fencing(probe_name)
+    finally:
+        kube("host", "-n", host_ns("blue"), "delete", "pod", probe_name, "--ignore-not-found", "--wait=false")
+
+
+def check_worker_fencing(probe_name):
     node = WORKERS[0]
+    uid = worker_state(node)["metadata"]["uid"]
+    membership = f"{TENANT}.{TENANTS['blue']}"
+
+    def heartbeat():
+        lease = json.loads(kube("host", "-n", PLATFORM_NAMESPACE, "get", "lease",
+                                f"misokube-policy-{uid}", "-o", "json"))
+        if lease["spec"]["holderIdentity"] != uid:
+            raise RuntimeError("The heartbeat belongs to a different worker")
+        return lease["spec"]["renewTime"]
+
+    def get_probe():
+        return json.loads(kube("host", "-n", host_ns("blue"), "get", "pod", probe_name, "-o", "json"))
+
+    def unscheduled():
+        obj = get_probe()
+        selectors = obj["spec"].get("nodeSelector", {})
+        if (selectors.get(membership) != "true" or POLICY_READY in selectors
+                or selectors.get("kubernetes.io/hostname") != node
+                or obj["spec"].get("nodeName") or obj["status"].get("podIP")):
+            raise RuntimeError("The pending Pod is missing its selector or has already been placed")
+        return any(c["type"] == "PodScheduled" and c["status"] == "False" and c["reason"] == "Unschedulable"
+                   for c in obj["status"].get("conditions", [])) and obj["metadata"]["uid"]
+
+    if not all(policy_eligible(worker_state(name)) for name in WORKERS):
+        raise RuntimeError("Expected policy-ready workers before partition")
+    heartbeat()
+    verify_pod_admission(host_ns("blue"), probe_name, node)
+    daemon_kube(node, "exec", "--", "/daemon", "--check-ready")
     entry, = objects("host", "endpointslices", "default", "-l", f"{LABEL_SERVICE}=kubernetes")
     endpoint, = entry["endpoints"]
     port, = (item["port"] for item in entry["ports"] if item.get("name") == "https")
@@ -794,6 +880,8 @@ def api_watch_outage():
         backend_uid = find_host("blue", "pods", "local")["metadata"]["uid"]
         client_ip = find_host("blue", "pods", "client")["status"]["podIP"]
         service_vip = vip("blue", "local")
+        if not has_grant(node, service_vip):
+            raise RuntimeError("Missing unchanged Service grant before partition")
         comment = ("-m", "comment", "--comment", NS)
         # Match both the endpoint and the Service VIP form of host-local API traffic.
         # Keeping the rules on INPUT and OUTPUT preserves forwarded Pod connections.
@@ -809,20 +897,31 @@ def api_watch_outage():
             service_cleanup.callback(command, (*iptables, "-D", *rule))
         if api_status() != "unreachable":
             raise RuntimeError(f"API {api_ip}:{port} was still reachable during the outage")
+        lost = time.monotonic()
         kube("host", "-n", host_namespace, "delete", "service", name, "--wait=false")
+        # A kernel timeout alone cannot remove the unchanged VIP from the map.
+        wait_for("actively withdraw the isolated worker's policy", lambda: (
+            not has_grant(node, service_vip) and not has_grant(node, address) and client_ip not in daemon_kube(
+                node, "exec", "--", "nft", "list", "set", "ip", "misokube_service", "fresh_sources")), timeout=28)
+        withdrawal = time.monotonic() - lost
+        if withdrawal >= 30:
+            raise RuntimeError(f"Active withdrawal took {withdrawal:.1f}s")
+        stopped = heartbeat()
+        try:
+            daemon_kube(node, "exec", "--", "/daemon", "--check-ready")
+        except RuntimeError as error:
+            if "worker policy is unavailable or stale" not in str(error):
+                raise
+        else:
+            raise RuntimeError("CNI still reported ready after active withdrawal")
+        (ROOT / "L2-fenced-nftables.txt").write_text(list_guard(node) + "\n")
         wait_for("withdraw grant on connected worker", lambda: not has_grant(WORKERS[1], address), timeout=30)
-        if not has_grant(node, address):
-            raise RuntimeError("The isolated node did not retain the last grant")
-        offline = check_app("blue", "blue", "local", service_vip, "L2-offline", True)
-        (ROOT / "L2-offline-nftables.txt").write_text(list_guard(node) + "\n")
-        wait_for("expire the isolated worker's policy lease", lambda: client_ip not in daemon_kube(
-            node, "exec", "--", "nft", "list", "set", "ip", "misokube_service", "fresh_sources"), timeout=60)
-        expired = check_app("blue", "blue", "local", service_vip, "L2-expired", False)
+        denied = check_app("blue", "blue", "local", service_vip, "L2-fenced", False)
         for backend, target in direct.items():
-            expired.extend(check_app("blue", "blue", backend, target, "L2-direct-expired", False, port=18080))
+            denied.extend(check_app("blue", "blue", backend, target, "L2-direct-fenced", False, port=18080))
         # A client on a different worker still has live policy. Destination
         # logs rule out a successful request followed by a blocked reply.
-        receiver_expired = healthy_probe("remote", "control-before")
+        receiver_fenced = healthy_probe("remote", "control-before")
         source_ip = str(ipaddress.IPv4Address(find_host("blue", "pods", healthy_client)["status"]["podIP"]))
         target_ip = str(ipaddress.IPv4Address(direct["local"]))
         table = NS.replace("-", "_")
@@ -836,39 +935,65 @@ def api_watch_outage():
         for protocol in ("tcp", "udp"):
             nft("add", "rule", "ip", table, "egress", "ip", "saddr", source_ip,
                 "ip", "daddr", target_ip, protocol, "dport", "18080", "counter")
-        receiver_expired.extend(healthy_probe("local", "expired", False))
+        receiver_fenced.extend(healthy_probe("local", "fenced", False))
         forwarded = json.loads(nft("-j", "list", "chain", "ip", table, "egress"))
         counts = [expr["counter"]["packets"] for entry in forwarded["nftables"]
                   for expr in entry.get("rule", {}).get("expr", []) if "counter" in expr]
         if len(counts) != 2 or not all(counts):
             raise RuntimeError(f"TCP and UDP did not both reach postrouting on the healthy worker: {counts}")
         (ROOT / "L2-healthy-egress.json").write_text(json.dumps(forwarded, indent=2) + "\n")
-        receiver_expired.extend(healthy_probe("remote", "control-after"))
+        receiver_fenced.extend(healthy_probe("remote", "control-after"))
         still_running = find_host("blue", "pods", "local")
         if (still_running["metadata"]["uid"] != backend_uid or
                 still_running["status"]["podIP"] != direct["local"] or
                 still_running["status"]["phase"] != "Running"):
-            raise RuntimeError("The isolated receiver changed while its lease was expired")
-        (ROOT / "L2-expired-nftables.txt").write_text(list_guard(node) + "\n")
+            raise RuntimeError("The isolated receiver changed during fencing")
+        wait_for("remove stale worker eligibility", lambda: policy_blocked(worker_state(node)), timeout=45)
+        if (heartbeat() != stopped or not policy_eligible(worker_state(WORKERS[1]))
+                or worker_state(node)["metadata"]["labels"].get(membership) != "true"):
+            raise RuntimeError("Expected a stopped heartbeat and an eligible healthy worker")
+        probe = pod(probe_name, node)
+        probe["metadata"]["namespace"] = host_namespace
+        probe["spec"]["serviceAccountName"] = "default"
+        # Exclude Kubernetes' independent NoSchedule taints as the reason for blocking.
+        probe["spec"]["tolerations"] = [
+            {"key": f"node.kubernetes.io/{reason}", "operator": "Exists", "effect": "NoSchedule"}
+            for reason in ("not-ready", "unreachable")
+        ]
+        wait_for("admit scheduling probe", lambda: apply("host", [probe]))
+        probe_uid = wait_for("scheduler to reject placement on the fenced node", unscheduled, timeout=30)
+        if api_status() != "unreachable" or not policy_blocked(worker_state(node)):
+            raise RuntimeError("Worker was no longer isolated during the scheduling probe")
     began = time.monotonic()
     wait_for("connect to host API", lambda: api_status() == "reachable")
-    wait_for("withdraw cached grant after reconnect", lambda: not has_grant(node, address), timeout=120)
-    wait_for("renew policy lease after reconnect", lambda: client_ip in daemon_kube(
-        node, "exec", "--", "nft", "list", "set", "ip", "misokube_service", "fresh_sources"))
+    wait_for("restore current grants and scheduling eligibility", lambda: (
+        heartbeat() != stopped and policy_eligible(worker_state(node)) and
+        has_grant(node, service_vip) and not has_grant(node, address) and client_ip in daemon_kube(
+            node, "exec", "--", "nft", "list", "set", "ip", "misokube_service", "fresh_sources")), timeout=120)
     elapsed = time.monotonic() - began
+    daemon_kube(node, "exec", "--", "/daemon", "--check-ready")
+    kube("host", "-n", host_namespace, "wait", f"pod/{probe_name}", "--for=condition=Ready",
+         "--timeout=120s", timeout=125)
+    scheduled = get_probe()
+    if (scheduled["metadata"]["uid"] != probe_uid or scheduled["spec"]["nodeName"] != node
+            or not scheduled["status"].get("podIP")):
+        raise RuntimeError("Expected the same pending Pod to start on the recovered worker")
     recovered_direct = []
     for backend, target in direct.items():
         recovered_direct.extend(check_app("blue", "blue", backend, target,
                                           "L2-direct-recovered", True, port=18080))
     receiver_recovered = healthy_probe("local", "recovered")
     (ROOT / "L2-reconnected-nftables.txt").write_text(list_guard(node) + "\n")
-    return [f"{node} briefly retained deleted VIP {address} while the API was unreachable", *offline,
-            "An unchanged Service and both direct Pod paths were denied after the kernel leases expired.", *expired,
-            "The healthy worker's client reached the same receiver before the outage and after recovery. "
-            "TCP and UDP probes passed the healthy worker's forwarding hooks after the receiver lease expired. "
-            "The receiver logged neither probe, and the healthy worker's local controls passed.",
-            *receiver_before, *receiver_expired, *receiver_recovered,
-            f"Grant withdrawn {elapsed:.1f}s after restoring API connectivity",
+    return [f"{node} withdrew both grants within {withdrawal:.1f}s of observing the API outage.",
+            "The host admitted an ordinary Pod, denied the reserved API labels, and blocked explicit and "
+            "wildcard policy tolerations at creation and a later toleration update.",
+            "The local CNI readiness probe failed on stale policy and succeeded before and after the outage.",
+            "The unchanged Service and both direct Pod paths were denied during fencing.", *denied,
+            "The healthy client's TCP and UDP probes passed postrouting but never reached the fenced receiver. "
+            "Healthy controls and receiver probes before and after the outage passed.",
+            *receiver_before, *receiver_fenced, *receiver_recovered,
+            f"Current grants and worker eligibility recovered within {elapsed:.1f}s of restoring connectivity.",
+            f"Pod {probe_uid} was unschedulable during fencing and Ready on {node} after recovery.",
             *check_app("blue", "blue", "local", address, "L2-reconnected", False),
             *check_app("blue", "blue", "local", service_vip, "L2-recovered", True), *recovered_direct]
 
@@ -877,10 +1002,19 @@ def restart_worker():
     node = WORKERS[1]
     original = command(("docker", "inspect", "-f", "{{.State.StartedAt}}", node))
     began = time.monotonic()
-    command(("docker", "restart", node), timeout=90)
+    original_uids = {color: find_host(color, "pods", "remote")["metadata"]["uid"] for color in COLORS}
+    # Force heartbeat expiry before kubelet readmission. A quick restart
+    # can mask a volatile selector that invalidates already-bound Pods.
+    command(("docker", "stop", node), timeout=90)
+    try:
+        wait_for("apply the policy NoSchedule taint to the stopped worker",
+                 lambda: policy_blocked(worker_state(node)), timeout=80)
+    finally:
+        command(("docker", "start", node), timeout=90)
     if command(("docker", "inspect", "-f", "{{.State.StartedAt}}", node)) == original:
         raise RuntimeError(f"Docker did not restart {node}")
     kube("host", "wait", "node/" + node, "--for=condition=Ready", "--timeout=180s", timeout=185)
+    wait_for("restore worker eligibility", lambda: policy_eligible(worker_state(node)), timeout=180)
     wait_for("restore remote worker's default Service guard", lambda: list_guard(node), timeout=180)
 
     def check_remote():
@@ -892,7 +1026,10 @@ def restart_worker():
     for color in COLORS:
         wait_for(f"restore {color} vCluster API", lambda: kube(
             color, "--request-timeout=5s", "get", "namespace", NS, "-o", "name"), timeout=120)
-    return [f"{node} restored remote Service traffic within {elapsed:.1f}s", *details]
+        if find_host(color, "pods", "remote")["metadata"]["uid"] != original_uids[color]:
+            raise RuntimeError(f"{color} remote Pod was replaced instead of resuming after restart")
+    return [f"{node} restored remote Service traffic within {elapsed:.1f}s",
+            "The policy taint was present before startup and both bound remote Pod UIDs survived.", *details]
 
 
 def namespace_teardown():
@@ -1143,10 +1280,11 @@ def registered_workers(tenants=COLORS, worker_count=2):
     nodes = json.loads(kube("host", "get", "nodes", "-l", selector, "-o", "json"))["items"]
     workers = sorted(node["metadata"]["name"] for node in nodes
                      if "node-role.kubernetes.io/control-plane" not in node["metadata"]["labels"]
+                     and node["metadata"]["labels"].get("misokube.com/policy-ready") == "true"
                      and any(c["type"] == "Ready" and c["status"] == "True"
                              for c in node["status"]["conditions"]))
     if len(workers) < worker_count:
-        raise RuntimeError(f"{worker_count} Ready workers must be registered for all test tenants")
+        raise RuntimeError(f"{worker_count} Ready workers with current policy must be registered for all test tenants")
     selected = workers[:worker_count]
     for node in selected:
         cluster = command(("docker", "inspect", "-f", '{{ index .Config.Labels "io.x-k8s.kind.cluster" }}', node))

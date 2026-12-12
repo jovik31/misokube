@@ -146,6 +146,7 @@ func run(
 				if err != nil {
 					err = fmt.Errorf("register Pod admission webhook: %w", err)
 				} else {
+					go controller.RunPolicyHealth(leaderCtx, cfg.webhookNamespace)
 					err = controller.Run(leaderCtx)
 				}
 				select {

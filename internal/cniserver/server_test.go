@@ -7,78 +7,33 @@ import (
 )
 
 func TestNewValidatesDependencies(t *testing.T) {
-	pods := newPodLister(t)
-	nodes := newNodeLister(
-		t,
-		nodeWithTenants(t, "node-a", "tenant-a"),
-	)
+	auth := testAuthority(nodeWithTenants(t, "node-a", "tenant-a"))
 	network := &fakePodNetwork{}
-
-	tests := []struct {
-		name       string
-		socketPath string
-		nodeName   string
-		podsNil    bool
-		nodesNil   bool
-		networkNil bool
+	for _, test := range []struct {
+		name   string
+		modify func(*Authority)
 	}{
-		{
-			name:       "missing socket",
-			socketPath: "",
-			nodeName:   "node-a",
-		},
-		{
-			name:       "missing node name",
-			socketPath: "/tmp/misokube.sock",
-		},
-		{
-			name:       "missing pod lister",
-			socketPath: "/tmp/misokube.sock",
-			nodeName:   "node-a",
-			podsNil:    true,
-		},
-		{
-			name:       "missing node lister",
-			socketPath: "/tmp/misokube.sock",
-			nodeName:   "node-a",
-			nodesNil:   true,
-		},
-		{
-			name:       "missing pod network",
-			socketPath: "/tmp/misokube.sock",
-			nodeName:   "node-a",
-			networkNil: true,
-		},
-	}
-
-	for _, test := range tests {
+		{"core client", func(a *Authority) { a.Core = nil }},
+		{"tenant client", func(a *Authority) { a.Tenants = nil }},
+		{"registration", func(a *Authority) { a.NodeUID = "" }},
+		{"policy readiness", func(a *Authority) { a.AttachmentEpoch = nil }},
+	} {
 		t.Run(test.name, func(t *testing.T) {
-			gotPods := pods
-			if test.podsNil {
-				gotPods = nil
-			}
-
-			gotNodes := nodes
-			if test.nodesNil {
-				gotNodes = nil
-			}
-
-			var gotNetwork podNetwork = network
-			if test.networkNil {
-				gotNetwork = nil
-			}
-
-			if _, err := New(
-				test.socketPath,
-				test.nodeName,
-				gotPods,
-				gotNodes,
-				gotNetwork,
-				"1.1.0",
-			); err == nil {
-				t.Fatal("expected constructor error")
+			incomplete := auth
+			test.modify(&incomplete)
+			if _, err := New("socket", "node-a", incomplete, network, ""); err == nil {
+				t.Fatal("accepted incomplete attachment authority")
 			}
 		})
+	}
+	if _, err := New("", "node-a", auth, network, ""); err == nil {
+		t.Fatal("accepted empty socket")
+	}
+	if _, err := New("socket", "", auth, network, ""); err == nil {
+		t.Fatal("accepted empty Node name")
+	}
+	if _, err := New("socket", "node-a", auth, nil, ""); err == nil {
+		t.Fatal("accepted nil network")
 	}
 }
 
@@ -86,11 +41,7 @@ func TestNewUsesFallbackCNIVersion(t *testing.T) {
 	server, err := New(
 		"/tmp/misokube.sock",
 		"node-a",
-		newPodLister(t),
-		newNodeLister(
-			t,
-			nodeWithTenants(t, "node-a", "tenant-a"),
-		),
+		testAuthority(nodeWithTenants(t, "node-a", "tenant-a")),
 		&fakePodNetwork{},
 		"",
 	)
@@ -111,11 +62,7 @@ func TestRunRejectsCancelledContext(t *testing.T) {
 	server, err := New(
 		"/tmp/misokube.sock",
 		"node-a",
-		newPodLister(t),
-		newNodeLister(
-			t,
-			nodeWithTenants(t, "node-a", "tenant-a"),
-		),
+		testAuthority(nodeWithTenants(t, "node-a", "tenant-a")),
 		&fakePodNetwork{},
 		"1.1.0",
 	)

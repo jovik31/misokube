@@ -160,6 +160,8 @@ def lifecycle(original, expected, baseline, created, failures):
     kube('host', '-n', review.PLATFORM_NAMESPACE, 'wait', '--for=condition=Ready', 'pod', '-l', 'app=daemon',
          '--field-selector', f'spec.nodeName={joined}', '--timeout=120s', timeout=125)
     review.wait_for('CNI socket', lambda: docker('exec', joined, 'sh', '-ec', 'test -x /opt/cni/bin/tenantcni && test -s /etc/cni/net.d/10-tenantcni.conf && test -S /var/run/misokube/misokube.sock && echo ready'))
+    review.wait_for('joined worker policy heartbeat', lambda:
+                    host_json('get', 'node', joined)['metadata']['labels'].get('misokube.com/policy-ready') == 'true')
     new_node = host_json('get', 'node', joined)
     cidr = new_node['spec']['podCIDR']
     address = next(item['address'] for item in new_node['status']['addresses'] if item['type'] == 'InternalIP')

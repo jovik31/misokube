@@ -74,15 +74,14 @@ spec:
   matchConditions:
   - name: external-api-selector
     expression: >-
-      namespaceObject != null &&
-      has(namespaceObject.metadata.annotations) &&
-      'misokube.com/vcluster' in namespaceObject.metadata.annotations &&
       has(object.metadata.labels) &&
       object.metadata.labels[?'app'].orValue('') == 'vcluster' &&
-      object.metadata.labels[?'release'].orValue('') == namespaceObject.metadata.annotations['misokube.com/vcluster']
+      'release' in object.metadata.labels
   variables:
   - name: release
-    expression: namespaceObject.metadata.annotations['misokube.com/vcluster']
+    expression: >-
+      namespaceObject != null && has(namespaceObject.metadata.annotations) ?
+      namespaceObject.metadata.annotations[?'misokube.com/vcluster'].orValue('') : ''
   - name: statefulSet
     expression: >-
       has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(o,
@@ -100,6 +99,7 @@ spec:
       (variables.replicaSet && request.userInfo.username == 'system:serviceaccount:kube-system:replicaset-controller')
   validations:
   - expression: >-
+      variables.release == '' || object.metadata.labels.release != variables.release ||
       object.spec.serviceAccountName == 'vc-' + variables.release &&
       (variables.statefulSet || variables.replicaSet) &&
       (variables.controller ||
@@ -115,4 +115,46 @@ metadata:
   name: misokube-vcluster-api-pods
 spec:
   policyName: misokube-vcluster-api-pods
+  validationActions: [Deny]
+---
+# Tolerations can be appended after Pod creation. Enforce this on both
+# operations, including after any mutating admission plugins have run.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: misokube-worker-eligibility
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["pods"]
+      scope: Namespaced
+  matchConditions:
+  - name: outside-kube-system
+    expression: request.namespace != 'kube-system'
+  # Resolve the Namespace in validation. A Pod does not need to carry a
+  # tenant label itself when the Namespace identifies its tenant.
+  variables:
+  - name: tenantPod
+    expression: >-
+      (namespaceObject != null && has(namespaceObject.metadata.labels) &&
+        namespaceObject.metadata.labels[?'misokube.com/tenant'].orValue('default') != 'default') ||
+      (has(object.metadata.labels) &&
+        object.metadata.labels[?'misokube.com/tenant'].orValue('default') != 'default')
+  validations:
+  - expression: >-
+      !variables.tenantPod || !has(object.spec.tolerations) || object.spec.tolerations.all(t,
+        !(t.?effect.orValue('') in ['', 'NoSchedule'] &&
+          t.?key.orValue('') in ['', 'misokube.com/policy-unavailable']))
+    message: Tenant Pods cannot tolerate the MisoKube worker policy taint, including by wildcard.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: misokube-worker-eligibility
+spec:
+  policyName: misokube-worker-eligibility
   validationActions: [Deny]
