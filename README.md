@@ -57,6 +57,7 @@ matched expectations through Service changes and worker joins and removals.
 
 ## Install and verify
 
+- [Create a tenant Service and test an existing cluster on Proxmox VMs](hack/proxmox/README.md)
 - [Operator installation, Helm and kind release rehearsal](docs/production-install.md)
 - [Tenant API and vCluster provisioning](tenant-api/README.md)
 - [Service packet paths](docs/vcluster-service-specification.md#control-plane-and-packet-path)
