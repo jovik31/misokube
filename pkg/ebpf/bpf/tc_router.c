@@ -106,7 +106,7 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
 
     // Parse L4
     __u16 src_port = 0, dst_port = 0;
-    int l4_valid = parse_l4(data, data_end, iph, &src_port, &dst_port) == 0;
+    int l4_valid = parse_l4(data_end, iph, &src_port, &dst_port) == 0;
 #ifndef MISOKUBE_SERVICE_REPLIES
     if (!l4_valid)
         return TC_ACT_OK;
