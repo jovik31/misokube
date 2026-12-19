@@ -2,8 +2,13 @@
 set -euo pipefail
 umask 077
 
-if [[ $# != 1 || -z "$1" ]]; then
-    printf '%s\n' 'Usage: kind-release.sh NEW_ARTIFACT_DIRECTORY' >&2
+smoke=false
+if [[ ${1:-} == --smoke ]]; then
+    smoke=true
+    shift
+fi
+if [[ $# != 1 || -z "$1" || "$1" == -* ]]; then
+    printf '%s\n' 'Usage: kind-release.sh [--smoke] NEW_ARTIFACT_DIRECTORY' >&2
     exit 2
 fi
 
@@ -63,7 +68,7 @@ for image in daemon orchestrator cni tenant-api; do
     test "$(wc -l < "$artifacts/$image.ref")" -eq 1
 done
 
-make bootstrap-production PRODUCTION_CONTEXT="$context"
+k apply -f config/production/namespace.yaml
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc -days 2 -subj '/CN=MisoKube release rehearsal CA' \
     -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
     -keyout "$workspace/ca.key" -out "$workspace/ca.crt"
@@ -84,22 +89,32 @@ k -n "$platform" create secret generic tenant-api-auth --from-file=token="$works
 bash hack/install/package-chart.sh "$artifacts"
 charts=("$artifacts"/misokube-*.tgz)
 test "${#charts[@]}" -eq 1
-helm --kube-context "$context" upgrade --install misokube "${charts[0]}" --namespace "$platform" --skip-crds --wait --timeout 5m \
-    --set-string images.daemon="$(cat "$artifacts/daemon.ref")" --set-string images.orchestrator="$(cat "$artifacts/orchestrator.ref")" \
-    --set-string images.cni="$(cat "$artifacts/cni.ref")" --set-string images.tenantAPI="$(cat "$artifacts/tenant-api.ref")" \
-    --set-string network.podCIDR="$MISOKUBE_POD_CIDR" --set-string network.hostAPIIPv4="$api_ipv4" \
-    --set-string network.vclusterExternalHost="$external_ipv4"
+MISOKUBE_HELM_CHART="${charts[0]}" \
+    MISOKUBE_DAEMON_IMAGE="$(cat "$artifacts/daemon.ref")" MISOKUBE_ORCHESTRATOR_IMAGE="$(cat "$artifacts/orchestrator.ref")" \
+    MISOKUBE_CNI_IMAGE="$(cat "$artifacts/cni.ref")" MISOKUBE_TENANT_API_IMAGE="$(cat "$artifacts/tenant-api.ref")" \
+    VCLUSTER_HOST_API_IP="$api_ipv4" VCLUSTER_EXTERNAL_HOST="$external_ipv4" \
+    make install-helm PRODUCTION_CONTEXT="$context"
 
 bash hack/e2e/kind-storage-api.sh "$context"
 k apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.8.0/components.yaml
 k -n kube-system patch deployment metrics-server --type=json -p '[{"op":"add","path":"/spec/template/spec/hostNetwork","value":true},{"op":"replace","path":"/spec/template/spec/containers/0/args","value":["--cert-dir=/tmp","--secure-port=4443","--kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname","--kubelet-use-node-status-port","--metric-resolution=15s","--kubelet-insecure-tls"]},{"op":"replace","path":"/spec/template/spec/containers/0/ports/0/containerPort","value":4443}]'
 k -n kube-system rollout status deployment/metrics-server --timeout=180s
 bash hack/install/verify-production.sh "$context"
-bash hack/e2e/kind-release-provision.sh "$context" "$platform" "$workspace/ca.crt" "$workspace/token" "$workspace/tenants" release-a release-b release-c
+tenants=(release-a release-b)
+cases=(--cases S1 S2 S3 S5 S6 D1)
+if ! "$smoke"; then
+    tenants+=(release-c)
+    cases=(--lifecycle)
+fi
+bash hack/e2e/kind-release-provision.sh "$context" "$platform" "$workspace/ca.crt" "$workspace/token" "$workspace/tenants" "${tenants[@]}"
 helm --kube-context "$context" --namespace misokube-release-a list --output json > "$artifacts/vcluster-release.json"
-python3 hack/e2e/vcluster-service.py --context "$context" --platform-namespace "$platform" --lifecycle \
+python3 hack/e2e/vcluster-service.py --context "$context" --platform-namespace "$platform" "${cases[@]}" \
     --blue-vcluster release-a --red-vcluster release-b --blue-kubeconfig "$workspace/tenants/release-a.kubeconfig" \
     --red-kubeconfig "$workspace/tenants/release-b.kubeconfig" --artifacts "$artifacts/acceptance"
+if "$smoke"; then
+    # Only the full suite produces the checksums required by the release job.
+    exit 0
+fi
 python3 hack/e2e/vcluster-scale.py --context "$context" --platform-namespace "$platform" --replicas-per-worker 1 \
     --tenant "release-a=$workspace/tenants/release-a.kubeconfig" --tenant "release-b=$workspace/tenants/release-b.kubeconfig" \
     --tenant "release-c=$workspace/tenants/release-c.kubeconfig" --artifacts "$artifacts/traffic"
