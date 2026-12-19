@@ -40,6 +40,12 @@ jobs:
       - name: Check formatting
         if: matrix.module == '.'
         run: make fmt-check
+      - name: Verify the generated Tenant client matches the API
+        if: matrix.module == '.'
+        run: |
+          make generate-code
+          git diff --exit-code -- go.mod go.sum pkg/api pkg/generated
+          test -z "$(git ls-files --others --exclude-standard -- pkg/api pkg/generated)"
       - name: Vet
         run: go vet ./...
       - name: Test

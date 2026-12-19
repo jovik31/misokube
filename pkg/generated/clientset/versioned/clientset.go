@@ -35,12 +35,12 @@ type Interface interface {
 // Clientset contains the clients for groups.
 type Clientset struct {
 	*discovery.DiscoveryClient
-	misokubeV1 *misokubev1.MIsoKubeV1Client
+	mIsoKubeV1 *misokubev1.MIsoKubeV1Client
 }
 
 // MIsoKubeV1 retrieves the MIsoKubeV1Client
 func (c *Clientset) MIsoKubeV1() misokubev1.MIsoKubeV1Interface {
-	return c.misokubeV1
+	return c.mIsoKubeV1
 }
 
 // Discovery retrieves the DiscoveryClient
@@ -87,7 +87,7 @@ func NewForConfigAndClient(c *rest.Config, httpClient *http.Client) (*Clientset,
 
 	var cs Clientset
 	var err error
-	cs.misokubeV1, err = misokubev1.NewForConfigAndClient(&configShallowCopy, httpClient)
+	cs.mIsoKubeV1, err = misokubev1.NewForConfigAndClient(&configShallowCopy, httpClient)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +112,7 @@ func NewForConfigOrDie(c *rest.Config) *Clientset {
 // New creates a new Clientset for the given RESTClient.
 func New(c rest.Interface) *Clientset {
 	var cs Clientset
-	cs.misokubeV1 = misokubev1.New(c)
+	cs.mIsoKubeV1 = misokubev1.New(c)
 
 	cs.DiscoveryClient = discovery.NewDiscoveryClient(c)
 	return &cs
