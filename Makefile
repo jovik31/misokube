@@ -155,6 +155,14 @@ bootstrap-production: ## Apply the platform namespace, Tenant CRD, and default T
 package-helm: ## Package the MisoKube chart under bin/helm
 	@bash hack/install/package-chart.sh bin/helm
 
+.PHONY: render-helm
+render-helm: ## Render the chart offline using the production image and network settings
+	@bash hack/install/production.sh render-helm
+
+.PHONY: install-helm
+install-helm: ## Preflight, bootstrap and install or upgrade MisoKube in PRODUCTION_CONTEXT
+	@bash hack/install/production.sh install-helm "$(PRODUCTION_CONTEXT)"
+
 
 ##@ kind cluster
 

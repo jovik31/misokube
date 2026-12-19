@@ -1,0 +1,7 @@
+Check the MisoKube rollout in {{ .Release.Namespace }} and verify tenant connectivity
+from the matching source checkout with the same explicit host context.
+
+  make verify-production PRODUCTION_CONTEXT=<host-context>
+
+The check needs working node metrics, CoreDNS and two eligible workers.
+Keep the Tenant CRD, default Tenant and credentials under operator management.
