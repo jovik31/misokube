@@ -86,6 +86,7 @@ jobs:
           for script in hack/{proxmox,install,e2e}/*.sh; do bash -n "$script"; done
           python3 -B hack/proxmox/test_lab.py
           python3 -B hack/install/test_public_release.py
+          python3 -B hack/e2e/test_worker_join.py
       - name: Render production configuration and compare the Helm chart
         env:
           MISOKUBE_POD_CIDR: 10.244.0.0/16

@@ -134,7 +134,7 @@ def run():
         (artifacts / 'worker-startup.log').write_text(logs.stdout)
         raise
     finally:
-        docker('rm', '-f', joined)
+        docker('rm', '-f', '-v', joined)
         kube('host', 'delete', f'node/{joined}', '--ignore-not-found', '--wait=false')
         for tenant, namespace in reversed(created):
             kube(tenant, 'delete', 'namespace', namespace, '--ignore-not-found', '--wait=false')
@@ -144,24 +144,42 @@ def run():
                 kube('host', 'patch', 'tenant', tenant, '--type=merge', '-p', json.dumps({'spec': {'zones': len(original)}}))
 
 
-def lifecycle(original, expected, baseline, created, failures):
+def join_worker():
     command = shlex.split(docker('exec', control_plane, 'kubeadm', 'token', 'create', '--ttl=5m', '--print-join-command'))
     token = command[command.index('--token') + 1]
+    log = artifacts / 'kubeadm-join.log'
+
+    def record(result):
+        # TimeoutExpired can carry bytes even when subprocess.run uses text mode.
+        def decode(value):
+            return value.decode(errors='replace') if isinstance(value, bytes) else (value or '')
+        log.write_text((decode(result.stdout) + decode(result.stderr)).replace(token, '[redacted]'))
+
     try:
         proc = subprocess.run(['docker', 'exec', '-i', joined, '/bin/sh', '-es'], text=True, capture_output=True,
                               input=shlex.join(command + ['--node-name', joined]) + '\n', timeout=200)
-        output = (proc.stdout + proc.stderr).replace(token, '[redacted]')
-        (artifacts / 'kubeadm-join.log').write_text(output)
+        record(proc)
         if proc.returncode:
-            raise RuntimeError(f'kubeadm join failed, see {artifacts / "kubeadm-join.log"}')
+            raise RuntimeError(f'kubeadm join failed, see {log}')
+    except subprocess.TimeoutExpired as error:
+        record(error)
+        raise RuntimeError(f'kubeadm join timed out after {error.timeout}s, see {log}') from None
     finally:
         docker('exec', control_plane, 'kubeadm', 'token', 'delete', token.split('.')[0])
+
+    # TLS bootstrap can finish before the kubelet publishes its Node. A
+    # condition wait by name fails immediately when the object is absent.
+    kube('host', 'wait', '--for=create', f'node/{joined}', '--timeout=90s', timeout=95)
     kube('host', 'wait', '--for=condition=Ready', f'node/{joined}', '--timeout=120s', timeout=125)
     kube('host', '-n', review.PLATFORM_NAMESPACE, 'wait', '--for=condition=Ready', 'pod', '-l', 'app=daemon',
          '--field-selector', f'spec.nodeName={joined}', '--timeout=120s', timeout=125)
     review.wait_for('CNI socket', lambda: docker('exec', joined, 'sh', '-ec', 'test -x /opt/cni/bin/tenantcni && test -s /etc/cni/net.d/10-tenantcni.conf && test -S /var/run/misokube/misokube.sock && echo ready'))
     review.wait_for('joined worker policy heartbeat', lambda:
                     host_json('get', 'node', joined)['metadata']['labels'].get('misokube.com/policy-ready') == 'true')
+
+
+def lifecycle(original, expected, baseline, created, failures):
+    join_worker()
     new_node = host_json('get', 'node', joined)
     cidr = new_node['spec']['podCIDR']
     address = next(item['address'] for item in new_node['status']['addresses'] if item['type'] == 'InternalIP')
