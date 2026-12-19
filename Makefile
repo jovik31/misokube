@@ -1,39 +1,54 @@
-# Include makefiles from make/ folder
+# Include shared make fragments.
 include $(wildcard make/*.mk)
 
-# Default target
 .DEFAULT_GOAL := help
 
-#TODO
-#
-#[ ]: Kind - Cluster creation
-#[ ]: Kind - Cluster Deletion
-#[ ]: Kind -Add images to cluster registry
-#[ ]: Kind - Generate custom node images
-#[ ] Versioning - Bump My Version
-#[ ] Versioning - Major
-#[ ] Versioning - Minor
-#[ ] Versioning - Patch
-#[ ] Generation - CRD generation
-#[ ] Generation - RBAC generation
-#[ ] Generation - Code generation
-#[ ] Generation - webhook TLS generation
-#[ ] Manifest - Installation
-#[ ] Manifest - Removal
-#[ ] Development - Linting
-#[ ] Development - Formatting
-#[ ] Development - Testing
-#[ ] Development - Vetting
-#[ ] Development - Run orchestrator
-#[ ] Docker - Build orchestrator, daemon, cni and webhook
-#[ ] Docker- Push orchestrator, daemon, cni and webhook
+## -----------------------------------------------------------------------------
+## Local MisoKube / kind configuration
+## -----------------------------------------------------------------------------
 
+KIND_CLUSTER_NAME ?= misokube-cluster
+KIND_CONTEXT      ?= kind-$(KIND_CLUSTER_NAME)
+KIND_CONFIG       ?= config/cluster/kind_cluster_deployment.yaml
+
+KIND_NODE_IMG        ?= kind-node-nettool:v1.33.1
+KIND_NODE_DOCKERFILE ?= Dockerfile.kindnode
+
+# Local runtime image tags. These must match config/cluster/local_daemon.yaml.
+DAEMON_COMPONENT       ?= daemon
+DAEMON_IMG             ?= localhost/misokube/daemon:dev
+
+ORCHESTRATOR_COMPONENT ?= orchestrator
+ORCHESTRATOR_IMG       ?= localhost/misokube/orchestrator:dev
+
+CNI_COMPONENT          ?= cni
+CNI_IMG                ?= localhost/misokube/cni:dev
+
+# Optional local kind binaries.
+KIND_BUILD_DIR ?= $(LOCALBIN)/kind
+KIND_GOOS      ?= linux
+KIND_GOARCH    ?= amd64
+
+RBAC_ORCHESTRATOR_DIR ?= config/rbac/orchestrator
+RBAC_DAEMON_DIR       ?= config/rbac/daemon
+CRD_DIR               ?= config/crd/bases
+ADMISSION_DIR         ?= config/admission
+
+LOCAL_DEPLOYMENT      ?= config/cluster/local_daemon.yaml
+WEBHOOK_CONFIGURATION ?= misokube-pod-admission
+
+# Local E2E fixtures and test runner.
+E2E_TENANT_A ?= config/examples/tenants/1.yaml
+E2E_TENANT_B ?= config/examples/tenants/2.yaml
+E2E_PODS     ?= config/cluster/pod_examples/total.yaml
+E2E_TEST     ?= hack/e2e/connectivity.sh
+E2E_TIMEOUT  ?= 180s
 
 
 ##@ Help
 
 .PHONY: help
-help:
+help: ## Show available make targets
 	@awk ' \
 		/^##@/ { \
 			section = substr($$0, 5); \
@@ -42,237 +57,283 @@ help:
 		/^[a-zA-Z0-9_-]+:.*? ##/ { \
 			split($$0,a,":"); \
 			target = a[1]; \
-			match($$0, /## (.*)/, m); \
-			desc = m[1]; \
-			printf "  %-15s %s\n", target, desc; \
+			desc = $$0; sub(/^.*## /, "", desc); \
+			printf "  %-30s %s\n", target, desc; \
 		} \
 	' $(MAKEFILE_LIST)
 
 
+##@ eBPF
 
-##@ Code generation
-
-.PHONY: generate-code 
-generate-code: ## Generate api code for the Tenant and Nodestore CRDs
-	export GOFLAGS="-mod=mod"
-	hack/update-codegen.sh
-
-##@ Manifest generation
-
-.PHONY: crd
-crd: controller-gen ## Generate CRDS for the defined types: Tenant and NodeStore
-	$(CONTROLLER_GEN) crd paths="./..." output:crd:artifacts:config=$(CRD_DIR)
-
-.PHONY: rbac-daemon
-rbac-daemon: controller-gen ## Generate RBAC configuration for the daemon component
-	$(CONTROLLER_GEN) rbac:roleName=agent-role paths=./internal/$(DAEMON_COMPONENT) output:rbac:dir=./$(RBAC_ORCHESTRATOR_DIR)
+.PHONY: bpf-generate
+bpf-generate: ## Generate Go bindings for TC eBPF programs
+	$(GO) generate ./pkg/ebpf/loader
 
 
-.PHONY: rbac-orchestrator
-rbac-orchestrator: controller-gen ## Generate RBAC configuration for the orchestrator component
-	$(CONTROLLER_GEN) rbac:roleName=orchestrator-role paths=./internal/$(ORCHESTRATOR_COMPONENT) output:rbac:dir=./$(RBAC_DAEMON_DIR)
+##@ Standard Docker builds
 
-.PHONY: rbac-all
-rbac-all: rbac-daemon rbac-orchestrator ## Generate RBAC for all the components
-
-
-
-##@ Manifest installation
-.PHONY: install
-install: ## Install CRDs, RBAC and webhook configuration onto the cluster - make sure the kubeconfig file is pointing to the correct cluster
-	kubectl apply -f config/crd/bases
-	kubectl apply -f $(RBAC_ORCHESTRATOR_DIR)
-##	kubectl apply -f $(RBAC_DAEMON_DIR)
-
-
-##@ Development
-.PHONY: fmt
-fmt: ## Run go fmt against code
-	go fmt ./...
-
-.PHONY: vet
-vet: ## Run go vet against code
-	go vet ./...
-
-.PHONY: lint
-lint: golangci-lint ## Run golangci-lint against code
-	$(GOLANGCI_LINT) run
-
-.PHONY: webhook-ssl
-webhook-ssl: ## Generate new webhook certificates
-	mkdir -p ${TMPDIR}/k8s-webhook-server/serving-certs
-	openssl req -x509 \
-			-newkey rsa:2048 \
-			-nodes \
-			-keyout ${TMPDIR}/k8s-webhook-server/serving-certs/tls.key \
-			-out ${TMPDIR}/k8s-webhook-server/serving-certs/tls.crt \
-			-days 60
-
-##@ Build
+DOCKERFILE ?= Dockerfile
 
 .PHONY: build-orchestrator
-build-orchestrator: ## Build orchestrator docker image
-	docker build \
-	--build-arg BINARY=$(ORCHESTRATOR_COMPONENT) \
-	-f $(DOCKERFILE) \
-	-t $(ORCHESTRATOR_IMG) .
-
-docker-build-orchestrator: ## Build orchestrator docker image
-	docker build -t setera.com/orchestrator:latest --build-arg CMD_PATH=./cmd/orchestrator/main.go -f Dockerfile .
+build-orchestrator: ## Build orchestrator with the repository Dockerfile
+	$(DOCKER) build \
+		--build-arg BINARY=$(ORCHESTRATOR_COMPONENT) \
+		-f $(DOCKERFILE) \
+		-t $(ORCHESTRATOR_IMG) .
 
 .PHONY: build-daemon
-build-daemon: # Build daemon docker image
-	docker build \
-	--build-arg BINARY=$(DAEMON_COMPONENT) \
-	-f $(DOCKERFILE) \
-	-t $(DAEMON_IMG) .
-
-.PHONY: build-stub-daemon
-build-stub-daemon: ## Build stub-daemon docker image
-	docker build \
-	--build-arg BINARY=$(STUB_DAEMON_COMPONENT) \
-	-f $(DOCKERFILE) \
-	-t $(STUB_DAEMON_IMG) .
+build-daemon: ## Build daemon and eBPF programs inside Docker
+	$(DOCKER) build \
+		--build-arg BINARY=$(DAEMON_COMPONENT) \
+		-f $(DOCKERFILE) \
+		-t $(DAEMON_IMG) .
 
 .PHONY: build-cni
-build-cni: ## Build CNI plugin docker image (for installer DS)
-	docker build \
-	--build-arg BINARY=$(CNI_COMPONENT) \
-	-f $(DOCKERFILE) \
-	-t $(CNI_IMG) .
+build-cni: ## Build CNI installer image with the repository Dockerfile
+	$(DOCKER) build \
+		--build-arg BINARY=$(CNI_COMPONENT) \
+		-f $(DOCKERFILE) \
+		-t $(CNI_IMG) .
+
+##@ Local kind images
+
+# Optional host builds for debugging. Cluster images use the release Dockerfile.
+
+.PHONY: kind-build-daemon-binary
+kind-build-daemon-binary: bpf-generate ## Build the Linux daemon binary for kind
+	@mkdir -p $(KIND_BUILD_DIR)/daemon
+	CGO_ENABLED=0 GOOS=$(KIND_GOOS) GOARCH=$(KIND_GOARCH) \
+		$(GO) build -o $(KIND_BUILD_DIR)/daemon/daemon ./cmd/daemon
+
+.PHONY: kind-build-orchestrator-binary
+kind-build-orchestrator-binary: ## Build the Linux orchestrator binary for kind
+	@mkdir -p $(KIND_BUILD_DIR)/orchestrator
+	CGO_ENABLED=0 GOOS=$(KIND_GOOS) GOARCH=$(KIND_GOARCH) \
+		$(GO) build -o $(KIND_BUILD_DIR)/orchestrator/orchestrator ./cmd/orchestrator
+
+.PHONY: kind-build-cni-binary
+kind-build-cni-binary: ## Build the Linux CNI binary for kind
+	@mkdir -p $(KIND_BUILD_DIR)/cni
+	CGO_ENABLED=0 GOOS=$(KIND_GOOS) GOARCH=$(KIND_GOARCH) \
+		$(GO) build -o $(KIND_BUILD_DIR)/cni/cni ./cmd/cni
+
+.PHONY: kind-build-daemon-image kind-build-orchestrator-image kind-build-cni-image
+kind-build-daemon-image: build-daemon
+kind-build-orchestrator-image: build-orchestrator
+kind-build-cni-image: build-cni
+
+.PHONY: kind-build-images
+kind-build-images: kind-build-daemon-image kind-build-orchestrator-image kind-build-cni-image ## Build all images required by local MisoKube E2E
 
 
-##@ Run
-.PHONY: run-orchestrator
-run-orchestrator:  ## run orchestrator binary from ouside of the cluster
-	go run ./$(CMD_ORCHESTRATOR)/main.go
+##@ Kubernetes deployment
 
-##@ Cluster operations
+.PHONY: install
+install: install-production ## Install MisoKube using PRODUCTION_CONTEXT and pinned images
 
-.PHONY: kind-cluster-dev
-kind-cluster: ## Create kind cluster
-	kind create cluster --name=setera-cluster --config=config/cluster/kind_cluster_deployment.yaml 
+.PHONY: render-production
+render-production: ## Render production manifests from the configured image digests and addresses
+	@bash hack/install/production.sh render
 
-.PHONY: kind-cluster-orch-dev
-kind-cluster-dev: ## Create kind cluster for orchestrator development
-	kind create cluster --name=setera-cluster-orch-dev --config=config/cluster/kind_cluster_orch_dev.yaml 
+.PHONY: install-production
+install-production: ## Apply the configured production manifests to PRODUCTION_CONTEXT
+	@bash hack/install/production.sh apply "$(PRODUCTION_CONTEXT)"
+
+.PHONY: preflight-production
+preflight-production: ## Check the cluster API and Pod CIDRs before installing
+	@bash hack/install/preflight.sh "$(PRODUCTION_CONTEXT)" "$$MISOKUBE_POD_CIDR"
+
+.PHONY: verify-production
+verify-production: ## Exercise admission, DNS, Service and cross-worker Pod traffic
+	@bash hack/install/verify-production.sh "$(PRODUCTION_CONTEXT)"
+
+.PHONY: bootstrap-production
+bootstrap-production: ## Apply the platform namespace, Tenant CRD, and default Tenant
+	@bash hack/install/production.sh bootstrap "$(PRODUCTION_CONTEXT)"
+
+.PHONY: package-helm
+package-helm: ## Package the MisoKube chart under bin/helm
+	@bash hack/install/package-chart.sh bin/helm
+
+
+##@ kind cluster
+
+.PHONY: kind-node-image
+kind-node-image: ## Build the custom kind node image with networking/eBPF tools
+	$(DOCKER) build \
+		-f $(KIND_NODE_DOCKERFILE) \
+		-t $(KIND_NODE_IMG) .
+
+.PHONY: kind-cluster
+kind-cluster: kind-node-image ## Create the main MisoKube kind cluster if it does not already exist
+	@if kind get clusters | grep -qx '$(KIND_CLUSTER_NAME)'; then \
+		echo "kind cluster $(KIND_CLUSTER_NAME) already exists"; \
+	else \
+		kind create cluster \
+			--name $(KIND_CLUSTER_NAME) \
+			--config $(KIND_CONFIG); \
+	fi
+
+.PHONY: kind-cluster-check
+kind-cluster-check: ## Fail if the main MisoKube kind cluster does not exist
+	@kind get clusters | grep -qx '$(KIND_CLUSTER_NAME)' || { \
+		echo "kind cluster $(KIND_CLUSTER_NAME) does not exist"; \
+		echo "run: make kind-cluster"; \
+		exit 1; \
+	}
+
+KIND_REGISTRY_PORT ?= 5005
+
+.PHONY: kind-release-registry
+kind-release-registry: kind-cluster-check ## Attach the local Docker registry to the selected kind cluster
+	@bash hack/e2e/kind-release-registry.sh "$(KIND_CLUSTER_NAME)" "$(KIND_REGISTRY_PORT)"
 
 .PHONY: kind-cluster-delete
-kind-cluster-delete: ## Delete kind cluster
-	kind delete cluster --name=setera-cluster-orch-dev
+kind-cluster-delete: ## Delete the main MisoKube kind cluster
+	kind delete cluster --name $(KIND_CLUSTER_NAME)
 
-.PHONY: kind-cluster-load-images
-kind-cluster-load-images: ## Load images into the kind cluster
-	kind load docker-image $(REGISTRY_REMOTE)/$(ORCHESTRATOR_COMPONENT):
-
-.PHONY: kind-cluster-load-daemon-image
-kind-cluster-load-daemon-image: ## Load daemon image into the kind cluster
-	kind load docker-image $(DAEMON_IMG) --name=setera-cluster-orch-dev
-
-.PHONY: kind-cluster-load-stub
-kind-cluster-load-stub: ## Load stub-daemon image into the kind cluster
-	kind load docker-image $(STUB_DAEMON_IMG) --name=setera-cluster-orch-dev
-	kind load docker-image $(CNI_IMG) --name=setera-cluster-orch-dev
-
-.PHONY: kind-cluster-load-orchestrator-image
-kind-cluster-load-orchestrator-image: ## Load orchestrator image into the kind cluster
-	kind load docker-image $(ORCHESTRATOR_IMG) --name=setera-cluster-orch-dev
-
-.PHONY: create-node-image
-create-node-image: ## Create custom kind node image
+.PHONY: kind-cluster-reset
+kind-cluster-reset: ## Recreate the main MisoKube kind cluster
+	-$(MAKE) kind-cluster-delete
+	$(MAKE) kind-cluster
 
 
-##@ Installation
+##@ Load images into kind
 
-.PHONY: daemon
-daemon: generate-code crd install build-daemon kind-cluster-load-daemon-image ## Install the daemon component
-	kubectl delete -f config/cluster/local_daemon.yaml
-	kubectl apply -f config/cluster/local_daemon.yaml
+.PHONY: kind-load-daemon-image
+kind-load-daemon-image: kind-cluster-check kind-build-daemon-image ## Build and load daemon image into every kind node
+	kind load docker-image $(DAEMON_IMG) --name $(KIND_CLUSTER_NAME)
 
-.PHONY: orchestrator
-orchestrator: build-orchestrator kind-cluster-load-orchestrator-image ## Deploy orchestrator using local_daemon.yaml (combined manifest)
-	kubectl apply -f config/cluster/local_daemon.yaml
+.PHONY: kind-load-orchestrator-image
+kind-load-orchestrator-image: kind-cluster-check kind-build-orchestrator-image ## Build and load orchestrator image into every kind node
+	kind load docker-image $(ORCHESTRATOR_IMG) --name $(KIND_CLUSTER_NAME)
 
+.PHONY: kind-load-cni-image
+kind-load-cni-image: kind-cluster-check kind-build-cni-image ## Build and load CNI installer image into every kind node
+	kind load docker-image $(CNI_IMG) --name $(KIND_CLUSTER_NAME)
 
-
-## Docker variables
-
-REGISTRY_REMOTE ?= remote.example.com ## Local Docker registry
-REGISTRY_LOCAL ?= local.example.com ## Remote Docker registry
-DOCKERFILE ?= Dockerfile
-
-## Versioning variables
-DAEMON_IMG ?= setera-$(DAEMON_COMPONENT):$(DAEMON_VERSION)
-DAEMON_VERSION ?= v0.1.0
-
-ORCHESTRATOR_IMG ?= setera-$(ORCHESTRATOR_COMPONENT):$(ORCHESTRATOR_VERSION)
-ORCHESTRATOR_VERSION ?= v0.1.0
-DOCKERFILE ?= Dockerfile
-
-STUB_DAEMON_COMPONENT ?= stub-daemon
-STUB_DAEMON_VERSION ?= dev
-STUB_DAEMON_IMG ?= daemon-uds-stub:$(STUB_DAEMON_VERSION)
-
-CNI_COMPONENT ?= cni
-CNI_VERSION ?= dev
-CNI_IMG ?= cni-uds-stub:$(CNI_VERSION)
-
-#CMD variables
-CMD_ORCHESTRATOR ?= cmd/orchestrator/
-CMD_DAEMON ?=cmd/daemon/
-
-#Component variables
-ORCHESTRATOR_COMPONENT ?= orchestrator
-DAEMON_COMPONENT ?=daemon
-
-##Output directories
-
-RBAC_ORCHESTRATOR_DIR = config/rbac/orchestrator
-RBAC_DAEMON_DIR = config/rbac/daemon
-CRD_DIR ?= config/crd/bases
+.PHONY: kind-load-images
+kind-load-images: kind-load-daemon-image kind-load-orchestrator-image kind-load-cni-image ## Build and load all local E2E images into every kind node
 
 
-##@ Dependencies
+##@ Local kind deployment
 
-## Location to install dependencies to
-LOCALBIN ?= $(shell pwd)/bin
-$(LOCALBIN):
-	mkdir -p $(LOCALBIN)
+.PHONY: kind-install-manifests
+kind-install-manifests: manifests kind-cluster-check ## Install MisoKube CRDs, RBAC and admission policy into the kind cluster
+	kubectl --context $(KIND_CONTEXT) apply -f $(CRD_DIR)
+	kubectl --context $(KIND_CONTEXT) apply -f $(RBAC_DAEMON_DIR)
+	kubectl --context $(KIND_CONTEXT) apply -f $(RBAC_ORCHESTRATOR_DIR)
+	kubectl --context $(KIND_CONTEXT) apply -f $(ADMISSION_DIR)
 
-## Tool Binaries
-CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
-ENVTEST ?= $(LOCALBIN)/setup-envtest
+.PHONY: kind-webhook-tls
+kind-webhook-tls: kind-cluster-check ## Issue the disposable kind cluster webhook certificate
+	bash hack/e2e/kind-webhook-tls.sh "$(KIND_CONTEXT)"
 
-##SSL DIR
-TMPDIR = ./
+.PHONY: kind-apply
+kind-apply: kind-install-manifests kind-webhook-tls ## Apply daemon + orchestrator local E2E manifest
+	bash hack/e2e/kind-storage-api.sh "$(KIND_CONTEXT)"
+	kubectl --context $(KIND_CONTEXT) apply -f $(LOCAL_DEPLOYMENT)
 
-## Tool Versions
-CONTROLLER_TOOLS_VERSION ?= v0.16.4
-ENVTEST_VERSION ?= release-0.19
+.PHONY: kind-rollout
+kind-rollout: kind-cluster-check ## Restart daemon/orchestrator so newly loaded local images are used
+	kubectl --context $(KIND_CONTEXT) rollout restart daemonset/daemon
+	kubectl --context $(KIND_CONTEXT) rollout restart deployment/orchestrator
+	kubectl --context $(KIND_CONTEXT) rollout status daemonset/daemon --timeout=180s
+	kubectl --context $(KIND_CONTEXT) rollout status deployment/orchestrator --timeout=180s
 
-.PHONY: controller-gen
-controller-gen: $(CONTROLLER_GEN) ## Download controller-gen locally if necessary.
-$(CONTROLLER_GEN): $(LOCALBIN)	
-	$(call go-install-tool,$(CONTROLLER_GEN),sigs.k8s.io/controller-tools/cmd/controller-gen,$(CONTROLLER_TOOLS_VERSION))
+.PHONY: kind-deploy
+kind-deploy: ## Build/load images and deploy daemon + orchestrator to the existing kind cluster
+	$(MAKE) kind-load-images
+	$(MAKE) kind-apply
+	$(MAKE) kind-rollout
 
-.PHONY: envtest
-envtest: $(ENVTEST) ## Download setup-envtest locally if necessary.
-$(ENVTEST): $(LOCALBIN)
-	$(call go-install-tool,$(ENVTEST),sigs.k8s.io/controller-runtime/tools/setup-envtest,$(ENVTEST_VERSION))
+.PHONY: kind-e2e
+kind-e2e: ## Create cluster if needed, build/load images, and deploy complete local MisoKube E2E
+	$(MAKE) kind-cluster
+	$(MAKE) kind-deploy
+
+.PHONY: kind-e2e-fixtures
+kind-e2e-fixtures: kind-cluster-check ## Deploy E2E tenants and Pods, then wait until they are ready
+	kubectl --context $(KIND_CONTEXT) apply -f $(E2E_TENANT_A)
+	kubectl --context $(KIND_CONTEXT) apply -f $(E2E_TENANT_B)
+	kubectl --context $(KIND_CONTEXT) wait \
+		--for=condition=Assigned tenant/tenant-a \
+		--timeout=$(E2E_TIMEOUT)
+	kubectl --context $(KIND_CONTEXT) wait \
+		--for=condition=Assigned tenant/tenant-b \
+		--timeout=$(E2E_TIMEOUT)
+	kubectl --context $(KIND_CONTEXT) apply -f $(E2E_PODS)
+	kubectl --context $(KIND_CONTEXT) wait \
+		--for=condition=Ready pod \
+		-l misokube.com/tenant=tenant-a \
+		--timeout=$(E2E_TIMEOUT)
+	kubectl --context $(KIND_CONTEXT) wait \
+		--for=condition=Ready pod \
+		-l misokube.com/tenant=tenant-b \
+		--timeout=$(E2E_TIMEOUT)
+
+.PHONY: kind-connectivity-test
+kind-connectivity-test: kind-cluster-check ## Run connectivity tests against the current E2E Pods
+	KIND_CONTEXT=$(KIND_CONTEXT) bash $(E2E_TEST)
+
+.PHONY: kind-service-policy-test
+kind-service-policy-test: kind-cluster-check ## Test tenant-aware IPv4 Services and shared DNS
+	python3 hack/e2e/service-policy.py --context $(KIND_CONTEXT)
+
+.PHONY: kind-service-revocation-test
+kind-service-revocation-test: kind-cluster-check ## Test delayed Service replies after tenant grant withdrawal
+	python3 hack/e2e/service-policy.py --context $(KIND_CONTEXT) --reply-revocation
+
+.PHONY: kind-service-vip-reuse-test
+kind-service-vip-reuse-test: kind-cluster-check ## Test tenant and flow isolation when a Service ClusterIP is reused
+	python3 hack/e2e/service-policy.py --context $(KIND_CONTEXT) --vip-reuse
+
+.PHONY: kind-vcluster-service-test
+kind-vcluster-service-test: kind-cluster-check ## Run the vCluster Service acceptance suite on two provisioned tenants
+	PYTHONDONTWRITEBYTECODE=1 python3 hack/e2e/vcluster-service.py --context "$(KIND_CONTEXT)" \
+		--blue-vcluster "$(BLUE_VCLUSTER)" --blue-kubeconfig "$(BLUE_KUBECONFIG)" \
+		--red-vcluster "$(RED_VCLUSTER)" --red-kubeconfig "$(RED_KUBECONFIG)" $(VCLUSTER_TEST_FLAGS)
+
+.PHONY: kind-vcluster-scale-test
+kind-vcluster-scale-test: kind-cluster-check ## Run Service traffic and churn across three workers and multiple vClusters
+	PYTHONDONTWRITEBYTECODE=1 python3 hack/e2e/vcluster-scale.py --context "$(KIND_CONTEXT)" $(VCLUSTER_SCALE_FLAGS)
+
+.PHONY: kind-e2e-test
+kind-e2e-test: ## Recreate kind, deploy MisoKube, and run the legacy connectivity suite
+	-$(MAKE) kind-cluster-delete
+	$(MAKE) kind-e2e
+	$(MAKE) kind-e2e-fixtures
+	$(MAKE) kind-connectivity-test
+
+.PHONY: kind-redeploy
+kind-redeploy: ## Rebuild local images, reload them into kind, and restart MisoKube
+	$(MAKE) kind-deploy
+
+.PHONY: kind-undeploy
+kind-undeploy: kind-cluster-check ## Remove daemon + orchestrator local E2E runtime objects
+	-kubectl --context $(KIND_CONTEXT) delete -f $(LOCAL_DEPLOYMENT)
+	-kubectl --context $(KIND_CONTEXT) delete mutatingwebhookconfiguration $(WEBHOOK_CONFIGURATION)
+
+.PHONY: kind-status
+kind-status: kind-cluster-check ## Show local MisoKube E2E status
+	kubectl --context $(KIND_CONTEXT) get nodes
+	kubectl --context $(KIND_CONTEXT) get daemonset daemon
+	kubectl --context $(KIND_CONTEXT) get deployment orchestrator
+	kubectl --context $(KIND_CONTEXT) get service misokube-webhook
+	kubectl --context $(KIND_CONTEXT) get mutatingwebhookconfiguration $(WEBHOOK_CONFIGURATION)
+	kubectl --context $(KIND_CONTEXT) get pods -o wide
+
+.PHONY: kind-logs-daemon
+kind-logs-daemon: kind-cluster-check ## Show daemon logs from all kind nodes
+	kubectl --context $(KIND_CONTEXT) logs -l app=daemon --prefix --tail=200
+
+.PHONY: kind-logs-orchestrator
+kind-logs-orchestrator: kind-cluster-check ## Show orchestrator logs
+	kubectl --context $(KIND_CONTEXT) logs deployment/orchestrator --tail=200
 
 
-# go-install-tool will 'go install' any package with custom target and name of binary, if it doesn't exist.
-# $1 - target path with name of the binary
-# $2 - package url wich can be installed
-# $3 - specific version of the package
-define go-install-tool
-@[ -f "$(1)-$(3)" ] || { \
-set -e; \
-package=$(2)@$(3) ;\
-echo "Downloading $${package}" ;\
-rm -f $(1) || true ;\
-GOBIN=$(LOCALBIN) go install $${package} ;\
-mv $(1) $(1)-$(3) ;\
-} ;\
-ln -sf $(1)-$(3) $(1)
-endef
+##@ Local development
+
+.PHONY: run-orchestrator
+run-orchestrator: ## Run orchestrator outside the cluster
+	$(GO) run ./cmd/orchestrator

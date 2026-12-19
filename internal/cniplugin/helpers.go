@@ -5,33 +5,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"net"
-	"regexp"
+	"fmt"
+	"strings"
 
-	"github/setera/pkg/wire"
-
-	"github.com/containernetworking/cni/pkg/skel"
+	"github/misokube/pkg/wire"
 )
-
-func checkReadiness(opt Options) error {
-	d := net.Dialer{Timeout: opt.Timeout}
-	c, err := d.Dial("unix", opt.SocketPath)
-	if err != nil {
-		return err
-	}
-	_ = c.Close()
-	return nil
-}
-
-func validateArgs(a *skel.CmdArgs) error {
-	if a.ContainerID == "" || a.Netns == "" || a.IfName == "" {
-		return errors.New("missing CNI env (containerID/netns/ifName)")
-	}
-	if len(a.Netns) > 512 {
-		return errors.New("netns path too long")
-	}
-	return nil
-}
 
 func detectCNIVersion(stdin []byte) string {
 	type c struct {
@@ -44,34 +22,31 @@ func detectCNIVersion(stdin []byte) string {
 	return "1.1.0"
 }
 
-func nonEmpty(s, def string) string {
-	if s == "" {
-		return def
+// parsePodIdentity matches whole CNI_ARGS keys. The runtime may include
+// unrelated arguments alongside the Kubernetes identifiers.
+func parsePodIdentity(raw string, req *wire.Request) error {
+	for field := range strings.SplitSeq(raw, ";") {
+		key, value, ok := strings.Cut(field, "=")
+		var dest *string
+		switch key {
+		case "K8S_POD_NAME":
+			dest = &req.PodName
+		case "K8S_POD_NAMESPACE":
+			dest = &req.PodNamespace
+		case "K8S_POD_UID":
+			dest = &req.PodUID
+		default:
+			continue
+		}
+		if !ok || value == "" || *dest != "" {
+			return fmt.Errorf("empty or duplicate CNI argument %s", key)
+		}
+		*dest = value
 	}
-	return s
-}
-
-// Check errors with regex
-func get_pod_name_regex(arg string) string {
-
-	var re = regexp.MustCompile(`(-?)K8S_POD_NAME=(.+?)(;|$)`)
-	mf := re.FindStringSubmatch(arg)
-	return mf[2]
-
-}
-
-func get_pod_namespace_regex(arg string) string {
-
-	var re = regexp.MustCompile(`(-?)K8S_POD_NAMESPACE=(.+?)(;|$)`)
-	mf := re.FindStringSubmatch(arg)
-	return mf[2]
-}
-
-func get_pod_uid_regex(arg string) string {
-
-	var re = regexp.MustCompile(`(-?)K8S_POD_UID=(.+?)(;|$)`)
-	mf := re.FindStringSubmatch(arg)
-	return mf[2]
+	if req.PodName == "" || req.PodNamespace == "" || req.PodUID == "" {
+		return errors.New("CNI ADD requires Kubernetes Pod name, namespace and UID")
+	}
+	return nil
 }
 
 // computeIdemKey returns a stable idempotency key for a CNI operation.

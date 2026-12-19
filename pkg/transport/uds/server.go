@@ -1,21 +1,45 @@
 package uds
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
-	"github/setera/pkg/wire"
+	"github/misokube/pkg/wire"
 )
 
 // Listen binds a unix socket path (creating parent dir) with hardened perms.
 func Listen(socketPath string) (net.Listener, error) {
-	_ = os.Remove(socketPath)
 	dir := filepath.Dir(socketPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := validateDirectory(dir, uint32(os.Geteuid())); err != nil {
+		return nil, err
+	}
+	// Recover a stale socket after an unclean shutdown. Never unlink a
+	// regular file, symlink, or the socket of a running agent.
+	if _, err := os.Lstat(socketPath); err == nil {
+		if err := validateProcessSocket(socketPath); err != nil {
+			return nil, err
+		}
+		conn, err := net.DialTimeout("unix", socketPath, time.Second)
+		if err == nil {
+			conn.Close()
+			return nil, fmt.Errorf("socket %q already in use", socketPath)
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			return nil, err
+		}
+		if err := os.Remove(socketPath); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	ln, err := net.Listen("unix", socketPath)
@@ -24,7 +48,10 @@ func Listen(socketPath string) (net.Listener, error) {
 	}
 	// Ensure the socket file has restricted permissions. net.Listen("unix", ...) creates
 	// the filesystem node immediately, so chmod the actual socket path (not fd 0).
-	_ = os.Chmod(socketPath, 0o600)
+	if err := os.Chmod(socketPath, 0o600); err != nil {
+		ln.Close()
+		return nil, err
+	}
 	return ln, nil
 }
 
@@ -76,21 +103,4 @@ func WriteResponse(conn net.Conn, cmd wire.Cmd, flags wire.Flags, resp *wire.Res
 	}
 	_, err = conn.Write(body)
 	return err
-}
-
-// ServeLoop is a tiny accept loop. Hand each conn to handler in its own goroutine.
-func ServeLoop(ln net.Listener, handler func(net.Conn)) error {
-	for {
-		c, err := ln.Accept()
-		if err != nil {
-			// transient errors: keep going
-			if ne, ok := err.(net.Error); ok && ne.Temporary() {
-				time.Sleep(50 * time.Millisecond)
-				continue
-			}
-			return err
-		}
-		_ = c.SetDeadline(time.Now().Add(60 * time.Second))
-		go handler(c)
-	}
 }

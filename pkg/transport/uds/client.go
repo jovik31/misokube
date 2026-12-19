@@ -6,7 +6,7 @@ import (
 	"net"
 	"time"
 
-	"github/setera/pkg/wire"
+	"github/misokube/pkg/wire"
 )
 
 // Client performs a single request/response over a Unix domain socket.
@@ -14,11 +14,15 @@ type Client struct {
 	Codec wire.Codec // JSON today; Protobuf later
 }
 
-func NewClientJSON() *Client { return &Client{Codec: wire.JSONCodec{}} }
+func NewClientJSON() *Client   { return &Client{Codec: wire.JSONCodec{}} }
 func NewClientBinary() *Client { return &Client{Codec: wire.BinaryCodec{}} }
 
 func (c *Client) Call(sock string, deadline time.Duration, req *wire.Request, out *wire.Response) error {
-	// Dial
+	// The production agent and CNI both run as root. A non-root client can
+	// only use its own socket and directory, for example in a local test.
+	if err := validateProcessSocket(sock); err != nil {
+		return fmt.Errorf("verify daemon socket: %w", err)
+	}
 	d := net.Dialer{Timeout: 3 * time.Second}
 	conn, err := d.Dial("unix", sock)
 	if err != nil {

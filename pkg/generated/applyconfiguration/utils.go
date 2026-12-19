@@ -18,43 +18,31 @@ limitations under the License.
 package applyconfiguration
 
 import (
-	v1 "github/setera/pkg/api/setera.com/v1"
-	internal "github/setera/pkg/generated/applyconfiguration/internal"
-	seteracomv1 "github/setera/pkg/generated/applyconfiguration/setera.com/v1"
+	v1 "github/misokube/pkg/api/misokube.com/v1"
+	internal "github/misokube/pkg/generated/applyconfiguration/internal"
+	misokubecomv1 "github/misokube/pkg/generated/applyconfiguration/misokube.com/v1"
 
 	runtime "k8s.io/apimachinery/pkg/runtime"
 	schema "k8s.io/apimachinery/pkg/runtime/schema"
-	testing "k8s.io/client-go/testing"
+	managedfields "k8s.io/apimachinery/pkg/util/managedfields"
 )
 
 // ForKind returns an apply configuration type for the given GroupVersionKind, or nil if no
 // apply configuration type exists for the given GroupVersionKind.
 func ForKind(kind schema.GroupVersionKind) interface{} {
 	switch kind {
-	// Group=setera.com, Version=v1
-	case v1.SchemeGroupVersion.WithKind("NodeInfo"):
-		return &seteracomv1.NodeInfoApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("NodeStore"):
-		return &seteracomv1.NodeStoreApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("NodeStoreSpec"):
-		return &seteracomv1.NodeStoreSpecApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("NodeStoreStatus"):
-		return &seteracomv1.NodeStoreStatusApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("Pod_Info"):
-		return &seteracomv1.Pod_InfoApplyConfiguration{}
+	// Group=misokube.com, Version=v1
 	case v1.SchemeGroupVersion.WithKind("Tenant"):
-		return &seteracomv1.TenantApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("TenantInfra"):
-		return &seteracomv1.TenantInfraApplyConfiguration{}
+		return &misokubecomv1.TenantApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("TenantSpec"):
-		return &seteracomv1.TenantSpecApplyConfiguration{}
+		return &misokubecomv1.TenantSpecApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("TenantStatus"):
-		return &seteracomv1.TenantStatusApplyConfiguration{}
+		return &misokubecomv1.TenantStatusApplyConfiguration{}
 
 	}
 	return nil
 }
 
-func NewTypeConverter(scheme *runtime.Scheme) *testing.TypeConverter {
-	return &testing.TypeConverter{Scheme: scheme, TypeResolver: internal.Parser()}
+func NewTypeConverter(scheme *runtime.Scheme) managedfields.TypeConverter {
+	return managedfields.NewSchemeTypeConverter(scheme, internal.Parser())
 }

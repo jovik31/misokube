@@ -1,199 +1,29 @@
+# Local MisoKube end-to-end deployment.
+#
+# Use make kind-deploy on a disposable kind cluster without a default CNI.
+# It loads the local images and prepares the CRD, RBAC, TLS and admission
+# policies before installing the CNI, daemon, orchestrator and webhook Service.
+# For other clusters follow docs/production-install.md.
+
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: daemon-service-account
   namespace: default
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  creationTimestamp: null
-  name: daemon-cluster-role
-rules:
-- apiGroups:
-  - setera.com
-  resources:
-  - tenants
-  - nodestores
-  - tenants/status
-  - nodestores/status
-  verbs:
-  - list
-  - watch
-  - create
-  - get
-  - patch
-  - update
-- apiGroups:
-  - apiextensions.k8s.io
-  resources:
-  - customresourcedefinitions
-  verbs:
-  - list
-  - watch
-  - create
-  - get
-  - patch
-  - update
-  - delete
-- apiGroups:
-  - ""
-  resources:
-  - nodes
-  - namespaces
-  - pods
-  - configmaps
-  - events
-  verbs:
-  - create
-  - list
-  - watch
-  - get
-  - patch
-  - update
-  - delete
+
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  creationTimestamp: null
-  name: daemon-cluster-role-binding
+  name: daemon-role-binding
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: daemon-cluster-role
+  name: daemon-role
 subjects:
-- kind: ServiceAccount
-  name: daemon-service-account
-  namespace: default
----
-kind: ConfigMap
-apiVersion: v1
-metadata:
-  name: tenantcni-config
-  namespace: default
-  labels:
-    tier: node
-    app: tenantcni
-data:
-  cni-conf.json: |
-   {
-      "cniVersion": "0.4.0",
-      "name": "tenantcni",
-      "type": "tenantcni"
-    }
-  net-conf.json: |
-    {
-      "PodCIDR": "10.244.0.0/24",
-      "Backend": {
-        "Type": "vxlan"
-      }
-    }
----
-apiVersion: apps/v1
-kind: DaemonSet
-metadata:
-  creationTimestamp: null
-  labels:
-    tier: node
-    app: daemon
-  name: daemon
-spec:
-  selector:
-    matchLabels:
-      app: daemon
-  template:
-    metadata:
-      creationTimestamp: null
-      labels:
-        app: daemon
-    spec:
-      affinity:
-        nodeAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            nodeSelectorTerms:
-            - matchExpressions:
-              - key: kubernetes.io/os
-                operator: In
-                values:
-                - linux
-      hostNetwork: true
-      priorityClassName: system-node-critical
-      tolerations:
-      - operator: Exists
-        effect: NoSchedule
-      serviceAccountName: daemon-service-account
-      initContainers:
-      - name: install-cni-plugin
-        image: jovik31/tenantcni:latest
-        command: 
-        - cp
-        args:
-        - -f
-        - /tenantcni
-        - /opt/cni/bin/tenantcni
-        volumeMounts:
-        - name: cni-plugin
-          mountPath: /opt/cni/bin
-      - name: install-cni
-        image: jovik31/tenantcni:latest
-        command: 
-        - cp
-        args:
-        - -f
-        - /etc/tenantcni/cni-conf.json
-        - /etc/cni/net.d/10-tenantcni.conf
-        volumeMounts:
-        - name: cni
-          mountPath: /etc/cni/net.d
-        - name: tenantcni
-          mountPath: /etc/tenantcni/
-      containers:
-      - image: setera-daemon:v0.1.0
-        name: daemon
-        command:
-        - /daemon
-        env:
-        - name: NODE_NAME
-          valueFrom:
-            fieldRef:
-              fieldPath: spec.nodeName
-        - name: MY_POD_NAME
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.name
-        - name: MY_POD_NAMESPACE
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.namespace 
-        - name: NODE_IP
-          valueFrom:
-            fieldRef:
-              fieldPath: status.hostIP
-        securityContext:
-          privileged: false
-          capabilities:
-            add: ["NET_ADMIN", "NET_RAW"]
-        volumeMounts:
-        - name: tenantcni-cfg
-          mountPath: /etc/tenantcni
-          readOnly: true
-      volumes:
-        - name: var-lib-cni-tenantcni
-          hostPath:
-            path: /var/lib/cni/tenantcni
-        - name: cni-plugin
-          hostPath:
-            path: /opt/cni/bin
-        - name: cni
-          hostPath:
-            path: /etc/cni/net.d
-        - name: tenantcni
-          configMap:
-            name: tenantcni-config
-        - name: tenantcni-cfg
-          configMap:
-            name: tenantcni-config      
+  - kind: ServiceAccount
+    name: daemon-service-account
+    namespace: default
 
 ---
 apiVersion: v1
@@ -201,46 +31,289 @@ kind: ServiceAccount
 metadata:
   name: orchestrator-service-account
   namespace: default
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: orchestrator-cluster-role
-rules:
-- apiGroups:
-  - setera.com
-  resources:
-  - tenants
-  - nodestores
-  - tenants/status
-  - nodestores/status
-  verbs:
-  - list
-  - watch
-  - get
-  - patch
-  - update
-- apiGroups:
-  - ""
-  resources:
-  - events
-  verbs:
-  - create
-  - patch
-  - update
+
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: orchestrator-cluster-role-binding
+  name: orchestrator-role-binding
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: orchestrator-cluster-role
+  name: orchestrator-role
 subjects:
-- kind: ServiceAccount
-  name: orchestrator-service-account
+  - kind: ServiceAccount
+    name: orchestrator-service-account
+    namespace: default
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: misokube-orchestrator-election
   namespace: default
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["misokube-orchestrator"]
+    verbs: ["get", "update"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create", "list"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: misokube-policy-heartbeats
+  namespace: default
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: misokube-policy-heartbeats
+  namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: misokube-policy-heartbeats
+subjects:
+  - kind: ServiceAccount
+    name: daemon-service-account
+    namespace: default
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: misokube-orchestrator-election
+  namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: misokube-orchestrator-election
+subjects:
+  - kind: ServiceAccount
+    name: orchestrator-service-account
+    namespace: default
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: misokube-cni-config
+  namespace: default
+data:
+  10-tenantcni.conf: |
+    {
+      "cniVersion": "0.4.0",
+      "name": "tenantcni",
+      "type": "tenantcni"
+    }
+
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: daemon
+  namespace: default
+  labels:
+    app: daemon
+    tier: node
+spec:
+  selector:
+    matchLabels:
+      app: daemon
+
+  updateStrategy:
+    type: RollingUpdate
+
+  template:
+    metadata:
+      labels:
+        app: daemon
+        tier: node
+
+    spec:
+      serviceAccountName: daemon-service-account
+
+      # The daemon changes the node network namespace.
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+
+      priorityClassName: system-node-critical
+      terminationGracePeriodSeconds: 10
+
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/os
+                    operator: In
+                    values:
+                      - linux
+
+      # Run on control-plane nodes and worker nodes.
+      tolerations:
+        - operator: Exists
+          effect: NoSchedule
+
+      initContainers:
+        - name: install-cni-plugin
+          image: localhost/misokube/cni:dev
+          imagePullPolicy: IfNotPresent
+
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              test "$(uname -m)" = x86_64 || { echo "MisoKube requires Linux amd64" >&2; exit 1; }
+              test -r /host/btf/vmlinux || { echo "Host kernel BTF is missing" >&2; exit 1; }
+              for file in /host/etc/cni/net.d/*; do
+                [ -e "$file" ] || [ -L "$file" ] || continue
+                case "$file" in
+                  /host/etc/cni/net.d/10-tenantcni.conf)
+                    if [ -f "$file" ] && [ ! -L "$file" ] && cmp -s /config/10-tenantcni.conf "$file"; then
+                      continue
+                    fi
+                    ;;
+                  *.conf|*.conflist|*.json) ;;
+                  *) continue ;;
+                esac
+                echo "Remove or migrate competing CNI configuration $file before installing MisoKube" >&2
+                exit 1
+              done
+              binary=$(mktemp /host/opt/cni/bin/.tenantcni.XXXXXX)
+              cni_config=$(mktemp /host/etc/cni/net.d/.tenantcni.XXXXXX)
+              trap 'rm -f -- "$binary" "$cni_config"' EXIT
+              cp /cni "$binary"
+              chmod 0755 "$binary"
+              cp /config/10-tenantcni.conf "$cni_config"
+              chmod 0644 "$cni_config"
+              mv -fT "$binary" /host/opt/cni/bin/tenantcni
+              mv -fT "$cni_config" /host/etc/cni/net.d/10-tenantcni.conf
+
+          volumeMounts:
+            - name: cni-bin
+              mountPath: /host/opt/cni/bin
+
+            - name: cni-net-dir
+              mountPath: /host/etc/cni/net.d
+
+            - name: cni-config
+              mountPath: /config
+              readOnly: true
+
+            - name: kernel-btf
+              mountPath: /host/btf
+              readOnly: true
+
+      containers:
+        - name: daemon
+          image: localhost/misokube/daemon:dev
+          imagePullPolicy: IfNotPresent
+
+          command:
+            - /daemon
+
+          readinessProbe:
+            exec:
+              command: ["/daemon", "--check-ready"]
+            periodSeconds: 5
+
+          env:
+            - name: CLUSTER_POD_CIDR
+              value: "10.244.0.0/16"
+
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+
+          securityContext:
+            privileged: true
+
+          volumeMounts:
+            - name: bpffs
+              mountPath: /sys/fs/bpf
+              mountPropagation: Bidirectional
+
+            - name: misokube-run
+              mountPath: /var/run/misokube
+
+            - name: ipam-state
+              mountPath: /var/lib/cni/tenantcni/ipam
+
+            - name: host-netns
+              mountPath: /var/run/netns
+              mountPropagation: HostToContainer
+
+      volumes:
+        - name: cni-bin
+          hostPath:
+            path: /opt/cni/bin
+            type: Directory
+
+        - name: cni-net-dir
+          hostPath:
+            path: /etc/cni/net.d
+            type: DirectoryOrCreate
+
+        - name: cni-config
+          configMap:
+            name: misokube-cni-config
+
+        - name: misokube-run
+          hostPath:
+            path: /var/run/misokube
+            type: DirectoryOrCreate
+
+        - name: ipam-state
+          hostPath:
+            path: /var/lib/cni/tenantcni/ipam
+            type: DirectoryOrCreate
+
+        - name: bpffs
+          hostPath:
+            path: /sys/fs/bpf
+            type: Directory
+
+        - name: kernel-btf
+          hostPath:
+            path: /sys/kernel/btf
+            type: Directory
+
+        - name: host-netns
+          hostPath:
+            path: /var/run/netns
+            type: DirectoryOrCreate
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: misokube-webhook
+  namespace: default
+spec:
+  selector:
+    app: orchestrator
+
+  ports:
+    - name: https
+      port: 443
+      targetPort: 8443
+      protocol: TCP
+
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -249,20 +322,83 @@ metadata:
   namespace: default
   labels:
     app: orchestrator
+
 spec:
-  replicas: 1
+  replicas: 2
+  minReadySeconds: 5
+
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+
   selector:
     matchLabels:
       app: orchestrator
+
   template:
     metadata:
       labels:
         app: orchestrator
+
     spec:
       serviceAccountName: orchestrator-service-account
+
+      # The admission webhook must be reachable before tenant Pod
+      # networking is available. Do not depend on the MisoKube CNI.
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+
+      tolerations:
+        - key: misokube.com/policy-unavailable
+          operator: Exists
+          effect: NoSchedule
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: orchestrator
+              topologyKey: kubernetes.io/hostname
+      terminationGracePeriodSeconds: 20
+
       containers:
-      - name: orchestrator
-        image: setera-orchestrator:v0.1.0
-        imagePullPolicy: IfNotPresent
-        command:
-        - /orchestrator
+        - name: orchestrator
+          image: localhost/misokube/orchestrator:dev
+          imagePullPolicy: IfNotPresent
+
+          command:
+            - /orchestrator
+
+          ports:
+            - name: webhook
+              containerPort: 8443
+              hostPort: 8443
+              protocol: TCP
+
+          readinessProbe:
+            tcpSocket:
+              port: webhook
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sleep", "5"]
+          volumeMounts:
+            - name: webhook-tls
+              mountPath: /var/run/misokube/webhook-tls
+              readOnly: true
+
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+
+      volumes:
+        - name: webhook-tls
+          secret:
+            secretName: misokube-webhook-tls

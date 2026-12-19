@@ -1,0 +1,7 @@
+# This module has its own Docker build context.
+**
+!go.mod
+!go.sum
+!main.go
+!k8s/*.go
+!server/*.go

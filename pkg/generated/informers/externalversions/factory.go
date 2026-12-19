@@ -18,9 +18,9 @@ limitations under the License.
 package externalversions
 
 import (
-	versioned "github/setera/pkg/generated/clientset/versioned"
-	internalinterfaces "github/setera/pkg/generated/informers/externalversions/internalinterfaces"
-	seteracom "github/setera/pkg/generated/informers/externalversions/setera.com"
+	versioned "github/misokube/pkg/generated/clientset/versioned"
+	internalinterfaces "github/misokube/pkg/generated/informers/externalversions/internalinterfaces"
+	misokubecom "github/misokube/pkg/generated/informers/externalversions/misokube.com"
 	reflect "reflect"
 	sync "sync"
 	time "time"
@@ -96,6 +96,7 @@ func NewSharedInformerFactory(client versioned.Interface, defaultResync time.Dur
 // NewFilteredSharedInformerFactory constructs a new instance of sharedInformerFactory.
 // Listers obtained via this SharedInformerFactory will be subject to the same filters
 // as specified here.
+//
 // Deprecated: Please use NewSharedInformerFactoryWithOptions instead
 func NewFilteredSharedInformerFactory(client versioned.Interface, defaultResync time.Duration, namespace string, tweakListOptions internalinterfaces.TweakListOptionsFunc) SharedInformerFactory {
 	return NewSharedInformerFactoryWithOptions(client, defaultResync, WithNamespace(namespace), WithTweakListOptions(tweakListOptions))
@@ -203,7 +204,7 @@ func (f *sharedInformerFactory) InformerFor(obj runtime.Object, newFunc internal
 //
 // It is typically used like this:
 //
-//	ctx, cancel := context.Background()
+//	ctx, cancel := context.WithCancel(context.Background())
 //	defer cancel()
 //	factory := NewSharedInformerFactory(client, resyncPeriod)
 //	defer factory.WaitForStop()    // Returns immediately if nothing was started.
@@ -253,9 +254,9 @@ type SharedInformerFactory interface {
 	// client.
 	InformerFor(obj runtime.Object, newFunc internalinterfaces.NewInformerFunc) cache.SharedIndexInformer
 
-	Setera() seteracom.Interface
+	MIsoKube() misokubecom.Interface
 }
 
-func (f *sharedInformerFactory) Setera() seteracom.Interface {
-	return seteracom.New(f, f.namespace, f.tweakListOptions)
+func (f *sharedInformerFactory) MIsoKube() misokubecom.Interface {
+	return misokubecom.New(f, f.namespace, f.tweakListOptions)
 }

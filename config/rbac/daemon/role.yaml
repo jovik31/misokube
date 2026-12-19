@@ -2,8 +2,18 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: agent-role
+  name: daemon-role
 rules:
+- apiGroups:
+  - ""
+  resources:
+  - namespaces
+  - pods
+  - services
+  verbs:
+  - get
+  - list
+  - watch
 - apiGroups:
   - ""
   resources:
@@ -11,26 +21,44 @@ rules:
   verbs:
   - get
   - list
+  - patch
   - watch
 - apiGroups:
-  - setera.com
+  - apps
   resources:
-  - nodeStores
-  - tenants
+  - deployments
+  - replicasets
+  - statefulsets
   verbs:
-  - create
-  - delete
+  - list
+- apiGroups:
+  - discovery.k8s.io
+  resources:
+  - endpointslices
+  verbs:
   - get
   - list
-  - patch
-  - update
   - watch
 - apiGroups:
-  - setera.com
+  - misokube.com
   resources:
-  - nodeStores/status
-  - tenants/status
+  - tenants
   verbs:
   - get
-  - patch
-  - update
+  - list
+  - watch
+- apiGroups:
+  - networking.k8s.io
+  resources:
+  - ipaddresses
+  verbs:
+  - list
+  - watch
+- apiGroups:
+  - networking.k8s.io
+  resourceNames:
+  - kubernetes
+  resources:
+  - servicecidrs
+  verbs:
+  - get

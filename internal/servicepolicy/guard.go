@@ -1,0 +1,371 @@
+package servicepolicy
+
+import (
+	"context"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strconv"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/knftables"
+)
+
+const (
+	guardTable      = "misokube_service"
+	guardPreroute   = "prerouting"
+	guardForward    = "forward"
+	guardAuthorize  = "authorize"
+	guardReplies    = "authorize_reply"
+	localReplyCheck = "local_reply_check"
+	localBackends   = "local_backends"
+	localClients    = "local_clients"
+	guardGeneration = "authorize_generation"
+	generationMap   = "service_generations"
+	sourceLeaseSet  = "fresh_sources"
+	policyLease     = 45 * time.Second
+	// Keep this bit in sync with SERVICE_CONNTRACK_MARK in service_reply.h.
+	serviceConntrackMark uint32 = 1 << 30
+	// Bits 16–29 carry the allocation generation. Leave the low bits and bit 31 alone.
+	serviceGenerationMask = serviceConntrackMark | maxGeneration<<generationShift
+	// TC sets this packet mark after authorizing a managed Pod pair.
+	podForwardMark uint32 = 1 << 29
+)
+
+// Guard checks Service grants after kube-proxy selects a backend and verifies
+// Linux forwarding for TC-authorized Pod traffic.
+type Guard struct {
+	nft               knftables.Interface
+	serviceCIDR       netip.Prefix
+	podInterfaceGroup uint32
+	vxlanInterface    string
+	generations       generationStorage
+}
+
+func NewGuard(serviceCIDR netip.Prefix, podInterfaceGroup uint32, vxlanInterface string, generations generationStorage) (*Guard, error) {
+	if !serviceCIDR.IsValid() || !serviceCIDR.Addr().Is4() {
+		return nil, fmt.Errorf("service guard: Service CIDR must be IPv4")
+	}
+	if podInterfaceGroup == 0 {
+		return nil, fmt.Errorf("service guard: Pod interface group must be nonzero")
+	}
+	if vxlanInterface == "" {
+		return nil, fmt.Errorf("service guard: VXLAN interface name is required")
+	}
+	if generations == nil {
+		return nil, fmt.Errorf("service guard: generation storage is required")
+	}
+	nft, err := knftables.New(knftables.IPv4Family, guardTable)
+	if err != nil {
+		return nil, fmt.Errorf("service guard: initialize nftables: %w", err)
+	}
+	return &Guard{nft: nft, serviceCIDR: serviceCIDR.Masked(), podInterfaceGroup: podInterfaceGroup,
+		vxlanInterface: vxlanInterface, generations: generations}, nil
+}
+
+// Replace installs the complete current snapshot in one nftables transaction.
+// An empty snapshot denies managed Pod access to Service frontends and drops
+// tracked Service replies until the Kubernetes caches have reconciled. The
+// returned VIPs were withheld because their generation space was exhausted.
+func (g *Guard) Replace(ctx context.Context, policy Policy) (map[string]struct{}, error) {
+	lifetimes := make(map[netip.Addr]serviceLifetime)
+	for _, policy := range policy.Services {
+		if len(policy.Sources) == 0 {
+			continue
+		}
+		for _, backend := range policy.Backends {
+			if backend.allocation.ServiceUID == "" {
+				return nil, fmt.Errorf("service guard: missing allocation identity for %s", backend.VIP)
+			}
+			lifetime, exists := lifetimes[backend.VIP]
+			if exists && lifetime.allocation != backend.allocation {
+				return nil, fmt.Errorf("service guard: conflicting allocation identities for %s", backend.VIP)
+			}
+			if !exists {
+				lifetime = serviceLifetime{allocation: backend.allocation, backends: make(map[netip.Addr]types.UID)}
+				lifetimes[backend.VIP] = lifetime
+			}
+			if backend.PodUID != "" {
+				if uid, ok := lifetime.backends[backend.IP]; ok && uid != backend.PodUID {
+					return nil, fmt.Errorf("service guard: conflicting backend identities for %s via %s", backend.VIP, backend.IP)
+				}
+				lifetime.backends[backend.IP] = backend.PodUID
+			}
+		}
+	}
+	generations, err := serviceGenerations(ctx, g.generations, lifetimes)
+	if err != nil {
+		return nil, fmt.Errorf("service guard: prepare allocation generations: %w", err)
+	}
+	var exhausted map[string]struct{}
+	if len(generations) != len(lifetimes) {
+		exhausted = make(map[string]struct{}, len(lifetimes)-len(generations))
+		for vip := range lifetimes {
+			if _, active := generations[vip]; !active {
+				exhausted[vip.String()] = struct{}{}
+			}
+		}
+		policy.Services = slices.Clone(policy.Services)
+		for i := range policy.Services {
+			grant := &policy.Services[i]
+			grant.Backends = slices.DeleteFunc(slices.Clone(grant.Backends), func(backend Backend) bool {
+				_, active := generations[backend.VIP]
+				return !active
+			})
+		}
+	}
+
+	tx := g.nft.NewTransaction()
+	// Ensure the table exists before deleting it, then recreate it in the same
+	// transaction so withdrawn sets and elements cannot survive a reconciliation.
+	tx.Add(&knftables.Table{})
+	tx.Delete(&knftables.Table{})
+	tx.Add(&knftables.Table{})
+	tx.Add(&knftables.Chain{
+		Name:     guardPreroute,
+		Type:     knftables.PtrTo(knftables.FilterType),
+		Hook:     knftables.PtrTo(knftables.PreroutingHook),
+		Priority: knftables.PtrTo(knftables.BaseChainPriority("-90")),
+	})
+	tx.Add(&knftables.Chain{Name: guardAuthorize})
+	tx.Add(&knftables.Chain{Name: guardReplies})
+	addDecisionChains(tx)
+	tx.Add(&knftables.Set{Name: sourceLeaseSet, Type: "ipv4_addr", Timeout: knftables.PtrTo(policyLease)})
+	addFreshSources(tx, policy.Sources)
+	tx.Add(&knftables.Rule{Chain: guardAuthorize, Rule: "ip saddr != @" + sourceLeaseSet + " goto " + dropSourceLease})
+	tx.Add(&knftables.Rule{Chain: guardReplies, Rule: "ct original ip saddr != @" + sourceLeaseSet + " goto " + dropSourceLease})
+	addGenerationPolicy(tx, generations)
+	tx.Add(&knftables.Chain{Name: authorizeRequest})
+	tx.Add(&knftables.Rule{Chain: authorizeRequest, Rule: "jump " + guardGeneration})
+	tx.Add(&knftables.Rule{Chain: authorizeRequest, Rule: "counter return"})
+	g.addLocalBackendPolicy(tx, policy.Services)
+	g.addLocalServiceReplies(tx, policy.Sources)
+	tx.Add(&knftables.Rule{
+		Chain: guardPreroute,
+		Rule:  fmt.Sprintf("ct direction reply ct status dnat ct mark & %#x != 0 jump %s", serviceConntrackMark, guardReplies),
+	})
+	tx.Add(&knftables.Rule{
+		Chain: guardPreroute,
+		Rule:  fmt.Sprintf("meta iifgroup %d jump %s", g.podInterfaceGroup, guardAuthorize),
+	})
+	tx.Add(&knftables.Rule{Chain: guardAuthorize, Rule: "ct direction reply return"})
+	for i, policy := range policy.Services {
+		if len(policy.Sources) == 0 || len(policy.Backends) == 0 {
+			continue
+		}
+		g.addTenantPolicy(tx, i, policy)
+	}
+	g.addDropAttribution(tx, policy.observed)
+	tx.Add(&knftables.Rule{
+		Chain: guardAuthorize,
+		Rule:  "ct direction original ct status dnat goto " + classifyDNAT,
+	})
+	tx.Add(&knftables.Rule{
+		Chain: guardAuthorize,
+		Rule:  fmt.Sprintf("ip daddr %s goto %s", g.serviceCIDR, classifyVIP),
+	})
+	tx.Add(&knftables.Rule{
+		Chain: guardAuthorize,
+		Rule:  fmt.Sprintf("ct direction original ct original ip daddr %s goto %s", g.serviceCIDR, classifyVIP),
+	})
+	g.addPodForwarding(tx)
+	addEgress(tx, policy)
+	// Keep the mark on revoked flows so TC continues sending their replies here
+	// for the lifetime of the conntrack entry.
+	tx.Add(&knftables.Rule{Chain: guardReplies, Rule: "goto " + dropReplyGrant})
+	if err := g.nft.Run(ctx, tx); err != nil {
+		return nil, fmt.Errorf("service guard: replace nftables policy: %w", err)
+	}
+	return exhausted, nil
+}
+
+// Let TC-authorized TCP and UDP flows use Linux conntrack. Match the live
+// route to a managed local veth or, for locally originated traffic, the tunnel.
+func (g *Guard) addPodForwarding(tx *knftables.Transaction) {
+	marked := fmt.Sprintf("meta mark & %#x != 0", podForwardMark)
+	clearMark := fmt.Sprintf("meta mark set meta mark & %#x counter return", ^podForwardMark)
+	tx.Add(&knftables.Rule{Chain: guardAuthorize, Rule: "ct state { new, established } " + marked + " counter return"})
+	tx.Add(&knftables.Rule{Chain: guardForward, Rule: fmt.Sprintf(
+		"%s ip daddr . oif . oifname @%s %s", marked, localClients, clearMark)})
+	tx.Add(&knftables.Rule{Chain: guardForward, Rule: fmt.Sprintf(
+		"%s meta iifgroup %d oifname %q %s", marked, g.podInterfaceGroup, g.vxlanInterface, clearMark)})
+	tx.Add(&knftables.Rule{Chain: guardForward, Rule: marked + " counter drop"})
+}
+
+// A reply to a managed client must leave through the veth associated with
+// that client in the policy snapshot, even if Linux has a route to a newer Pod.
+func (g *Guard) addLocalServiceReplies(tx *knftables.Transaction, sources []Source) {
+	tx.Add(&knftables.Set{Name: localClients, Type: "ipv4_addr . iface_index . ifname"})
+	for _, source := range sources {
+		if source.IfIndex > 0 && source.IfName != "" && source.IP.Is4() {
+			tx.Add(&knftables.Element{Set: localClients, Key: []string{
+				source.IP.String(), strconv.Itoa(source.IfIndex), strconv.Quote(source.IfName),
+			}})
+		}
+	}
+	markedReply := fmt.Sprintf("ct direction reply ct status dnat ct mark & %#x != 0", serviceConntrackMark)
+	tx.Add(&knftables.Rule{Chain: guardForward, Rule: fmt.Sprintf(
+		"%s ct original ip saddr . oif . oifname @%s goto %s", markedReply, localClients, guardGeneration)})
+	tx.Add(&knftables.Rule{Chain: guardForward, Rule: markedReply + " goto " + dropInterface})
+}
+
+// Check the selected local veth after routing. A reused Pod IP then cannot
+// inherit the previous veth's authorization while the VIP rules are stale.
+func (g *Guard) addLocalBackendPolicy(tx *knftables.Transaction, policies []TenantPolicy) {
+	tx.Add(&knftables.Chain{
+		Name: guardForward, Type: knftables.PtrTo(knftables.FilterType),
+		Hook: knftables.PtrTo(knftables.ForwardHook), Priority: knftables.PtrTo(knftables.BaseChainPriority("-90")),
+	})
+	tx.Add(&knftables.Chain{Name: localReplyCheck})
+	tx.Add(&knftables.Set{Name: localBackends, Type: "ipv4_addr . ipv4_addr . iface_index . ifname"})
+	seen := make(map[[4]string]bool)
+	for _, policy := range policies {
+		for _, backend := range policy.Backends {
+			if backend.localIfIndex <= 0 || backend.localIfName == "" {
+				continue
+			}
+			key := [4]string{backend.VIP.String(), backend.IP.String(),
+				strconv.Itoa(backend.localIfIndex), strconv.Quote(backend.localIfName)}
+			if !seen[key] {
+				tx.Add(&knftables.Element{Set: localBackends, Key: key[:]})
+				seen[key] = true
+			}
+		}
+	}
+	local := fmt.Sprintf("meta iifgroup %d meta oifgroup %d ct direction original ct status dnat",
+		g.podInterfaceGroup, g.podInterfaceGroup)
+	tx.Add(&knftables.Rule{Chain: guardForward, Rule: fmt.Sprintf(
+		"%s ct mark & %#x != 0 ct original ip daddr . ip daddr . oif . oifname @%s goto %s",
+		local, serviceConntrackMark, localBackends, guardGeneration)})
+	tx.Add(&knftables.Rule{Chain: guardForward, Rule: local + " goto " + dropInterface})
+	tx.Add(&knftables.Rule{Chain: guardReplies, Rule: fmt.Sprintf(
+		"meta iifgroup %d jump %s", g.podInterfaceGroup, localReplyCheck)})
+	tx.Add(&knftables.Rule{Chain: localReplyCheck, Rule: "ct original ip daddr . ip saddr . iif . iifname @" + localBackends + " return"})
+	tx.Add(&knftables.Rule{Chain: localReplyCheck, Rule: "goto " + dropInterface})
+}
+
+// Renew refreshes the kernel lease without resetting the packet counters.
+func (g *Guard) Renew(ctx context.Context, sources []Source) error {
+	tx := g.nft.NewTransaction()
+	tx.Flush(&knftables.Set{Name: sourceLeaseSet})
+	addFreshSources(tx, sources)
+	return g.nft.Run(ctx, tx)
+}
+
+func addFreshSources(tx *knftables.Transaction, sources []Source) {
+	for _, source := range sources {
+		tx.Add(&knftables.Element{Set: sourceLeaseSet, Key: []string{source.IP.String()}})
+	}
+}
+
+func addEgress(tx *knftables.Transaction, policy Policy) {
+	const legacy = "legacy_egress"
+	const hostAPI = "vcluster_host_api"
+	tx.Add(&knftables.Set{Name: legacy, Type: "iface_index . ipv4_addr"})
+	tx.Add(&knftables.Set{Name: hostAPI, Type: "iface_index . ipv4_addr . ipv4_addr . inet_service"})
+	for _, source := range policy.LegacyEgress {
+		tx.Add(&knftables.Element{Set: legacy, Key: []string{strconv.Itoa(source.IfIndex), source.IP.String()}})
+	}
+	for _, client := range policy.HostAPI {
+		tx.Add(&knftables.Element{Set: hostAPI, Key: []string{strconv.Itoa(client.Source.IfIndex), client.Source.IP.String(),
+			client.Destination.Addr().String(), strconv.Itoa(int(client.Destination.Port()))}})
+	}
+	tx.Add(&knftables.Rule{Chain: guardAuthorize, Rule: "iif . ip saddr @" + legacy + " counter return"})
+	tx.Add(&knftables.Rule{Chain: guardAuthorize,
+		Rule: "meta l4proto tcp iif . ip saddr . ip daddr . tcp dport @" + hostAPI + " counter return"})
+	tx.Add(&knftables.Rule{Chain: guardAuthorize, Rule: "counter drop"})
+}
+
+func addGenerationPolicy(tx *knftables.Transaction, generations map[netip.Addr]uint16) {
+	tx.Add(&knftables.Chain{Name: guardGeneration})
+	tx.Add(&knftables.Map{Name: generationMap, Type: "ipv4_addr : verdict"})
+	tx.Add(&knftables.Rule{Chain: guardGeneration, Rule: "ct original ip daddr vmap @" + generationMap})
+	tx.Add(&knftables.Rule{Chain: guardGeneration, Rule: "goto " + dropNoGeneration})
+	added := make(map[uint16]bool)
+	for vip, generation := range generations {
+		chain := fmt.Sprintf("generation_%d", generation)
+		if !added[generation] {
+			addGenerationChain(tx, chain, serviceConntrackMark|uint32(generation)<<generationShift)
+			added[generation] = true
+		}
+		tx.Add(&knftables.Element{Map: generationMap, Key: []string{vip.String()}, Value: []string{"goto " + chain}})
+	}
+}
+
+func addGenerationChain(tx *knftables.Transaction, chain string, mark uint32) {
+	tx.Add(&knftables.Chain{Name: chain})
+	tx.Add(&knftables.Rule{
+		Chain: chain,
+		Rule:  fmt.Sprintf("ct mark & %#x == %#x counter return", serviceGenerationMask, mark),
+	})
+	// A previous mark or a confirmed entry cannot receive a new allocation tag.
+	// In particular, unacknowledged UDP can remain in ct state new across reuse.
+	tx.Add(&knftables.Rule{
+		Chain: chain,
+		Rule: fmt.Sprintf("ct direction original ct status & confirmed == 0 ct mark & %#x == 0 "+
+			"ct mark set ct mark | %#x counter return", serviceGenerationMask, mark),
+	})
+	tx.Add(&knftables.Rule{Chain: chain, Rule: "goto " + dropStaleGeneration})
+}
+
+func (g *Guard) addTenantPolicy(tx *knftables.Transaction, index int, policy TenantPolicy) {
+	sources := fmt.Sprintf("sources_%d", index)
+	replySources := fmt.Sprintf("reply_sources_%d", index)
+	backends := fmt.Sprintf("backends_%d", index)
+	frontends := fmt.Sprintf("frontends_%d", index)
+	tx.Add(&knftables.Set{Name: sources, Type: "iface_index . ipv4_addr"})
+	tx.Add(&knftables.Set{Name: replySources, Type: "ipv4_addr"})
+	tx.Add(&knftables.Set{Name: backends, Type: "ipv4_addr . inet_proto . inet_service . ipv4_addr . inet_service"})
+	tx.Add(&knftables.Set{Name: frontends, Type: "ipv4_addr . inet_proto . inet_service"})
+	seen := make(map[netip.Addr]struct{}, len(policy.Sources))
+	for _, source := range policy.Sources {
+		if source.IfIndex <= 0 || !source.IP.Is4() {
+			continue
+		}
+		tx.Add(&knftables.Element{Set: sources, Key: []string{strconv.Itoa(source.IfIndex), source.IP.String()}})
+		if _, exists := seen[source.IP]; !exists {
+			tx.Add(&knftables.Element{Set: replySources, Key: []string{source.IP.String()}})
+			seen[source.IP] = struct{}{}
+		}
+	}
+	seenFrontends := make(map[[3]string]bool)
+	for _, backend := range policy.Backends {
+		if !g.serviceCIDR.Contains(backend.VIP) || !backend.IP.Is4() || backend.Port == 0 || backend.TargetPort == 0 {
+			continue
+		}
+		var protocol string
+		switch backend.Protocol {
+		case corev1.ProtocolTCP:
+			protocol = "tcp"
+		case corev1.ProtocolUDP:
+			protocol = "udp"
+		default:
+			continue
+		}
+		frontend := [3]string{backend.VIP.String(), protocol, strconv.Itoa(int(backend.Port))}
+		if !seenFrontends[frontend] {
+			tx.Add(&knftables.Element{Set: frontends, Key: frontend[:]})
+			seenFrontends[frontend] = true
+		}
+		tx.Add(&knftables.Element{Set: backends, Key: append(frontend[:], backend.IP.String(), strconv.Itoa(int(backend.TargetPort)))})
+	}
+	tx.Add(&knftables.Rule{
+		Chain: guardAuthorize,
+		Rule: fmt.Sprintf("ct direction original ct status dnat meta l4proto { tcp, udp } "+
+			"iif . ip saddr @%s ct original ip daddr . meta l4proto . ct original proto-dst . ip daddr . th dport @%s "+
+			"goto %s", sources, backends, authorizeRequest),
+	})
+	tx.Add(&knftables.Rule{
+		Chain: classifyDNAT,
+		Rule: fmt.Sprintf("meta l4proto { tcp, udp } iif . ip saddr @%s "+
+			"ct original ip daddr . meta l4proto . ct original proto-dst @%s goto %s", sources, frontends, dropBackend),
+	})
+	tx.Add(&knftables.Rule{
+		Chain: guardReplies,
+		Rule: fmt.Sprintf("meta l4proto { tcp, udp } ct original ip saddr @%s "+
+			"ct original ip daddr . meta l4proto . ct original proto-dst . ct reply ip saddr . ct reply proto-src @%s goto %s",
+			replySources, backends, guardGeneration),
+	})
+}
