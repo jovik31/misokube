@@ -2,14 +2,14 @@
 set -euo pipefail
 
 usage() {
-    printf '%s\n' 'Usage: production.sh render | bootstrap CONTEXT | apply CONTEXT' >&2
+    printf '%s\n' 'Usage: production.sh render | render-helm | bootstrap CONTEXT | apply CONTEXT | install-helm CONTEXT' >&2
     exit 2
 }
 
 mode=${1:-}
 case "$mode" in
-    render) [[ $# == 1 ]] || usage ;;
-    bootstrap|apply) [[ $# == 2 && -n "$2" ]] || usage ;;
+    render|render-helm) [[ $# == 1 ]] || usage ;;
+    bootstrap|apply|install-helm) [[ $# == 2 && -n "$2" ]] || usage ;;
     *) usage ;;
 esac
 
@@ -17,7 +17,7 @@ root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 crd="$root/config/crd/bases/misokube.com_tenants.yaml"
 tenant_api="$root/tenant-api/tenant-api/deploy"
 
-if [[ "$mode" != render ]]; then
+if [[ "$mode" != render && "$mode" != render-helm ]]; then
     legacy_daemon=$(kubectl --context "$2" -n default get daemonset daemon --ignore-not-found \
         -o 'jsonpath={.spec.template.spec.serviceAccountName}')
     if [[ "$legacy_daemon" == daemon-service-account ]]; then
@@ -84,6 +84,54 @@ PY
 
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
+
+if [[ -n ${MISOKUBE_IMAGE_PULL_SECRET:-} ]] &&
+    [[ ! $MISOKUBE_IMAGE_PULL_SECRET =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ || ${#MISOKUBE_IMAGE_PULL_SECRET} -gt 63 ]]; then
+    echo 'MISOKUBE_IMAGE_PULL_SECRET must be a DNS label of up to 63 characters' >&2
+    exit 2
+fi
+
+prepare_install() {
+    local context=$1
+    bash "$root/hack/install/preflight.sh" "$context" "$MISOKUBE_POD_CIDR"
+    kubectl --context "$context" -n misokube-system get secret \
+        misokube-webhook-tls tenant-api-tls tenant-api-auth ${MISOKUBE_IMAGE_PULL_SECRET:+"$MISOKUBE_IMAGE_PULL_SECRET"} -o name >&2
+    bootstrap "$context"
+}
+
+if [[ "$mode" == render-helm || "$mode" == install-helm ]]; then
+    chart=${MISOKUBE_HELM_CHART:-}
+    if [[ -z "$chart" ]]; then
+        bash "$root/hack/install/package-chart.sh" "$stage" >&2
+        charts=("$stage"/misokube-*.tgz)
+        chart=${charts[0]}
+    fi
+    if [[ ! -f "$chart" || ! -r "$chart" || "$chart" != *.tgz ]]; then
+        echo 'MISOKUBE_HELM_CHART must point to a readable local chart package (.tgz)' >&2
+        exit 2
+    fi
+    options=(
+        --namespace misokube-system
+        --set-string "images.daemon=$MISOKUBE_DAEMON_IMAGE"
+        --set-string "images.orchestrator=$MISOKUBE_ORCHESTRATOR_IMAGE"
+        --set-string "images.cni=$MISOKUBE_CNI_IMAGE"
+        --set-string "images.tenantAPI=$MISOKUBE_TENANT_API_IMAGE"
+        --set-string "network.podCIDR=$MISOKUBE_POD_CIDR"
+        --set-string "network.hostAPIIPv4=$VCLUSTER_HOST_API_IP"
+        --set-string "network.vclusterExternalHost=$VCLUSTER_EXTERNAL_HOST"
+        --set-string "imagePullSecret=${MISOKUBE_IMAGE_PULL_SECRET:-}"
+    )
+    # Check the package and values before writing any bootstrap resources.
+    helm template misokube "$chart" --include-crds "${options[@]}" > "$stage/rendered.yaml"
+    if [[ "$mode" == render-helm ]]; then
+        cat "$stage/rendered.yaml"
+    else
+        prepare_install "$2"
+        helm --kube-context "$2" upgrade --install misokube "$chart" --skip-crds \
+            --wait --timeout 5m "${options[@]}"
+    fi
+    exit 0
+fi
 
 cp "$root/config/production/namespace.yaml" "$stage/namespace.yaml"
 cp "$crd" "$stage/tenants.yaml"
@@ -153,10 +201,6 @@ patches:
 EOF
 
 if [[ -n ${MISOKUBE_IMAGE_PULL_SECRET:-} ]]; then
-    if [[ ! $MISOKUBE_IMAGE_PULL_SECRET =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ || ${#MISOKUBE_IMAGE_PULL_SECRET} -gt 63 ]]; then
-        echo 'MISOKUBE_IMAGE_PULL_SECRET must be a DNS label of up to 63 characters' >&2
-        exit 2
-    fi
     # One Pod-level reference also covers the DaemonSet's CNI init container.
     cat >> "$stage/kustomization.yaml" <<EOF
   - target:
@@ -185,9 +229,6 @@ fi
 if [[ "$mode" == render ]]; then
     cat "$stage/rendered.yaml"
 else
-    bash "$root/hack/install/preflight.sh" "$2" "$MISOKUBE_POD_CIDR"
-    kubectl --context "$2" -n misokube-system get secret \
-        misokube-webhook-tls tenant-api-tls tenant-api-auth ${MISOKUBE_IMAGE_PULL_SECRET:+"$MISOKUBE_IMAGE_PULL_SECRET"} -o name >&2
-    bootstrap "$2"
+    prepare_install "$2"
     kubectl --context "$2" apply -f "$stage/rendered.yaml"
 fi

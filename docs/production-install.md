@@ -52,8 +52,8 @@ issuer's public certificate in `ca.crt`.
 Generate the Tenant API bearer token without a trailing newline since the
 Secret supplies the exact token bytes.
 
-Export the following values for both `make render-production` and
-`make install-production`. If you have the [release bundle](#public-docker-hub-releases),
+Export the following values for the direct installer or the
+[Helm targets](#install-with-helm). If you have the [release bundle](#public-docker-hub-releases),
 export `MISOKUBE_IMAGES_FILE=/path/to/images.json` in place of the first
 four variables. A conflicting image variable stops the installer. Always
 set the three network variables for your cluster.
@@ -67,9 +67,10 @@ set the three network variables for your cluster.
 | `MISOKUBE_POD_CIDR` | Host cluster's IPv4 Pod CIDR |
 | `VCLUSTER_HOST_API_IP` | Host API's IPv4 address reachable from the syncer on TCP 6443 |
 | `VCLUSTER_EXTERNAL_HOST` | DNS name or IPv4 address clients use for virtual API NodePorts |
-| `MISOKUBE_IMAGE_PULL_SECRET` | Optional name of an existing registry Secret in `misokube-system` for direct manifest installation |
+| `MISOKUBE_IMAGE_PULL_SECRET` | Optional name of an existing registry Secret in `misokube-system` |
+| `MISOKUBE_HELM_CHART` | Optional local path to a verified `.tgz` for the Helm targets. Omit to package the checkout. |
 
-For private images, the direct renderer attaches the named pull Secret to
+For private images, both installers attach the named pull Secret to
 the DaemonSet and both Deployments. This also covers the CNI init container.
 Use a registry account with pull access only. The variable holds a Secret
 name and should never contain a token. Leave it unset for public pulls.
@@ -91,31 +92,56 @@ make enroll-tenant CONTEXT=my-host TENANT_API_NAMESPACE=misokube-system TENANT=d
 
 ## Install with Helm
 
-Package from the checkout so the chart includes the same RBAC, Deployments,
-DaemonSet and admission policies as the direct installer. Apply the Namespace,
-Tenant CRD and default Tenant with `bootstrap-production`. Use the same
-bootstrap step for future CRD updates and keep the Secrets in `misokube-system`.
-Helm handles workload and policy upgrades. [Helm CRD lifecycle](https://helm.sh/docs/chart_best_practices/custom_resource_definitions/)
+Start with the [host prerequisites and three platform Secrets](#misokube-installation)
+above. Use a matching checkout and [verified release bundle](#install-a-published-build).
+Replace the example paths, addresses and context. If you built your own images,
+export the four digest variables above and omit the first two exports.
+The targets need Bash, Make, Python 3, kubectl and Helm. CI uses Helm 4.3.1.
 
 ```bash
-make bootstrap-production PRODUCTION_CONTEXT=my-host
-MISOKUBE_POD_CIDR=10.244.0.0/16 make preflight-production PRODUCTION_CONTEXT=my-host
-make package-helm
-helm --kube-context my-host upgrade --install misokube bin/helm/misokube-0.1.0.tgz \
-  --namespace misokube-system --skip-crds --wait -f release-values.yaml
+export MISOKUBE_IMAGES_FILE=/secure/release/images.json
+export MISOKUBE_HELM_CHART=/secure/release/misokube-0.1.0.tgz
+export MISOKUBE_POD_CIDR=10.244.0.0/16
+export VCLUSTER_HOST_API_IP=10.80.1.10
+export VCLUSTER_EXTERNAL_HOST=vclusters.example.org
+
+make render-helm > misokube-helm.yaml
+# Review the render, then select the host cluster explicitly.
+make install-helm PRODUCTION_CONTEXT=my-host
 make verify-production PRODUCTION_CONTEXT=my-host
 ```
 
-Use the [chart values](../charts/misokube/values.yaml) as the starting point for
-`release-values.yaml`. Supply the four image digests and three network values.
-For a public release use the packaged chart from the bundle and add
-`-f images-values.json` **after** `-f release-values.yaml` to take the
-verified image references from the bundle. For private images set the
-top-level `imagePullSecret` to an existing registry Secret name.
-The Secret values are Kubernetes Secret names. Plan a separate migration before
-adopting an installation that the direct installer already manages. The chart
-manages platform resources cluster-wide, so use one MisoKube release per host
-cluster.
+`render-helm` works offline. `install-helm` validates the chart and inputs,
+checks the host API and required Secret names, bootstraps the Namespace,
+Tenant CRD and default Tenant, and waits for the Helm rollout. Use this same
+path for upgrades. A failed readiness check needs operator investigation
+before admitting tenants. The release owns cluster-wide resources. Use one
+installation per host in `misokube-system` and plan a separate migration for
+resources already managed by the direct installer.
+
+### Native Helm commands
+
+If you manage values files yourself, use the [chart defaults](../charts/misokube/values.yaml)
+to create `release-values.yaml` with the four image digests and three network
+values. Set `imagePullSecret` for private images. All Secret settings take
+existing Secret names. For a public bundle, use its packaged chart and add
+`-f images-values.json` after `-f release-values.yaml` for the verified digests.
+For a source build, `make package-helm` assembles the shared RBAC, workloads,
+admission policies and CRD into a self-contained package. The source chart
+directory requires this build step.
+
+```bash
+MISOKUBE_POD_CIDR=10.244.0.0/16 make preflight-production PRODUCTION_CONTEXT=my-host
+make bootstrap-production PRODUCTION_CONTEXT=my-host
+make package-helm
+helm --kube-context my-host upgrade --install misokube bin/helm/misokube-0.1.0.tgz \
+  --namespace misokube-system --skip-crds --wait --timeout 5m -f release-values.yaml
+make verify-production PRODUCTION_CONTEXT=my-host
+```
+
+Repeat the bootstrap step for CRD upgrades. [Helm CRD lifecycle](https://helm.sh/docs/chart_best_practices/custom_resource_definitions/)
+
+### Verify the installation
 
 The readiness check schedules an ephemeral tenant's Pods on two workers. It
 checks that host admission denies a wildcard toleration in the tenant
@@ -260,16 +286,17 @@ tenant principal. [vCluster backup scope](https://www.vcluster.com/docs/vcluster
 
 Run the release rehearsal from a clean Git checkout with Docker, kind,
 kubectl, Helm, OpenSSL and Python 3 available. Pass a new artifact directory.
-The [workflow](../.github/workflows/release-rehearsal.yml) records the tool
-versions and host inotify setting used by CI. The rehearsal uses a disposable
+The [tool installer](../.github/actions/cluster-tools/action.yml) pins client
+versions used by CI. The [release workflow](../.github/workflows/release-rehearsal.yml) uses a disposable
 [three-worker kind cluster](../config/cluster/kind_cluster_release.yaml).
-Check `sysctl fs.inotify.max_user_instances` on the Docker host. CI sets
-512 for its disposable runner. A shared WSL limit of 128 caused containerd
+Check `sysctl fs.inotify.max_user_instances` on the Docker host. CI raises
+its disposable runner's limit to at least 1024. A shared WSL limit of 128 caused containerd
 to fail creating its CNI configuration watcher on a repeated worker restart.
 Check the containerd and kubelet journals for fsnotify errors if a worker
 fails to restart. The MisoKube probe depends on a working container runtime.
 
 ```bash
+mkdir -p artifacts
 bash hack/e2e/kind-release.sh artifacts/release-rehearsal
 ```
 
@@ -283,11 +310,50 @@ For an existing disposable cluster, use `make kind-release-registry` to
 configure the loopback image registry. The [acceptance suite](vcluster-service-specification.md#acceptance-checks)
 can run against vClusters you already provisioned with the Tenant API.
 
-The GitHub CI workflow uses GitHub-hosted runners to test and vet both Go
-modules. It also packages and lints the chart and compares its rendered
-resources with the production installer. It needs no deployment credentials
-or repository secrets. Once checks have appeared on GitHub, a repository admin
-can make them required in the target branch's ruleset.
+## Continuous integration
+
+Pull requests, pushes and merge groups run module verification, Go vet,
+race testing, generated client checks, script tests and Helm checks. CI
+compares both public and private image configurations and rejects invalid
+inputs. A separate [credential scan](../.github/workflows/credential-scan.yml)
+examines the commits introduced by pushes and pull requests.
+
+The ordinary Go tests skip five kernel integration tests. CI runs them
+separately with `bash hack/e2e/test-ebpf.sh` and fails on a skipped case.
+This tests local and remote Pod lifecycle, restart recovery and TC program
+map sharing. Run trusted code on a disposable Linux amd64 Docker host.
+The test container has its own network namespace and BPF filesystem and
+receives the `NET_ADMIN`, `BPF` and `PERFMON` capabilities.
+The test script compiles with `misokube_test_bpffs` to mount the private
+filesystem at `/run/test-bpffs` on runners that restrict writes under `/sys`.
+Regular builds and the live kind test use the node path `/sys/fs/bpf`.
+
+PRs targeting `main`, merge groups and pushes to `main` also run
+**Helm and two-tenant isolation on kind**. Each run builds the four images
+from the tested revision, pushes only to a loopback registry and exercises
+`make install-helm` on a fresh three-worker cluster. It checks admission,
+provisions two vClusters through the Tenant API and runs S1, S2, S3, S5,
+S6 and D1. These cover local and remote ClusterIPs, direct Pod traffic and
+tenant DNS. Cross-tenant TCP and UDP probes check both the client response
+and backend delivery, with successful same-tenant probes before and after.
+DNS probes separately check resolution and lack of cross-tenant replies.
+
+To reproduce the checks, use a clean commit and the tools listed above.
+The offline chart test also requires PyYAML. Use new output directories.
+
+```bash
+mkdir -p artifacts
+bash hack/install/test-chart.sh artifacts/checked-chart
+bash hack/e2e/kind-release.sh --smoke artifacts/ci-smoke
+```
+
+The CI run provides `misokube-helm-<sha>` with the chart, source revision
+and checksums, and `misokube-smoke-<sha>` with traffic results when available.
+Use trusted runs and check `source-commit` and `sha256sum --check SHA256SUMS`
+before using a chart with your own pinned images. The chart artifact contains
+no published image references. For public deployments, download the matching
+[release bundle](#install-a-published-build). CI needs no deployment secrets.
+An administrator can require the checks in the target branch's ruleset.
 [Repository workflow](../.github/workflows/ci.yml) ·
 [GitHub status checks](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#require-status-checks-to-pass-before-merging)
 
@@ -340,15 +406,25 @@ PY
    `jovik31/misokube` under the intended Docker Hub account. The publisher
    refuses to proceed unless the anonymous Docker Hub API confirms the name,
    owner and public visibility.
-2. Configure the GitHub [environment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
-   `dockerhub-public` for deployments from `main` only. Require release
-   approval and store a [Docker Hub read/write token](https://docs.docker.com/security/access-tokens/personal-access-tokens/)
-   for `jovik31` in the environment secret `DOCKERHUB_TOKEN`. Keep it out
-   of repository files, workflow inputs and cluster Secrets.
-3. From GitHub Actions, dispatch **Release rehearsal** on `main` with
+2. Sign in to Docker as `jovik31`. Open **Account settings → Personal access
+   tokens → Generate new token**. Use a descriptive name, an expiry and
+   **Read & Write** permissions. Leave delete access disabled.
+   [Docker token guide](https://docs.docker.com/security/access-tokens/personal-access-tokens/)
+3. In the repository's [Settings → Environments](https://github.com/jovik31/misokube/settings/environments),
+   create or select `dockerhub-public`. Under **Deployment branches and tags**
+   choose **Selected branches and tags** and allow only the branch `main`.
+   Configure required reviewers where available. Under **Environment secrets**
+   choose **Add secret**, enter `DOCKERHUB_TOKEN`, paste the token as the value
+   and save. Only the publish step reads it. Keep the token out of Git,
+   workflow inputs, Helm values and cluster Secrets. The repository ignores
+   local paths including `.secrets/`, `.docker/`, `DOCKERHUB_TOKEN` and
+   `dockerhub-token.txt`. Ignore rules protect filenames only. Revoke and
+   replace any token that was committed or logged.
+   [GitHub environment secrets](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets#creating-secrets-for-an-environment)
+4. From GitHub Actions, dispatch **Release rehearsal** on `main` with
    **publish** selected. The default runs the rehearsal alone. Pull requests
    and pushes cannot start this publishing workflow.
-4. After the kind tests pass, a separate job imports the tested images and
+5. After the kind tests pass, a separate job imports the tested images and
    checks all four image IDs before pushing. It verifies anonymous access by
    digest and compares the pulled image IDs with the tested IDs. Only then
    does it produce the public bundle. A failed push can leave partial tags.

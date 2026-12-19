@@ -12,11 +12,12 @@ import (
 	"github.com/vishvananda/netlink"
 
 	"github/misokube/internal/podnetwork"
+	"github/misokube/pkg/ebpf/loader"
 )
 
 const (
 	ebpfIntegrationEnv = "MISOKUBE_EBPF_INTEGRATION"
-	tcPodIDsPinnedPath = "/sys/fs/bpf/misokube/tc/tc_podIDs"
+	tcPodIDsPinnedPath = loader.BPFFSRoot + "/misokube/tc/tc_podIDs"
 )
 
 // TestIntegrationLocalPodLifecycle validates the complete local eBPF manager

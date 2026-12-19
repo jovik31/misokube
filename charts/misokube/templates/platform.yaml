@@ -1,4 +1,7 @@
 {{- /* The package script copies the canonical manifests into files/. */ -}}
+{{- if ne .Release.Namespace "misokube-system" -}}
+  {{- fail "MisoKube requires --namespace misokube-system for its platform credentials and admission configuration" -}}
+{{- end -}}
 {{- $sources := list "daemon-role.yaml" "orchestrator-role.yaml" "vcluster-namespace.yaml" "vcluster-services.yaml" "runtime.yaml" "tenant-api-rbac.yaml" "tenant-api-deployment.yaml" "tenant-api-service.yaml" -}}
 {{- range $source := $sources -}}
   {{- $contents := $.Files.Get (printf "files/%s" $source) -}}

@@ -42,7 +42,7 @@ func openOrCreateDirectIdentities() (*ebpf.Map, error) {
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("open direct identities map: %w", err)
 	}
-	if err := ensureBPFFSMounted("/sys/fs/bpf"); err != nil {
+	if err := ensureBPFFSMounted(BPFFSRoot); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(tcPinRoot, 0755); err != nil {
