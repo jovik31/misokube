@@ -83,6 +83,21 @@ release produces four image digests, one per component, and a matching
 Helm chart. Use the digest file from the approved run. Until the first
 release, build locally or use the private lab publisher.
 
+For a prepared host, follow the [Helm setup](docs/production-install.md#install-with-helm)
+to provision the three Secrets and set your image digests and network addresses.
+Review the offline render before selecting the host context.
+
+```bash
+make render-helm > misokube-helm.yaml
+make install-helm PRODUCTION_CONTEXT=my-host
+make verify-production PRODUCTION_CONTEXT=my-host
+```
+
+The [CI workflow](.github/workflows/ci.yml) runs both Go modules with race
+detection and checks the chart against the direct installer. Pull requests
+to `main` also build all four images, deploy on three kind workers and
+exercise two real vClusters. [Run these checks locally or get the CI chart](docs/production-install.md#continuous-integration).
+
 - [Get a release, verify the images or publish a tested build](docs/production-install.md#public-docker-hub-releases)
 - [Install on existing Kubernetes VMs and test two tenants with public or private images](hack/proxmox/README.md)
 - [Operator installation, Helm and kind release rehearsal](docs/production-install.md)
