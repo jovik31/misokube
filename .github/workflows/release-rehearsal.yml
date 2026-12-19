@@ -2,6 +2,11 @@ name: Release rehearsal
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish tested images to public Docker Hub after a successful rehearsal on main
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -35,6 +40,20 @@ jobs:
         run: |
           sudo sysctl -w fs.inotify.max_user_instances=512
           bash hack/e2e/kind-release.sh "$RUNNER_TEMP/misokube-rehearsal"
+      - name: Export only the images and chart used in the rehearsal
+        if: inputs.publish && github.repository == 'jovik31/misokube' && github.ref == 'refs/heads/main'
+        run: |
+          (cd "$RUNNER_TEMP/misokube-rehearsal" && sha256sum --check SHA256SUMS)
+          python3 -B hack/install/public_release.py stage
+      - name: Transfer the tested images to the release job
+        if: inputs.publish && github.repository == 'jovik31/misokube' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tested-images
+          path: ${{ runner.temp }}/candidate
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
       - name: Upload test results and release manifest
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -42,3 +61,36 @@ jobs:
           name: misokube-rehearsal
           path: ${{ runner.temp }}/misokube-rehearsal
           if-no-files-found: warn
+          overwrite: true
+
+  publish:
+    needs: kind
+    if: inputs.publish && github.repository == 'jovik31/misokube' && github.ref == 'refs/heads/main'
+    environment: dockerhub-public
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: tested-images
+          path: ${{ runner.temp }}/candidate
+      - name: Load the tested images
+        run: docker image load --input "$RUNNER_TEMP/candidate/images.tar"
+      - name: Verify visibility, push four images and check anonymous pulls
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: python3 -B hack/install/public_release.py publish
+      - name: Bundle the public references and matching Helm chart
+        run: |
+          cd "$RUNNER_TEMP/release"
+          cp "$RUNNER_TEMP/candidate/"{source-commit,misokube-*.tgz} .
+          sha256sum source-commit images.json images-values.json ./*.tgz > SHA256SUMS
+          cat images.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: misokube-public-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error

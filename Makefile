@@ -24,7 +24,7 @@ ORCHESTRATOR_IMG       ?= localhost/misokube/orchestrator:dev
 CNI_COMPONENT          ?= cni
 CNI_IMG                ?= localhost/misokube/cni:dev
 
-# Local kind binaries and temporary runtime image contexts.
+# Optional local kind binaries.
 KIND_BUILD_DIR ?= $(LOCALBIN)/kind
 KIND_GOOS      ?= linux
 KIND_GOARCH    ?= amd64
@@ -36,7 +36,6 @@ ADMISSION_DIR         ?= config/admission
 
 LOCAL_DEPLOYMENT      ?= config/cluster/local_daemon.yaml
 WEBHOOK_CONFIGURATION ?= misokube-pod-admission
-KUBECTL               ?= kubectl
 
 # Local E2E fixtures and test runner.
 E2E_TENANT_A ?= config/examples/tenants/1.yaml
@@ -73,9 +72,6 @@ bpf-generate: ## Generate Go bindings for TC eBPF programs
 
 ##@ Standard Docker builds
 
-# These retain the repository's normal Dockerfile-based build path.
-# The kind-specific build targets below are intentionally separate.
-
 DOCKERFILE ?= Dockerfile
 
 .PHONY: build-orchestrator
@@ -101,7 +97,7 @@ build-cni: ## Build CNI installer image with the repository Dockerfile
 
 ##@ Local kind images
 
-# Compile on the development host for quick kind iterations.
+# Optional host builds for debugging. Cluster images use the release Dockerfile.
 
 .PHONY: kind-build-daemon-binary
 kind-build-daemon-binary: bpf-generate ## Build the Linux daemon binary for kind
@@ -121,42 +117,10 @@ kind-build-cni-binary: ## Build the Linux CNI binary for kind
 	CGO_ENABLED=0 GOOS=$(KIND_GOOS) GOARCH=$(KIND_GOARCH) \
 		$(GO) build -o $(KIND_BUILD_DIR)/cni/cni ./cmd/cni
 
-.PHONY: kind-build-daemon-image
-kind-build-daemon-image: kind-build-daemon-binary ## Build the local daemon runtime image
-	@printf '%s\n' \
-		'FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc' \
-		'RUN apk add --no-cache ca-certificates iptables nftables' \
-		'COPY daemon /daemon' \
-		'ENTRYPOINT ["/daemon"]' \
-		> $(KIND_BUILD_DIR)/daemon/Dockerfile
-	$(DOCKER) build \
-		-f $(KIND_BUILD_DIR)/daemon/Dockerfile \
-		-t $(DAEMON_IMG) \
-		$(KIND_BUILD_DIR)/daemon
-
-.PHONY: kind-build-orchestrator-image
-kind-build-orchestrator-image: kind-build-orchestrator-binary ## Build the local orchestrator runtime image
-	@printf '%s\n' \
-		'FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc' \
-		'RUN apk add --no-cache ca-certificates' \
-		'COPY orchestrator /orchestrator' \
-		'ENTRYPOINT ["/orchestrator"]' \
-		> $(KIND_BUILD_DIR)/orchestrator/Dockerfile
-	$(DOCKER) build \
-		-f $(KIND_BUILD_DIR)/orchestrator/Dockerfile \
-		-t $(ORCHESTRATOR_IMG) \
-		$(KIND_BUILD_DIR)/orchestrator
-
-.PHONY: kind-build-cni-image
-kind-build-cni-image: kind-build-cni-binary ## Build the local CNI installer image
-	@printf '%s\n' \
-		'FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc' \
-		'COPY cni /cni' \
-		> $(KIND_BUILD_DIR)/cni/Dockerfile
-	$(DOCKER) build \
-		-f $(KIND_BUILD_DIR)/cni/Dockerfile \
-		-t $(CNI_IMG) \
-		$(KIND_BUILD_DIR)/cni
+.PHONY: kind-build-daemon-image kind-build-orchestrator-image kind-build-cni-image
+kind-build-daemon-image: build-daemon
+kind-build-orchestrator-image: build-orchestrator
+kind-build-cni-image: build-cni
 
 .PHONY: kind-build-images
 kind-build-images: kind-build-daemon-image kind-build-orchestrator-image kind-build-cni-image ## Build all images required by local MisoKube E2E
@@ -165,12 +129,7 @@ kind-build-images: kind-build-daemon-image kind-build-orchestrator-image kind-bu
 ##@ Kubernetes deployment
 
 .PHONY: install
-install: manifests ## Generate and install MisoKube CRDs, RBAC, daemon, and orchestrator in the current cluster
-	$(KUBECTL) apply -f $(CRD_DIR)
-	$(KUBECTL) apply -f $(RBAC_DAEMON_DIR)
-	$(KUBECTL) apply -f $(RBAC_ORCHESTRATOR_DIR)
-	$(KUBECTL) apply -f $(ADMISSION_DIR)
-	$(KUBECTL) apply -f $(LOCAL_DEPLOYMENT)
+install: install-production ## Install MisoKube using PRODUCTION_CONTEXT and pinned images
 
 .PHONY: render-production
 render-production: ## Render production manifests from the configured image digests and addresses

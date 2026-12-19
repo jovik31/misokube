@@ -41,7 +41,7 @@ if [[ -z "$port" ]]; then
 fi
 
 request() {
-    curl --silent --show-error --fail --noproxy '*' --cacert "$ca" \
+    curl -q --silent --show-error --fail --noproxy '*' --cacert "$ca" \
         --resolve "$host:$port:127.0.0.1" "$@"
 }
 request --max-time 10 "https://$host:$port/health"

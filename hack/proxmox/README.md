@@ -10,7 +10,7 @@ before publishing images or handing out tenant access.
 
 | What you have | Where to start |
 | --- | --- |
-| Kubernetes with no primary CNI | Publish the images, then run `install`. |
+| Kubernetes with no primary CNI | Use an approved [public release](../../docs/production-install.md#public-docker-hub-releases) or publish private images, then run `install`. |
 | MisoKube already in `misokube-system` | Run `demo` with the operator credentials. |
 | A tenant vCluster with its own kubeconfig | [Create a Service](#3-create-a-tenant-service). |
 | A cluster using another primary CNI | Stop. Plan a separate migration or use a cluster prepared for MisoKube. |
@@ -51,6 +51,10 @@ API IPv4 reachable by the vCluster syncers on TCP 6443. `--external-host` is
 the node IP or DNS name reachable from the operator for the allocated HTTPS
 NodePorts. Restrict those ports to trusted clients and UDP 4789 to the workers.
 
+For a **public** release, place the verified `images.json` in the current
+directory and use the command below. For **private** images, replace
+`--public` with `--pull-user myreader`.
+
 ```bash
 export KUBECONFIG=/etc/kubernetes/admin.conf
 kubectl config get-contexts
@@ -58,12 +62,13 @@ HOST=$(kubectl config current-context)
 kubectl --context "$HOST" get nodes -o wide
 
 python3 hack/proxmox/lab.py install \
-  --context "$HOST" --images images.json --pull-user myreader \
+  --context "$HOST" --images images.json --public \
   --pod-cidr 10.244.0.0/16 --api-ip 192.0.2.10 --external-host 192.0.2.11 \
   --lab-addons
 ```
 
-At the second hidden prompt, supply a **separate read-only Docker Hub token**.
+Public mode verifies anonymous access to all four digests and omits the
+registry Secret. For private images, supply a **separate read-only Docker Hub token**.
 For automation use `--pull-token-file /secure/reader-token`. The script checks
 pull access to each digest. The operator controls the token's permissions.
 The token becomes the `misokube-dockerhub` image pull Secret in

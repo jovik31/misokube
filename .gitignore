@@ -1,15 +1,21 @@
 bin/
 
 # Cluster credentials generated locally
+.env
+.env.*
+!.env.example
 kubeconfig
 kubeconfig.yaml
 kubeconfig.yml
-**/.kube/config
+*.kubeconfig
+**/.kube/
 **/serving-certs/
-tls.key
+*.key
+*.pem
 tenant-api/tenant-api/deploy/auth-secret.yaml
 
 # Generated evaluation output
+__pycache__/
 results/
 test-results/
 benchmark-results/

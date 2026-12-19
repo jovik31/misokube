@@ -1,20 +1,9 @@
 # Local MisoKube end-to-end deployment.
 #
-# Generated ClusterRoles are intentionally NOT duplicated here.
-# Before applying this file:
-#
-#   make rbac-all
-#   kubectl apply -f config/rbac/daemon
-#   kubectl apply -f config/rbac/orchestrator
-#
-# This manifest installs:
-#   - the MisoKube CNI binary/config on every node;
-#   - one MisoKube daemon per Linux node;
-#   - one MisoKube orchestrator for Tenant -> Node assignment;
-#   - one webhook Service for tenant Pod admission.
-#
-# The kind cluster used for this E2E deployment must have the default CNI
-# disabled so MisoKube can own Pod networking.
+# Use make kind-deploy on a disposable kind cluster without a default CNI.
+# It loads the local images and prepares the CRD, RBAC, TLS and admission
+# policies before installing the CNI, daemon, orchestrator and webhook Service.
+# For other clusters follow docs/production-install.md.
 
 apiVersion: v1
 kind: ServiceAccount

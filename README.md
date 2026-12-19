@@ -73,7 +73,18 @@ matched expectations through Service changes and worker joins and removals.
 
 ## Install and verify
 
-- [Publish private Docker Hub images, install on an existing Kubernetes lab and test two tenants on Proxmox VMs](hack/proxmox/README.md)
+MisoKube supplies the primary CNI. Start with a Linux amd64 Kubernetes
+cluster prepared for IPv4, iptables kube-proxy and a first CNI installation.
+Provision storage and metrics for the vClusters. An existing primary CNI
+requires a separate migration plan.
+
+The public release target is `docker.io/jovik31/misokube`. A successful
+release produces four image digests, one per component, and a matching
+Helm chart. Use the digest file from the approved run. Until the first
+release, build locally or use the private lab publisher.
+
+- [Get a release, verify the images or publish a tested build](docs/production-install.md#public-docker-hub-releases)
+- [Install on existing Kubernetes VMs and test two tenants with public or private images](hack/proxmox/README.md)
 - [Operator installation, Helm and kind release rehearsal](docs/production-install.md)
 - [Tenant API and vCluster provisioning](tenant-api/README.md)
 - [Service packet paths](docs/vcluster-service-specification.md#control-plane-and-packet-path)

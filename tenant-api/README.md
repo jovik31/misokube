@@ -40,7 +40,10 @@ TCP 6443. Restrict virtual API NodePorts to authorized client networks.
 
 Enroll the tenant on the same host context. Enrollment establishes its
 `misokube-NAME` Namespace binding and delegates Helm and syncer permissions
-in that Namespace. For an existing Namespace, review the workloads and verify
+in that Namespace. Choose a DNS label of up to 53 characters. The names
+`default`, `system` and names beginning with `kube-` are reserved.
+For example, `system` would resolve to the platform's own `misokube-system`
+Namespace. For an existing Namespace, review the workloads and verify
 effective Pod Security Admission before enrollment.
 [Enrollment script](../hack/install/enroll-tenant.sh) · [Tenant API roles](tenant-api/deploy/rbac.yaml)
 
@@ -69,7 +72,7 @@ the returned kubeconfig in a private local file.
   trap 'rm -f -- "$reply"' EXIT
 
   printf 'Authorization: Bearer %s\n' "$(cat /secure/tenant-api/token)" |
-    curl --silent --show-error --fail --noproxy '*' \
+    curl -q --silent --show-error --fail --noproxy '*' \
       --cacert /secure/tenant-api/ca.crt \
       --resolve "$api_host:8080:127.0.0.1" \
       -H @- -H 'Content-Type: application/json' \

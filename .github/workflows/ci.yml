@@ -75,10 +75,11 @@ jobs:
           install -m 0755 linux-amd64/helm "$RUNNER_TEMP/helm"
           python3 -m venv "$RUNNER_TEMP/chart-check"
           "$RUNNER_TEMP/chart-check/bin/pip" install PyYAML==6.0.2
-      - name: Check VM lab scripts without a cluster or registry credentials
+      - name: Check VM lab and release scripts without a cluster or registry credentials
         run: |
           for script in hack/{proxmox,install,e2e}/*.sh; do bash -n "$script"; done
           python3 -B hack/proxmox/test_lab.py
+          python3 -B hack/install/test_public_release.py
       - name: Render production configuration and compare the Helm chart
         env:
           MISOKUBE_POD_CIDR: 10.244.0.0/16

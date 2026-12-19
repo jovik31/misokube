@@ -1,8 +1,8 @@
 # MisoKube installation
 
 For an existing Kubernetes lab on VMs, the [Proxmox workflow](../hack/proxmox/README.md)
-automates private Docker Hub publishing, platform installation, tenant
-provisioning and Service tests.
+automates platform installation, tenant provisioning and Service tests.
+It accepts a public release or images built with the private lab publisher.
 
 The production manifest targets a fresh Linux amd64 host cluster or an upgrade
 of MisoKube already installed in `misokube-system`. The legacy install in
@@ -46,7 +46,10 @@ Generate the Tenant API bearer token without a trailing newline since the
 Secret supplies the exact token bytes.
 
 Export the following values for both `make render-production` and
-`make install-production`.
+`make install-production`. If you have the [release bundle](#public-docker-hub-releases),
+export `MISOKUBE_IMAGES_FILE=/path/to/images.json` in place of the first
+four variables. A conflicting image variable stops the installer. Always
+set the three network variables for your cluster.
 
 | Variable | Value |
 | --- | --- |
@@ -62,10 +65,14 @@ Export the following values for both `make render-production` and
 For private images, the direct renderer attaches the named pull Secret to
 the DaemonSet and both Deployments. This also covers the CNI init container.
 Use a registry account with pull access only. The variable holds a Secret
-name and should never contain a token.
+name and should never contain a token. Leave it unset for public pulls.
 
 Run the renderer before applying to review the pinned workload images, admission
 policies, RBAC and endpoints. The installer uses only the explicit context.
+The `make install` alias also requires `PRODUCTION_CONTEXT` and pinned
+images. Earlier standalone Tenant API targets imported an image into the
+local container runtime and applied resources in `default`. Use the platform
+installer or Helm to deploy all four components together.
 
 ```bash
 make render-production > misokube.yaml
@@ -94,6 +101,10 @@ make verify-production PRODUCTION_CONTEXT=my-host
 
 Use the [chart values](../charts/misokube/values.yaml) as the starting point for
 `release-values.yaml`. Supply the four image digests and three network values.
+For a public release use the packaged chart from the bundle and add
+`-f images-values.json` **after** `-f release-values.yaml` to take the
+verified image references from the bundle. For private images set the
+top-level `imagePullSecret` to an existing registry Secret name.
 The Secret values are Kubernetes Secret names. Plan a separate migration before
 adopting an installation that the direct installer already manages. The chart
 manages platform resources cluster-wide, so use one MisoKube release per host
@@ -273,6 +284,66 @@ can make them required in the target branch's ruleset.
 [Repository workflow](../.github/workflows/ci.yml) ·
 [GitHub status checks](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#require-status-checks-to-pass-before-merging)
 
-The kind registry references are local to the rehearsal. Publish a qualified
-release through the chosen registry and verify its content digests before
-distributing the chart values.
+## Public Docker Hub releases
+
+The release repository is `docker.io/jovik31/misokube`. Each release has
+four images for Linux amd64. The daemon includes the eBPF programs compiled
+from the same source revision, the CNI image supplies the host binary, the
+orchestrator handles assignment and admission, and the Tenant API image
+includes the pinned vCluster chart. The tags use
+`<component>-<git-sha>-<run-id>-<attempt>`. A bare repository name or
+`latest` cannot identify a complete release.
+
+### Install a published build
+
+1. Select the approved **Release rehearsal** run for the commit being deployed.
+   Download its `misokube-public-<git-sha>-<attempt>` artifact. The other
+   rehearsal artifact points to a loopback registry and works only in the lab.
+   If a public bundle is unavailable, obtain a verified copy from the
+   maintainer or [build private images](../hack/proxmox/README.md#publish-four-images-to-private-docker-hub).
+2. Extract into a fresh directory, check `source-commit` against the approved
+   commit and run `sha256sum --check SHA256SUMS` there. The checksum detects
+   file changes. Establish who produced the bundle through the trusted GitHub
+   run independently. Keep a copy with your release records.
+3. Use the matching checkout and set `MISOKUBE_IMAGES_FILE` for direct
+   installation or use the [Helm instructions](#install-with-helm) with the
+   included chart and `images-values.json`. Use `--public` for the
+   [VM lab](../hack/proxmox/README.md#install-and-run-the-complete-demo).
+   No Docker Hub credential is required for public pulls. The platform
+   still needs TLS and the Tenant API provisioning token.
+
+To check the four references from the bundle directory on a machine with Docker,
+run the following command. The cluster nodes must also have registry access.
+
+```bash
+python3 - <<'PY'
+import json
+import subprocess
+from pathlib import Path
+
+images = json.loads(Path("images-values.json").read_text())["images"]
+for name in ("daemon", "orchestrator", "cni", "tenantAPI"):
+    subprocess.run(["docker", "pull", "--platform", "linux/amd64", images[name]], check=True)
+PY
+```
+
+### Publish a tested revision
+
+1. Create or verify the [public repository](https://docs.docker.com/docker-hub/repos/manage/access/)
+   `jovik31/misokube` under the intended Docker Hub account. The publisher
+   refuses to proceed unless the anonymous Docker Hub API confirms the name,
+   owner and public visibility.
+2. Configure the GitHub [environment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
+   `dockerhub-public` for deployments from `main` only. Require release
+   approval and store a [Docker Hub read/write token](https://docs.docker.com/security/access-tokens/personal-access-tokens/)
+   for `jovik31` in the environment secret `DOCKERHUB_TOKEN`. Keep it out
+   of repository files, workflow inputs and cluster Secrets.
+3. From GitHub Actions, dispatch **Release rehearsal** on `main` with
+   **publish** selected. The default runs the rehearsal alone. Pull requests
+   and pushes cannot start this publishing workflow.
+4. After the kind tests pass, a separate job imports the tested images and
+   checks all four image IDs before pushing. It verifies anonymous access by
+   digest and compares the pulled image IDs with the tested IDs. Only then
+   does it produce the public bundle. A failed push can leave partial tags.
+   Investigate the failure and rerun with a fresh attempt. Deploy only the
+   bundle from a successful run. These checks do not sign or attest the build.
