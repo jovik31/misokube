@@ -12,6 +12,16 @@
 **/.git
 **/.kube
 **/.aws
+**/.docker
+**/.secrets
+**/DOCKERHUB_TOKEN
+**/DOCKERHUB_TOKEN.*
+**/.dockerhub-token
+**/.dockerhub-token.*
+**/dockerhub-token
+**/dockerhub-token.*
+**/dockerhub_token
+**/dockerhub_token.*
 **/.env
 **/.env.*
 **/kubeconfig*

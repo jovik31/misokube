@@ -1,5 +1,17 @@
 bin/
 
+# Local credentials for registry tools. GitHub Actions reads its environment secret.
+.docker/
+.secrets/
+DOCKERHUB_TOKEN
+DOCKERHUB_TOKEN.*
+.dockerhub-token
+.dockerhub-token.*
+dockerhub-token
+dockerhub-token.*
+dockerhub_token
+dockerhub_token.*
+
 # Cluster credentials generated locally
 .env
 .env.*
