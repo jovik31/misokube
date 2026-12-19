@@ -8,14 +8,14 @@ runs:
       working-directory: ${{ runner.temp }}
       run: |
         set -euo pipefail
-        curl -fsSLo kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
+        curl --retry 3 -fsSLo kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
         printf '%s\n' 'aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind' | sha256sum --check
         base=https://dl.k8s.io/release/v1.36.7/bin/linux/amd64
-        curl -fsSLO "$base/kubectl"
-        curl -fsSLO "$base/kubectl.sha256"
+        curl --retry 3 -fsSLO "$base/kubectl"
+        curl --retry 3 -fsSLO "$base/kubectl.sha256"
         printf '%s  %s\n' "$(cat kubectl.sha256)" kubectl | sha256sum --check
         archive=helm-v4.3.1-linux-amd64.tar.gz
-        curl -fsSLO "https://get.helm.sh/$archive"
+        curl --retry 3 -fsSLO "https://get.helm.sh/$archive"
         printf '%s  %s\n' '0403a88ae20913d11b10a2467b50087721fea7581736da6b9d3992f5357fe54b' "$archive" | sha256sum --check
         tar -xzf "$archive" linux-amd64/helm
         install -m 0755 linux-amd64/helm helm

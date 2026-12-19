@@ -14,7 +14,7 @@ jobs:
     name: Go checks (${{ matrix.name }})
     if: github.event.deleted != true
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -52,6 +52,9 @@ jobs:
         run: go vet ./...
       - name: Test with race detection
         run: go test -race -count=1 ./...
+      - name: Exercise TC attachments, pinned maps and restart recovery
+        if: matrix.module == '.'
+        run: bash hack/e2e/test-ebpf.sh
 
   manifests:
     name: Production manifest rendering
@@ -75,7 +78,7 @@ jobs:
           python3 -B hack/e2e/test_worker_join.py
       - name: Check that local credential paths stay ignored
         run: |
-          for path in DOCKERHUB_TOKEN dockerhub-token.txt .dockerhub-token .secrets/dockerhub-token .docker/config.json .env; do
+          for path in DOCKERHUB_TOKEN dockerhub-token.txt .dockerhub-token docker-token.txt .secrets/dockerhub-token .docker/config.json .env; do
             git check-ignore -q "$path" || { echo "Unprotected credential path $path"; exit 1; }
           done
       - name: Verify Helm packaging, invalid inputs and parity with the production installer
@@ -109,6 +112,15 @@ jobs:
             sudo sysctl -w fs.inotify.max_user_instances=1024
           fi
           bash hack/e2e/kind-release.sh --smoke "$RUNNER_TEMP/smoke"
+      - name: Show image build and registry diagnostics
+        if: failure()
+        run: |
+          for log in "$RUNNER_TEMP"/smoke/*-{build,push}.txt; do
+            if [[ -f "$log" ]]; then
+              echo "Last lines of ${log##*/}"
+              tail -n 25 "$log"
+            fi
+          done
       - name: Upload traffic results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
