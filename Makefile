@@ -4,7 +4,7 @@ include $(wildcard make/*.mk)
 .DEFAULT_GOAL := help
 
 ## -----------------------------------------------------------------------------
-## Local MIsoKube / kind configuration
+## Local MisoKube / kind configuration
 ## -----------------------------------------------------------------------------
 
 KIND_CLUSTER_NAME ?= misokube-cluster
@@ -16,16 +16,13 @@ KIND_NODE_DOCKERFILE ?= Dockerfile.kindnode
 
 # Local runtime image tags. These must match config/cluster/local_daemon.yaml.
 DAEMON_COMPONENT       ?= daemon
-DAEMON_VERSION         ?= v0.1.0
-DAEMON_IMG             ?= joaoribeiro0406/misokube-daemon:rename-v1
+DAEMON_IMG             ?= localhost/misokube/daemon:dev
 
 ORCHESTRATOR_COMPONENT ?= orchestrator
-ORCHESTRATOR_VERSION   ?= v0.1.0
-ORCHESTRATOR_IMG       ?= joaoribeiro0406/misokube-orchestrator:rename-v1
+ORCHESTRATOR_IMG       ?= localhost/misokube/orchestrator:dev
 
 CNI_COMPONENT          ?= cni
-CNI_VERSION            ?= dev
-CNI_IMG                ?= joaoribeiro0406/misokube-cni:rename-v1
+CNI_IMG                ?= localhost/misokube/cni:dev
 
 # Local kind binaries and temporary runtime image contexts.
 KIND_BUILD_DIR ?= $(LOCALBIN)/kind
@@ -61,8 +58,7 @@ help: ## Show available make targets
 		/^[a-zA-Z0-9_-]+:.*? ##/ { \
 			split($$0,a,":"); \
 			target = a[1]; \
-			match($$0, /## (.*)/, m); \
-			desc = m[1]; \
+			desc = $$0; sub(/^.*## /, "", desc); \
 			printf "  %-30s %s\n", target, desc; \
 		} \
 	' $(MAKEFILE_LIST)
@@ -90,7 +86,7 @@ build-orchestrator: ## Build orchestrator with the repository Dockerfile
 		-t $(ORCHESTRATOR_IMG) .
 
 .PHONY: build-daemon
-build-daemon: bpf-generate ## Build daemon with the repository Dockerfile
+build-daemon: ## Build daemon and eBPF programs inside Docker
 	$(DOCKER) build \
 		--build-arg BINARY=$(DAEMON_COMPONENT) \
 		-f $(DOCKERFILE) \
@@ -105,10 +101,7 @@ build-cni: ## Build CNI installer image with the repository Dockerfile
 
 ##@ Local kind images
 
-# The current cmd/daemon and cmd/orchestrator are multi-file packages.
-# These local-kind targets therefore compile the whole package directly and
-# package the resulting Linux binaries into small runtime images. They do not
-# depend on the repository Dockerfile's single-main.go build command.
+# Compile on the development host for quick kind iterations.
 
 .PHONY: kind-build-daemon-binary
 kind-build-daemon-binary: bpf-generate ## Build the Linux daemon binary for kind
@@ -131,7 +124,7 @@ kind-build-cni-binary: ## Build the Linux CNI binary for kind
 .PHONY: kind-build-daemon-image
 kind-build-daemon-image: kind-build-daemon-binary ## Build the local daemon runtime image
 	@printf '%s\n' \
-		'FROM alpine:latest' \
+		'FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc' \
 		'RUN apk add --no-cache ca-certificates iptables nftables' \
 		'COPY daemon /daemon' \
 		'ENTRYPOINT ["/daemon"]' \
@@ -144,7 +137,7 @@ kind-build-daemon-image: kind-build-daemon-binary ## Build the local daemon runt
 .PHONY: kind-build-orchestrator-image
 kind-build-orchestrator-image: kind-build-orchestrator-binary ## Build the local orchestrator runtime image
 	@printf '%s\n' \
-		'FROM alpine:latest' \
+		'FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc' \
 		'RUN apk add --no-cache ca-certificates' \
 		'COPY orchestrator /orchestrator' \
 		'ENTRYPOINT ["/orchestrator"]' \
@@ -157,7 +150,7 @@ kind-build-orchestrator-image: kind-build-orchestrator-binary ## Build the local
 .PHONY: kind-build-cni-image
 kind-build-cni-image: kind-build-cni-binary ## Build the local CNI installer image
 	@printf '%s\n' \
-		'FROM alpine:latest' \
+		'FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc' \
 		'COPY cni /cni' \
 		> $(KIND_BUILD_DIR)/cni/Dockerfile
 	$(DOCKER) build \
@@ -166,13 +159,13 @@ kind-build-cni-image: kind-build-cni-binary ## Build the local CNI installer ima
 		$(KIND_BUILD_DIR)/cni
 
 .PHONY: kind-build-images
-kind-build-images: kind-build-daemon-image kind-build-orchestrator-image kind-build-cni-image ## Build all images required by local MIsoKube E2E
+kind-build-images: kind-build-daemon-image kind-build-orchestrator-image kind-build-cni-image ## Build all images required by local MisoKube E2E
 
 
 ##@ Kubernetes deployment
 
 .PHONY: install
-install: manifests ## Generate and install MIsoKube CRDs, RBAC, daemon, and orchestrator in the current cluster
+install: manifests ## Generate and install MisoKube CRDs, RBAC, daemon, and orchestrator in the current cluster
 	$(KUBECTL) apply -f $(CRD_DIR)
 	$(KUBECTL) apply -f $(RBAC_DAEMON_DIR)
 	$(KUBECTL) apply -f $(RBAC_ORCHESTRATOR_DIR)
@@ -200,7 +193,7 @@ bootstrap-production: ## Apply the platform namespace, Tenant CRD, and default T
 	@bash hack/install/production.sh bootstrap "$(PRODUCTION_CONTEXT)"
 
 .PHONY: package-helm
-package-helm: ## Package the MIsoKube chart under bin/helm
+package-helm: ## Package the MisoKube chart under bin/helm
 	@bash hack/install/package-chart.sh bin/helm
 
 
@@ -213,7 +206,7 @@ kind-node-image: ## Build the custom kind node image with networking/eBPF tools
 		-t $(KIND_NODE_IMG) .
 
 .PHONY: kind-cluster
-kind-cluster: kind-node-image ## Create the main MIsoKube kind cluster if it does not already exist
+kind-cluster: kind-node-image ## Create the main MisoKube kind cluster if it does not already exist
 	@if kind get clusters | grep -qx '$(KIND_CLUSTER_NAME)'; then \
 		echo "kind cluster $(KIND_CLUSTER_NAME) already exists"; \
 	else \
@@ -223,7 +216,7 @@ kind-cluster: kind-node-image ## Create the main MIsoKube kind cluster if it doe
 	fi
 
 .PHONY: kind-cluster-check
-kind-cluster-check: ## Fail if the main MIsoKube kind cluster does not exist
+kind-cluster-check: ## Fail if the main MisoKube kind cluster does not exist
 	@kind get clusters | grep -qx '$(KIND_CLUSTER_NAME)' || { \
 		echo "kind cluster $(KIND_CLUSTER_NAME) does not exist"; \
 		echo "run: make kind-cluster"; \
@@ -237,11 +230,11 @@ kind-release-registry: kind-cluster-check ## Attach the local Docker registry to
 	@bash hack/e2e/kind-release-registry.sh "$(KIND_CLUSTER_NAME)" "$(KIND_REGISTRY_PORT)"
 
 .PHONY: kind-cluster-delete
-kind-cluster-delete: ## Delete the main MIsoKube kind cluster
+kind-cluster-delete: ## Delete the main MisoKube kind cluster
 	kind delete cluster --name $(KIND_CLUSTER_NAME)
 
 .PHONY: kind-cluster-reset
-kind-cluster-reset: ## Recreate the main MIsoKube kind cluster
+kind-cluster-reset: ## Recreate the main MisoKube kind cluster
 	-$(MAKE) kind-cluster-delete
 	$(MAKE) kind-cluster
 
@@ -267,7 +260,7 @@ kind-load-images: kind-load-daemon-image kind-load-orchestrator-image kind-load-
 ##@ Local kind deployment
 
 .PHONY: kind-install-manifests
-kind-install-manifests: manifests kind-cluster-check ## Install MIsoKube CRDs, RBAC and admission policy into the kind cluster
+kind-install-manifests: manifests kind-cluster-check ## Install MisoKube CRDs, RBAC and admission policy into the kind cluster
 	kubectl --context $(KIND_CONTEXT) apply -f $(CRD_DIR)
 	kubectl --context $(KIND_CONTEXT) apply -f $(RBAC_DAEMON_DIR)
 	kubectl --context $(KIND_CONTEXT) apply -f $(RBAC_ORCHESTRATOR_DIR)
@@ -296,7 +289,7 @@ kind-deploy: ## Build/load images and deploy daemon + orchestrator to the existi
 	$(MAKE) kind-rollout
 
 .PHONY: kind-e2e
-kind-e2e: ## Create cluster if needed, build/load images, and deploy complete local MIsoKube E2E
+kind-e2e: ## Create cluster if needed, build/load images, and deploy complete local MisoKube E2E
 	$(MAKE) kind-cluster
 	$(MAKE) kind-deploy
 
@@ -347,14 +340,14 @@ kind-vcluster-scale-test: kind-cluster-check ## Run Service traffic and churn ac
 	PYTHONDONTWRITEBYTECODE=1 python3 hack/e2e/vcluster-scale.py --context "$(KIND_CONTEXT)" $(VCLUSTER_SCALE_FLAGS)
 
 .PHONY: kind-e2e-test
-kind-e2e-test: ## Recreate kind, deploy MIsoKube, and run the legacy connectivity suite
+kind-e2e-test: ## Recreate kind, deploy MisoKube, and run the legacy connectivity suite
 	-$(MAKE) kind-cluster-delete
 	$(MAKE) kind-e2e
 	$(MAKE) kind-e2e-fixtures
 	$(MAKE) kind-connectivity-test
 
 .PHONY: kind-redeploy
-kind-redeploy: ## Rebuild local images, reload them into kind, and restart MIsoKube
+kind-redeploy: ## Rebuild local images, reload them into kind, and restart MisoKube
 	$(MAKE) kind-deploy
 
 .PHONY: kind-undeploy
@@ -363,7 +356,7 @@ kind-undeploy: kind-cluster-check ## Remove daemon + orchestrator local E2E runt
 	-kubectl --context $(KIND_CONTEXT) delete mutatingwebhookconfiguration $(WEBHOOK_CONFIGURATION)
 
 .PHONY: kind-status
-kind-status: kind-cluster-check ## Show local MIsoKube E2E status
+kind-status: kind-cluster-check ## Show local MisoKube E2E status
 	kubectl --context $(KIND_CONTEXT) get nodes
 	kubectl --context $(KIND_CONTEXT) get daemonset daemon
 	kubectl --context $(KIND_CONTEXT) get deployment orchestrator
@@ -385,22 +378,3 @@ kind-logs-orchestrator: kind-cluster-check ## Show orchestrator logs
 .PHONY: run-orchestrator
 run-orchestrator: ## Run orchestrator outside the cluster
 	$(GO) run ./cmd/orchestrator
-
-
-##@ eBPF testing
-
-.PHONY: ebpf-cluster
-ebpf-cluster: ## Create the separate eBPF test kind cluster
-	$(MAKE) -C eBPF_test cluster
-
-.PHONY: ebpf-cluster-delete
-ebpf-cluster-delete: ## Delete the separate eBPF test kind cluster
-	$(MAKE) -C eBPF_test cluster-delete
-
-.PHONY: ebpf-deploy
-ebpf-deploy: ## Build and deploy the eBPF firewall to the test cluster
-	$(MAKE) -C eBPF_test deploy
-
-.PHONY: ebpf-clean
-ebpf-clean: ## Clean the eBPF test environment
-	$(MAKE) -C eBPF_test nuke

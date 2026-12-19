@@ -8,38 +8,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-func isMapped[K, V comparable](
-	target V,
-	values map[K]V,
-) bool {
-	for _, value := range values {
-		if value == target {
-			return true
-		}
-	}
-
-	return false
-}
-
-func isMapSubset[K, V comparable](
-	values map[K]V,
-	subset map[K]V,
-) bool {
-	if len(subset) > len(values) {
-		return false
-	}
-
-	for key, expected := range subset {
-		value, found := values[key]
-
-		if !found || value != expected {
-			return false
-		}
-	}
-
-	return true
-}
-
 func checkNodeZones(
 	nodeList []corev1.Node,
 	status misokubev1.TenantStatus,

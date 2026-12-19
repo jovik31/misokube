@@ -1,4 +1,4 @@
-"""Private Docker Hub handoff used by lab.py. The release file contains only digests."""
+"""Validate Docker Hub releases, verify pull access and publish private lab builds."""
 import base64
 import getpass
 import http.client
@@ -22,10 +22,12 @@ def repository_name(value):
 
 
 def release_images(release):
-    repo = repository_name(release["repository"])
-    digests = release["digests"]
-    if set(digests) != set(COMPONENTS) or any(
-        not re.fullmatch(r"sha256:[a-f0-9]{64}", digest) for digest in digests.values()
+    if not isinstance(release, dict):
+        raise ValueError("Expected a MisoKube release object")
+    repo = repository_name(release.get("repository"))
+    digests = release.get("digests")
+    if not isinstance(digests, dict) or set(digests) != set(COMPONENTS) or any(
+        not isinstance(digest, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest) for digest in digests.values()
     ) or len(set(digests.values())) != len(COMPONENTS):
         raise ValueError("Expected four distinct MisoKube image digests")
     return {"MISOKUBE_" + name.upper().replace("-", "_") + "_IMAGE":
@@ -119,14 +121,30 @@ def publish(args):
     print(f"Published all four images. Transfer {args.output} to the cluster operator.")
 
 
-def pull_config(release, username, token_file):
-    repo = repository_name(release["repository"])
-    _, auth = credentials(username, token_file, "read-only")
+def verify_pulls(release, authorization=None):
+    release_images(release)
+    repo = release["repository"]
     result = request("auth.docker.io", f"/token?service=registry.docker.io&scope=repository:{repo}:pull",
-                     authorization="Basic " + auth)
+                     authorization=authorization)
     for digest in release["digests"].values():
         actual = request("registry-1.docker.io", f"/v2/{repo}/manifests/{digest}",
                          authorization="Bearer " + result["token"], head=True)
         if actual != digest:
             raise RuntimeError(f"Docker Hub did not confirm {repo}@{digest}")
+
+
+def pull_config(release, username, token_file):
+    _, auth = credentials(username, token_file, "read-only")
+    verify_pulls(release, "Basic " + auth)
     return docker_config(auth)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("Usage: dockerhub.py IMAGES_JSON")
+    try:
+        images = release_images(json.loads(Path(sys.argv[1]).read_text()))
+    except (OSError, ValueError) as error:
+        sys.exit(f"Invalid release file. {error}")
+    for key, image in images.items():
+        print(f"{key}={image}")

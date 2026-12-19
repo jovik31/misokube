@@ -32,9 +32,9 @@ spec:
   validations:
   - expression: >-
       variables.subresource ||
-      (object.metadata.name != 'kube-system' &&
+      (!(object.metadata.name in ['kube-system', 'misokube-system']) &&
       variables.registration.hasValue() && variables.registration == variables.tenant &&
-      variables.tenant.value() != 'default' &&
+      !(variables.tenant.value() in ['default', 'system']) &&
       variables.tenant.value().matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'))
     message: A vCluster Namespace requires matching tenant and registration values for a named tenant.
   - expression: >-

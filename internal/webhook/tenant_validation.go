@@ -12,6 +12,7 @@ import (
 )
 
 func (ws *WebhookServer) validateTenant(
+	ctx context.Context,
 	admissionRequest *admissionv1.AdmissionRequest,
 ) (*admissionv1.AdmissionResponse, error) {
 	var tenant misokubev1.Tenant
@@ -26,11 +27,11 @@ func (ws *WebhookServer) validateTenant(
 		)
 	}
 
-	nodes, err := ws.kubernetsClientset.
+	nodes, err := ws.kubernetesClientset.
 		CoreV1().
 		Nodes().
 		List(
-			context.TODO(),
+			ctx,
 			metav1.ListOptions{},
 		)
 	if err != nil {

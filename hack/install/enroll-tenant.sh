@@ -11,7 +11,8 @@ api_namespace=$2
 tenant=$3
 label='^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
 if ! [[ "$api_namespace" =~ $label && ${#api_namespace} -le 63 &&
-        "$tenant" =~ $label && ${#tenant} -le 53 && "$tenant" != default && "$tenant" != kube-* ]]; then
+        "$tenant" =~ $label && ${#tenant} -le 53 && "$tenant" != default &&
+        "$tenant" != system && "$tenant" != kube-* && "misokube-$tenant" != "$api_namespace" ]]; then
     printf '%s\n' 'Use a valid API namespace and a non-reserved tenant name of up to 53 characters' >&2
     exit 2
 fi

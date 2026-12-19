@@ -9,8 +9,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-import dockerhub
 import lab
+from lab import dockerhub
 
 
 def release():
@@ -146,6 +146,44 @@ class LabWorkflow(unittest.TestCase):
             args.lab_addons = True
             self.assertEqual(lab.missing_addons(args), ["storage", "metrics"])
 
+    def test_public_pulls_without_credentials(self):
+        manifest = release()
+        with patch.object(dockerhub, "request", side_effect=[{"token": "anonymous"}, *manifest["digests"].values()]) as req:
+            dockerhub.verify_pulls(manifest)
+            self.assertIsNone(req.call_args_list[0].kwargs["authorization"])
+            self.assertEqual(req.call_count, 5)
+        with patch.object(lab, "run"), patch.object(lab, "kubectl", return_value="") as k:
+            lab.install_secrets(SimpleNamespace(), Path("/unused"), None)
+            self.assertFalse(any("apply" in call.args for call in k.call_args_list))
+            self.assertEqual(sum("create" in call.args for call in k.call_args_list), 3)
+
+    def test_reserved_names(self):
+        for args in ([lab.INSTALL / "enroll-tenant.sh", "host", "misokube-system", "system"],
+                     [lab.INSTALL / "enroll-tenant.sh", "host", "misokube-blue", "blue"],
+                     [lab.HERE / "create-tenant.sh", "--context", "host", "--tenant", "system"]):
+            cmd = subprocess.run(["bash", *args], capture_output=True, text=True)
+            self.assertEqual(cmd.returncode, 2)
+            self.assertRegex(cmd.stderr, "reserved|Usage")
+
+    def test_release_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            images = Path(tmp) / "images.json"
+            images.write_text(json.dumps(release()))
+            env = dict(os.environ, MISOKUBE_IMAGES_FILE=str(images), MISOKUBE_POD_CIDR="10.244.0.0/16",
+                       VCLUSTER_HOST_API_IP="192.0.2.11", VCLUSTER_EXTERNAL_HOST="192.0.2.12")
+            for name in dockerhub.release_images(release()):
+                env.pop(name, None)
+            cmd = ["bash", lab.INSTALL / "production.sh", "render"]
+            output = subprocess.run(cmd, check=True, capture_output=True, text=True, env=env).stdout
+            for ref in dockerhub.release_images(release()).values():
+                self.assertEqual(output.count(ref), 1)
+            env["MISOKUBE_CNI_IMAGE"] = "different"
+            self.assertIn("conflicts", subprocess.run(cmd, capture_output=True, text=True, env=env).stderr)
+            del env["MISOKUBE_CNI_IMAGE"]
+            for malformed in ([], {}, dict(release(), digests=None), dict(release(), repository="bad\nname")):
+                images.write_text(json.dumps(malformed))
+                self.assertNotEqual(subprocess.run(cmd, capture_output=True, env=env).returncode, 0)
+
     def test_render_pull_secret(self):
         env = dict(os.environ, **dockerhub.release_images(release()), MISOKUBE_POD_CIDR="10.244.0.0/16",
                    VCLUSTER_HOST_API_IP="192.0.2.11", VCLUSTER_EXTERNAL_HOST="192.0.2.12")
@@ -162,10 +200,10 @@ class LabWorkflow(unittest.TestCase):
             root = Path(tmp)
             images = root / "images.json"
             images.write_text(json.dumps(release()))
-            args = SimpleNamespace(images=images, context="host", pod_cidr="10.244.0.0/16",
+            args = SimpleNamespace(images=images, context="host", pod_cidr="10.244.0.0/16", public=False,
                                    api_ip="192.0.2.11", external_host="192.0.2.12")
             nodes = [{"metadata": {"labels": labels}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
-                     for labels in ({"node-role.kubernetes.io/control-plane": ""}, {}, {})]
+                     for labels in ({"node-role.kubernetes.io/control-plane": "true"}, {}, {})]
             original = lab.run
 
             def local_only(*cmd, **kwargs):

@@ -24,8 +24,13 @@ spec:
       dnsPolicy: ClusterFirstWithHostNet
       securityContext:
         fsGroup: 10001
-      nodeSelector:
-        node-role.kubernetes.io/control-plane: ""
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node-role.kubernetes.io/control-plane
+                    operator: Exists
       tolerations:
         - key: node-role.kubernetes.io/control-plane
           operator: Exists
@@ -37,7 +42,7 @@ spec:
             defaultMode: 0440
       containers:
         - name: tenant-api
-          image: tenant-api:ebpf-refactor-v2
+          image: localhost/misokube/tenant-api:dev
           imagePullPolicy: Never
           volumeMounts:
             - name: tenant-api-tls

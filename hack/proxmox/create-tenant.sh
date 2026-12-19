@@ -29,7 +29,7 @@ while (( $# )); do
     esac
 done
 if [[ -z ${context//[[:space:]]/} || ! $tenant =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ||
-      ${#tenant} -gt 53 || $tenant == default || $tenant == kube-* || ! $workers =~ ^[1-9][0-9]*$ ]]; then
+      ${#tenant} -gt 53 || $tenant == default || $tenant == system || $tenant == kube-* || ! $workers =~ ^[1-9][0-9]*$ ]]; then
     usage >&2
     exit 2
 fi

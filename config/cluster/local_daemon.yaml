@@ -1,4 +1,4 @@
-# Local MIsoKube end-to-end deployment.
+# Local MisoKube end-to-end deployment.
 #
 # Generated ClusterRoles are intentionally NOT duplicated here.
 # Before applying this file:
@@ -8,13 +8,13 @@
 #   kubectl apply -f config/rbac/orchestrator
 #
 # This manifest installs:
-#   - the MIsoKube CNI binary/config on every node;
-#   - one MIsoKube daemon per Linux node;
-#   - one MIsoKube orchestrator for Tenant -> Node assignment;
+#   - the MisoKube CNI binary/config on every node;
+#   - one MisoKube daemon per Linux node;
+#   - one MisoKube orchestrator for Tenant -> Node assignment;
 #   - one webhook Service for tenant Pod admission.
 #
 # The kind cluster used for this E2E deployment must have the default CNI
-# disabled so MIsoKube can own Pod networking.
+# disabled so MisoKube can own Pod networking.
 
 apiVersion: v1
 kind: ServiceAccount
@@ -177,7 +177,7 @@ spec:
 
       initContainers:
         - name: install-cni-plugin
-          image: joaoribeiro0406/misokube-cni:rename-v1
+          image: localhost/misokube/cni:dev
           imagePullPolicy: IfNotPresent
 
           command:
@@ -227,7 +227,7 @@ spec:
 
       containers:
         - name: daemon
-          image: joaoribeiro0406/misokube-daemon:rename-v1
+          image: localhost/misokube/daemon:dev
           imagePullPolicy: IfNotPresent
 
           command:
@@ -357,7 +357,7 @@ spec:
       serviceAccountName: orchestrator-service-account
 
       # The admission webhook must be reachable before tenant Pod
-      # networking is available. Do not depend on the MIsoKube CNI.
+      # networking is available. Do not depend on the MisoKube CNI.
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
 
@@ -379,7 +379,7 @@ spec:
 
       containers:
         - name: orchestrator
-          image: joaoribeiro0406/misokube-orchestrator:rename-v1
+          image: localhost/misokube/orchestrator:dev
           imagePullPolicy: IfNotPresent
 
           command:

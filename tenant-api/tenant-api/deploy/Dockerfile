@@ -1,16 +1,16 @@
-FROM golang:1.27.4-bookworm AS builder
+FROM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS builder
 
 WORKDIR /app
+ARG TARGETARCH
+RUN test "$TARGETARCH" = amd64 || { echo "MisoKube requires linux/amd64" >&2; exit 1; }
 
 COPY go.mod go.sum ./
-RUN go mod download
+RUN go mod download && go mod verify
 COPY . .
 
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o tenant-api ./main.go
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -mod=readonly -trimpath -buildvcs=false -o tenant-api .
 
-# ---
-
-FROM alpine:3.25.0
+FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
 ARG VCLUSTER_CHART_VERSION=0.37.8
 ARG VCLUSTER_CHART_SHA256=c61e7d6c148a2a8aa405e48275dd60a302912c251273aa022621dcf2ef323a96

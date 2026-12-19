@@ -28,6 +28,8 @@ func main() {
 		Addr:              address,
 		Handler:           server.SetupRouter(token),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		IdleTimeout:       time.Minute,
 		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12},
 	}
 	log.Printf("Starting tenant API HTTPS listener on %s", address)

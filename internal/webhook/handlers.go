@@ -44,18 +44,6 @@ func (ws *WebhookServer) admissionValidationHandler(
 	var err error
 
 	switch requestAdmissionReview.Request.Kind {
-	case daemonsetGVK:
-		admissionResponse = createAdmissionResponse(
-			true,
-			"DaemonSet is valid",
-		)
-
-	case deploymentGVK:
-		admissionResponse = createAdmissionResponse(
-			true,
-			"Deployment is valid",
-		)
-
 	case podGVK:
 		admissionResponse, err = ws.admitPod(
 			r.Context(),
@@ -64,13 +52,14 @@ func (ws *WebhookServer) admissionValidationHandler(
 
 	case tenantGVK:
 		admissionResponse, err = ws.validateTenant(
+			r.Context(),
 			requestAdmissionReview.Request,
 		)
 
 	default:
 		admissionResponse = createAdmissionResponse(
 			true,
-			"resource is not managed by MIsoKube",
+			"resource is not managed by MisoKube",
 		)
 	}
 

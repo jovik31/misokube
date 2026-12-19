@@ -21,7 +21,7 @@ if [[ "$mode" != render ]]; then
     legacy_daemon=$(kubectl --context "$2" -n default get daemonset daemon --ignore-not-found \
         -o 'jsonpath={.spec.template.spec.serviceAccountName}')
     if [[ "$legacy_daemon" == daemon-service-account ]]; then
-        printf '%s\n' 'Migrate the existing MIsoKube installation in default before installing in misokube-system.' >&2
+        printf '%s\n' 'Migrate the existing MisoKube installation in default before installing in misokube-system.' >&2
         exit 1
     fi
 fi
@@ -36,6 +36,18 @@ bootstrap() {
 if [[ "$mode" == bootstrap ]]; then
     bootstrap "$2"
     exit 0
+fi
+
+if [[ -n ${MISOKUBE_IMAGES_FILE:-} ]]; then
+    # Only the four fixed keys and validated references leave the JSON reader.
+    settings=$(python3 -B "$root/hack/install/dockerhub.py" "$MISOKUBE_IMAGES_FILE")
+    while IFS='=' read -r name image; do
+        if [[ -n ${!name:-} && ${!name} != "$image" ]]; then
+            echo "$name conflicts with MISOKUBE_IMAGES_FILE" >&2
+            exit 2
+        fi
+        export "$name=$image"
+    done <<< "$settings"
 fi
 
 for variable in MISOKUBE_DAEMON_IMAGE MISOKUBE_ORCHESTRATOR_IMAGE MISOKUBE_CNI_IMAGE MISOKUBE_TENANT_API_IMAGE; do
@@ -96,16 +108,16 @@ resources:
   - tenant-api.yaml
   - tenant-api-service.yaml
 images:
-  - name: joaoribeiro0406/misokube-daemon
+  - name: localhost/misokube/daemon
     newName: "${MISOKUBE_DAEMON_IMAGE%@*}"
     digest: "${MISOKUBE_DAEMON_IMAGE##*@}"
-  - name: joaoribeiro0406/misokube-orchestrator
+  - name: localhost/misokube/orchestrator
     newName: "${MISOKUBE_ORCHESTRATOR_IMAGE%@*}"
     digest: "${MISOKUBE_ORCHESTRATOR_IMAGE##*@}"
-  - name: joaoribeiro0406/misokube-cni
+  - name: localhost/misokube/cni
     newName: "${MISOKUBE_CNI_IMAGE%@*}"
     digest: "${MISOKUBE_CNI_IMAGE##*@}"
-  - name: tenant-api
+  - name: localhost/misokube/tenant-api
     newName: "${MISOKUBE_TENANT_API_IMAGE%@*}"
     digest: "${MISOKUBE_TENANT_API_IMAGE##*@}"
 configMapGenerator:

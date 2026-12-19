@@ -55,7 +55,7 @@ func TestAdmitPodAllowsDefaultTenant(t *testing.T) {
 func TestAdmitPodUsesBoundNamespaceInsteadOfPodLabel(t *testing.T) {
 	ctx := context.Background()
 	server := newTestWebhookServer(readyTenant("tenant-a", 1))
-	if _, err := server.kubernetsClientset.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
+	if _, err := server.kubernetesClientset.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{Name: "bound", Labels: map[string]string{tenantmeta.NamespaceTenantLabel: "tenant-a"}},
 	}, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)

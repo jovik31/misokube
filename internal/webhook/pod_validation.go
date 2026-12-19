@@ -40,7 +40,7 @@ func (ws *WebhookServer) admitPod(
 		)
 	}
 
-	namespace, err := ws.kubernetsClientset.CoreV1().Namespaces().Get(ctx, admissionRequest.Namespace, metav1.GetOptions{})
+	namespace, err := ws.kubernetesClientset.CoreV1().Namespaces().Get(ctx, admissionRequest.Namespace, metav1.GetOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("get Pod Namespace %q: %w", admissionRequest.Namespace, err)
 	}

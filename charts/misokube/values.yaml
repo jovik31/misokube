@@ -4,6 +4,9 @@ images:
   cni: ""
   tenantAPI: ""
 
+# Existing registry Secret in the platform namespace. Leave empty for public images.
+imagePullSecret: ""
+
 network:
   podCIDR: ""
   hostAPIIPv4: ""

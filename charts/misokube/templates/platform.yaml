@@ -21,6 +21,9 @@
           {{- end -}}
         {{- end -}}
       {{- end -}}
+      {{- if and $.Values.imagePullSecret (or (eq $object.kind "Deployment") (eq $object.kind "DaemonSet")) -}}
+        {{- $_ := set $object.spec.template.spec "imagePullSecrets" (list (dict "name" $.Values.imagePullSecret)) -}}
+      {{- end -}}
       {{- if and (eq $object.kind "DaemonSet") (eq $object.metadata.name "daemon") -}}
         {{- range $container := $object.spec.template.spec.initContainers -}}
           {{- $_ := set $container "image" $.Values.images.cni -}}

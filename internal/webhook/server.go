@@ -23,7 +23,7 @@ type WebhookServer struct {
 	ready               chan struct{}
 	Server              *http.Server
 	misokubev1Clientset misokubev1clientset.Interface
-	kubernetsClientset  kubernetes.Interface
+	kubernetesClientset kubernetes.Interface
 }
 
 func NewWebhookServer(
@@ -36,7 +36,7 @@ func NewWebhookServer(
 		tlsConfig:           tlsConfig,
 		ready:               make(chan struct{}),
 		misokubev1Clientset: misokubeClient,
-		kubernetsClientset:  k8sClientset,
+		kubernetesClientset: k8sClientset,
 	}
 }
 
@@ -63,9 +63,12 @@ func (ws *WebhookServer) Run(
 	)
 
 	ws.Server = &http.Server{
-		Addr:      ws.port,
-		Handler:   middleware(router),
-		TLSConfig: ws.tlsConfig,
+		Addr:              ws.port,
+		Handler:           middleware(router),
+		TLSConfig:         ws.tlsConfig,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		IdleTimeout:       time.Minute,
 	}
 
 	listener, err := net.Listen("tcp", ws.port)

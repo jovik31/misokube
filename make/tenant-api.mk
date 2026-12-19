@@ -1,10 +1,10 @@
-TENANT_API_IMG ?= tenant-api:ebpf-refactor-v2
+TENANT_API_IMG ?= localhost/misokube/tenant-api:dev
 TENANT_API_DIR ?= tenant-api/tenant-api
 TENANT_API_NAMESPACE ?= default
 
 .PHONY: build-tenant-api
-build-tenant-api: ## Build the refactored tenant API image
-	docker build --network=host \
+build-tenant-api: ## Build the Tenant API image
+	$(DOCKER) build \
 		-f $(TENANT_API_DIR)/deploy/Dockerfile \
 		-t $(TENANT_API_IMG) \
 		$(TENANT_API_DIR)

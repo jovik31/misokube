@@ -4,6 +4,11 @@
   "additionalProperties": false,
   "required": ["images", "network", "secrets"],
   "properties": {
+    "imagePullSecret": {
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^(|[a-z0-9]([-a-z0-9]*[a-z0-9])?)$"
+    },
     "images": {
       "type": "object",
       "additionalProperties": false,

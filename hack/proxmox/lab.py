@@ -15,10 +15,11 @@ import tempfile
 import time
 
 sys.dont_write_bytecode = True
-import dockerhub
-
 HERE = Path(__file__).resolve().parent
 INSTALL = HERE.parent / "install"
+sys.path.insert(0, str(INSTALL))
+import dockerhub
+
 ROOT = HERE.parents[1]
 PLATFORM = "misokube-system"
 PULL_SECRET = "misokube-dockerhub"
@@ -82,6 +83,8 @@ def install_secrets(args, directory, pull_config):
     create("tenant-api-tls", "--type=kubernetes.io/tls", f"--from-file=tls.crt={directory}/tenant-api.crt",
            f"--from-file=tls.key={directory}/tenant-api.key")
     create("tenant-api-auth", f"--from-file=token={directory}/token")
+    if pull_config is None:
+        return
     # Server-side apply keeps registry credentials out of argv and last-applied annotations.
     secret = {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": PULL_SECRET, "namespace": PLATFORM},
               "type": "kubernetes.io/dockerconfigjson",
@@ -158,15 +161,16 @@ def eligible(node):
 
 def install(args, state):
     release = json.loads(args.images.read_text())
+    os.environ.pop("MISOKUBE_IMAGES_FILE", None)
     os.environ.update(dockerhub.release_images(release))
     os.environ.update(MISOKUBE_POD_CIDR=args.pod_cidr, VCLUSTER_HOST_API_IP=args.api_ip,
-                      VCLUSTER_EXTERNAL_HOST=args.external_host, MISOKUBE_IMAGE_PULL_SECRET=PULL_SECRET)
+                      VCLUSTER_EXTERNAL_HOST=args.external_host,
+                      MISOKUBE_IMAGE_PULL_SECRET="" if args.public else PULL_SECRET)
     print("Checking the existing Kubernetes host and rendering the pinned release", flush=True)
     run("bash", INSTALL / "production.sh", "render", stdout=subprocess.DEVNULL)
     run("bash", INSTALL / "preflight.sh", args.context, args.pod_cidr)
     nodes = get(args, "nodes")["items"]
-    if sum(map(worker, nodes)) < 2 or not any(
-            n["metadata"].get("labels", {}).get("node-role.kubernetes.io/control-plane") == "" for n in nodes):
+    if sum(map(worker, nodes)) < 2 or all(map(worker, nodes)):
         raise ValueError("Need a labeled control plane and at least two workers")
     uid = kubectl(args, "get", "namespace", PLATFORM, "--ignore-not-found", "-o", "jsonpath={.metadata.uid}", capture=True)
     marker = state / "platform-uid"
@@ -182,7 +186,11 @@ def install(args, state):
     with tempfile.TemporaryDirectory() as tmp:
         addons = [addon_manifest(name, Path(tmp), args) for name in missing_addons(args)]
     print("Checking read access to all four Docker Hub digests", flush=True)
-    config = dockerhub.pull_config(release, args.pull_user, args.pull_token_file)
+    if args.public:
+        dockerhub.verify_pulls(release)
+        config = None
+    else:
+        config = dockerhub.pull_config(release, args.pull_user, args.pull_token_file)
     state.mkdir(parents=True, exist_ok=True)
     if not uid:
         lab_certificates(state / "tls")
@@ -271,8 +279,10 @@ def main():
         sub.add_argument("--blue", default="blue", help="First tenant name")
         sub.add_argument("--red", default="red", help="Second tenant name")
         sub.add_argument("--cleanup", action="store_true", help="Remove demo Service Namespaces after testing. Keep vClusters.")
-    deploy.add_argument("--images", type=Path, required=True, help="Digest JSON from publish")
-    deploy.add_argument("--pull-user", required=True, help="Docker Hub read-only account")
+    deploy.add_argument("--images", type=Path, required=True, help="Digest JSON from the release or private publisher")
+    access = deploy.add_mutually_exclusive_group(required=True)
+    access.add_argument("--public", action="store_true", help="Verify anonymous Docker Hub access and omit pull credentials")
+    access.add_argument("--pull-user", help="Docker Hub read-only account")
     deploy.add_argument("--pull-token-file", type=Path, help="Read-only token file. Default: hidden prompt")
     deploy.add_argument("--pod-cidr", required=True, help="Cluster-wide IPv4 Pod CIDR")
     deploy.add_argument("--api-ip", required=True, help="Host API IPv4 accessible on TCP 6443 from workers")
@@ -286,6 +296,8 @@ def main():
         return
     if not args.context.strip():
         parser.error("--context must name the host admin context")
+    if args.command == "install" and args.public and args.pull_token_file:
+        parser.error("--pull-token-file requires --pull-user")
     if args.command == "install" and args.insecure_kubelet_tls and not args.lab_addons:
         parser.error("--insecure-kubelet-tls requires --lab-addons")
     if args.blue == args.red or any(

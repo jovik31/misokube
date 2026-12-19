@@ -27,18 +27,6 @@ const (
 )
 
 var (
-	deploymentGVK = metav1.GroupVersionKind{
-		Group:   "apps",
-		Version: "v1",
-		Kind:    "Deployment",
-	}
-
-	daemonsetGVK = metav1.GroupVersionKind{
-		Group:   "apps",
-		Version: "v1",
-		Kind:    "DaemonSet",
-	}
-
 	podGVK = metav1.GroupVersionKind{
 		Group:   "",
 		Version: "v1",

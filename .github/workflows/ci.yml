@@ -19,7 +19,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: MIsoKube
+          - name: MisoKube
             module: .
           - name: Tenant API
             module: tenant-api/tenant-api
@@ -37,6 +37,9 @@ jobs:
         with:
           go-version: '1.27.4'
           cache-dependency-path: ${{ matrix.module }}/go.sum
+      - name: Check formatting
+        if: matrix.module == '.'
+        run: make fmt-check
       - name: Vet
         run: go vet ./...
       - name: Test
@@ -74,7 +77,7 @@ jobs:
           "$RUNNER_TEMP/chart-check/bin/pip" install PyYAML==6.0.2
       - name: Check VM lab scripts without a cluster or registry credentials
         run: |
-          for script in hack/proxmox/*.sh; do bash -n "$script"; done
+          for script in hack/{proxmox,install,e2e}/*.sh; do bash -n "$script"; done
           python3 -B hack/proxmox/test_lab.py
       - name: Render production configuration and compare the Helm chart
         env:
@@ -82,13 +85,11 @@ jobs:
           VCLUSTER_HOST_API_IP: 10.80.1.10
           VCLUSTER_EXTERNAL_HOST: vclusters.example.invalid
         run: |
-          digest=$(printf '%064d' 1)
-          export MISOKUBE_DAEMON_IMAGE="example.invalid/daemon@sha256:$digest"
-          export MISOKUBE_ORCHESTRATOR_IMAGE="example.invalid/orchestrator@sha256:$digest"
-          export MISOKUBE_CNI_IMAGE="example.invalid/cni@sha256:$digest"
-          export MISOKUBE_TENANT_API_IMAGE="example.invalid/tenant-api@sha256:$digest"
-          bash -n hack/install/enroll-tenant.sh
-          make render-production > "$RUNNER_TEMP/misokube.yaml"
+          repo=docker.io/example/misokube
+          export MISOKUBE_DAEMON_IMAGE="$repo@sha256:$(printf '%064d' 1)"
+          export MISOKUBE_ORCHESTRATOR_IMAGE="$repo@sha256:$(printf '%064d' 2)"
+          export MISOKUBE_CNI_IMAGE="$repo@sha256:$(printf '%064d' 3)"
+          export MISOKUBE_TENANT_API_IMAGE="$repo@sha256:$(printf '%064d' 4)"
           cat > "$RUNNER_TEMP/helm-values.yaml" <<EOF
           images:
             daemon: "$MISOKUBE_DAEMON_IMAGE"
@@ -104,7 +105,10 @@ jobs:
           charts=("$RUNNER_TEMP"/charts/misokube-*.tgz)
           test "${#charts[@]}" -eq 1
           helm lint --strict --namespace misokube-system -f "$RUNNER_TEMP/helm-values.yaml" "${charts[0]}"
-          helm template misokube "${charts[0]}" --namespace misokube-system --include-crds \
-            -f "$RUNNER_TEMP/helm-values.yaml" > "$RUNNER_TEMP/misokube-helm.yaml"
-          "$RUNNER_TEMP/chart-check/bin/python" hack/install/check-chart-parity.py \
-            "$RUNNER_TEMP/misokube.yaml" "$RUNNER_TEMP/misokube-helm.yaml"
+          for secret in "" "misokube-dockerhub"; do
+            MISOKUBE_IMAGE_PULL_SECRET="$secret" make render-production > "$RUNNER_TEMP/misokube.yaml"
+            helm template misokube "${charts[0]}" --namespace misokube-system --include-crds \
+              -f "$RUNNER_TEMP/helm-values.yaml" --set-string imagePullSecret="$secret" > "$RUNNER_TEMP/misokube-helm.yaml"
+            "$RUNNER_TEMP/chart-check/bin/python" hack/install/check-chart-parity.py \
+              "$RUNNER_TEMP/misokube.yaml" "$RUNNER_TEMP/misokube-helm.yaml"
+          done

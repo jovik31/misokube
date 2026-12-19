@@ -54,7 +54,7 @@ func CreateTenantHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "zones must be at least 1"})
 		return
 	}
-	if req.Name == "default" || strings.HasPrefix(req.Name, "kube-") {
+	if req.Name == "default" || req.Name == "system" || strings.HasPrefix(req.Name, "kube-") {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "this tenant name is reserved"})
 		return
 	}

@@ -2,7 +2,9 @@
 *
 !go.mod
 !go.sum
-!cmd
+!cmd/daemon
+!cmd/orchestrator
+!cmd/cni
 !internal
 !pkg
 

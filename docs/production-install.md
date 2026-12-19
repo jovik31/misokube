@@ -1,13 +1,13 @@
-# MIsoKube installation
+# MisoKube installation
 
 For an existing Kubernetes lab on VMs, the [Proxmox workflow](../hack/proxmox/README.md)
 automates private Docker Hub publishing, platform installation, tenant
 provisioning and Service tests.
 
 The production manifest targets a fresh Linux amd64 host cluster or an upgrade
-of MIsoKube already installed in `misokube-system`. The legacy install in
+of MisoKube already installed in `misokube-system`. The legacy install in
 `default` needs a migration before switching namespaces. Use a supported host
-Kubernetes release with iptables kube-proxy, the MIsoKube CNI as primary CNI,
+Kubernetes release with iptables kube-proxy, the MisoKube CNI as primary CNI,
 working node metrics, and a default StorageClass for vCluster claims. Start
 with a working control plane and an unconfigured primary CNI. Run the preflight
 against the intended context. It checks node architecture, Pod and Service
