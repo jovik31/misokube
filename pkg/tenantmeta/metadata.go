@@ -1,0 +1,216 @@
+package tenantmeta
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"sort"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
+)
+
+const (
+	// DefaultTenant identifies system Pods and Pods without an explicit tenant.
+	DefaultTenant = "default"
+
+	// PodTenantLabel identifies the tenant that owns a Pod.
+	PodTenantLabel         = "misokube.com/tenant"
+	NamespaceTenantLabel   = PodTenantLabel
+	VClusterAnnotation     = "misokube.com/vcluster"
+	AllowHostDNSAnnotation = "misokube.com/allow-host-dns"
+
+	CoreDNSNamespace   = "kube-system"
+	CoreDNSServiceName = "kube-dns"
+	CoreDNSPodLabel    = "k8s-app"
+
+	// NodeTenantLabelPrefix is the label-name prefix used for Node tenant
+	// membership. The tenant name is appended to this prefix.
+	NodeTenantLabelPrefix = "misokube.com/tenant."
+
+	// NodeVTEPReadyLabel reports that the node-local daemon published valid VTEP
+	// metadata for the Node.
+	NodeVTEPReadyLabel = "misokube.com/vtep-ready"
+
+	// NodePolicyReadyLabel is maintained by the elected orchestrator.
+	NodePolicyReadyLabel = "misokube.com/policy-ready"
+	// The controller reserves this key for a NoSchedule taint. Existing
+	// Pods can be readmitted by kubelet while local policy is rebuilding.
+	NodePolicyTaint = "misokube.com/policy-unavailable"
+
+	// NodeVTEPIPAnnotation stores the node VTEP IP address.
+	NodeVTEPIPAnnotation = "misokube.com/vtep-ip"
+
+	// NodeVTEPMACAnnotation stores the node VTEP MAC address.
+	NodeVTEPMACAnnotation = "misokube.com/vtep-mac"
+)
+
+// RegisteredVCluster resolves a release in an administrator-owned host Namespace.
+func RegisteredVCluster(namespace *corev1.Namespace) string {
+	tenant, err := BoundTenant(namespace)
+	if err != nil || tenant == "" || tenant == DefaultTenant || namespace.Annotations[VClusterAnnotation] != tenant {
+		return ""
+	}
+	return tenant
+}
+
+// VTEP contains node-to-node tunnel endpoint metadata published on a Node.
+type VTEP struct {
+	IP  netip.Addr
+	MAC net.HardwareAddr
+}
+
+// ResolvePodTenant returns the effective tenant identity for a Pod.
+//
+// Pods in kube-system always belong to the default tenant, even if they carry
+// an explicit tenant label. Pods outside kube-system use their tenant label
+// when present; unlabeled Pods belong to the default tenant.
+func ResolvePodTenant(namespace string, labels map[string]string) string {
+	if namespace == "kube-system" {
+		return DefaultTenant
+	}
+
+	if tenant := strings.TrimSpace(labels[PodTenantLabel]); tenant != "" {
+		return tenant
+	}
+
+	return DefaultTenant
+}
+
+// BoundTenant reads the administrator-owned Namespace binding. Only an
+// unregistered Namespace can fall back to the legacy Pod-label path.
+func BoundTenant(namespace *corev1.Namespace) (string, error) {
+	if namespace == nil || namespace.Name == CoreDNSNamespace {
+		return "", nil
+	}
+	tenant, exists := namespace.Labels[NamespaceTenantLabel]
+	if release, registered := namespace.Annotations[VClusterAnnotation]; registered &&
+		(!exists || tenant == "" || tenant == DefaultTenant || release != tenant) {
+		return "", fmt.Errorf("Namespace %q has an inconsistent vCluster tenant binding", namespace.Name)
+	}
+	if !exists {
+		return "", nil
+	}
+	if len(tenant) > 63 || len(validation.IsDNS1123Subdomain(tenant)) != 0 {
+		return "", fmt.Errorf("invalid tenant binding on Namespace %q", namespace.Name)
+	}
+	return tenant, nil
+}
+
+func TenantForPod(pod *corev1.Pod, namespace *corev1.Namespace) (string, error) {
+	tenant, err := BoundTenant(namespace)
+	if err != nil || tenant != "" {
+		return tenant, err
+	}
+	return ResolvePodTenant(pod.Namespace, pod.Labels), nil
+}
+
+// NodeTenantLabel returns the Node label key used to represent membership of
+// one tenant on a Node.
+func NodeTenantLabel(tenant string) (string, error) {
+	tenant = strings.TrimSpace(tenant)
+	if tenant == "" {
+		return "", fmt.Errorf("tenant metadata: tenant name is empty")
+	}
+
+	key := NodeTenantLabelPrefix + tenant
+	if errs := validation.IsQualifiedName(key); len(errs) != 0 {
+		return "", fmt.Errorf("tenant metadata: invalid tenant name %q: %s", tenant, strings.Join(errs, "; "))
+	}
+
+	return key, nil
+}
+
+// HasTenant reports whether labels contain membership for tenant.
+func HasTenant(labels map[string]string, tenant string) bool {
+	key, err := NodeTenantLabel(tenant)
+	if err != nil {
+		return false
+	}
+
+	return labels[key] == "true"
+}
+
+// Tenants returns all MIsoKube tenant names represented by Node membership
+// labels. The returned list is sorted.
+func Tenants(labels map[string]string) []string {
+	out := make([]string, 0)
+
+	for key, value := range labels {
+		if value != "true" || !strings.HasPrefix(key, NodeTenantLabelPrefix) {
+			continue
+		}
+
+		tenant := strings.TrimPrefix(key, NodeTenantLabelPrefix)
+		if tenant == "" {
+			continue
+		}
+
+		out = append(out, tenant)
+	}
+
+	sort.Strings(out)
+	return out
+}
+
+// TenantCount returns the number of MIsoKube tenant memberships on a Node.
+func TenantCount(labels map[string]string) int {
+	count := 0
+	for key, value := range labels {
+		if value == "true" && strings.HasPrefix(key, NodeTenantLabelPrefix) {
+			count++
+		}
+	}
+	return count
+}
+
+// VTEPFromMetadata reads VTEP metadata from Node labels and annotations.
+// ready is false when the daemon has not published a ready VTEP yet.
+func VTEPFromMetadata(labels, annotations map[string]string) (vtep VTEP, ready bool, err error) {
+	if labels[NodeVTEPReadyLabel] != "true" {
+		return VTEP{}, false, nil
+	}
+
+	ipText := annotations[NodeVTEPIPAnnotation]
+	macText := annotations[NodeVTEPMACAnnotation]
+	if ipText == "" || macText == "" {
+		return VTEP{}, false, fmt.Errorf("tenant metadata: VTEP is ready but IP or MAC annotation is missing")
+	}
+
+	ip, err := netip.ParseAddr(ipText)
+	if err != nil {
+		return VTEP{}, false, fmt.Errorf("tenant metadata: parse VTEP IP %q: %w", ipText, err)
+	}
+	if ip.Zone() != "" {
+		return VTEP{}, false, fmt.Errorf("tenant metadata: VTEP IP %q must not contain a zone", ipText)
+	}
+
+	mac, err := net.ParseMAC(macText)
+	if err != nil {
+		return VTEP{}, false, fmt.Errorf("tenant metadata: parse VTEP MAC %q: %w", macText, err)
+	}
+
+	return VTEP{IP: ip.Unmap(), MAC: mac}, true, nil
+}
+
+// VTEPNodeMetadata returns the Node label and annotations that a daemon should
+// publish after it creates its local VTEP.
+func VTEPNodeMetadata(vtep VTEP) (map[string]string, map[string]string, error) {
+	if !vtep.IP.IsValid() || vtep.IP.Zone() != "" {
+		return nil, nil, fmt.Errorf("tenant metadata: invalid VTEP IP")
+	}
+	if len(vtep.MAC) == 0 {
+		return nil, nil, fmt.Errorf("tenant metadata: invalid VTEP MAC")
+	}
+
+	labels := map[string]string{
+		NodeVTEPReadyLabel: "true",
+	}
+	annotations := map[string]string{
+		NodeVTEPIPAnnotation:  vtep.IP.Unmap().String(),
+		NodeVTEPMACAnnotation: vtep.MAC.String(),
+	}
+
+	return labels, annotations, nil
+}

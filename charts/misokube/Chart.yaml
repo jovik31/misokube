@@ -1,0 +1,6 @@
+apiVersion: v2
+name: misokube
+description: MIsoKube host networking and vCluster tenant provisioning
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

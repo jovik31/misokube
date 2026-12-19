@@ -1,0 +1,15 @@
+images:
+  daemon: ""
+  orchestrator: ""
+  cni: ""
+  tenantAPI: ""
+
+network:
+  podCIDR: ""
+  hostAPIIPv4: ""
+  vclusterExternalHost: ""
+
+secrets:
+  webhookTLS: misokube-webhook-tls
+  tenantAPITLS: tenant-api-tls
+  tenantAPIAuth: tenant-api-auth

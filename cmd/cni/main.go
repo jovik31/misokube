@@ -12,22 +12,22 @@ import (
 	"os"
 	"time"
 
-	"github/setera/internal/cniplugin"
+	"github/misokube/internal/cniplugin"
 
 	"github.com/containernetworking/cni/pkg/skel"
 	cniversion "github.com/containernetworking/cni/pkg/version"
 )
 
 func main() {
-    // Initialize logging to file if configured; fallback is stderr.
-    lf := cniplugin.LoadLogFile()
-    if lf != nil {
-        defer lf.Close()
-    }
+	// Initialize logging to file if configured; fallback is stderr.
+	lf := cniplugin.LoadLogFile()
+	if lf != nil {
+		defer lf.Close()
+	}
 
 	opts := cniplugin.Options{
-		SocketPath: "/var/run/setera/setera.sock",
-		Timeout:    5 * time.Second,
+		SocketPath: "/var/run/misokube/misokube.sock",
+		Timeout:    15 * time.Second,
 	}
 
 	skel.PluginMainFuncs(
@@ -49,7 +49,7 @@ func main() {
 			},
 		},
 
-		cniversion.All, "setera cni plugin, delegates cni requests to setera daemon via unix socket",
+		cniversion.All, "misokube cni plugin, delegates cni requests to misokube daemon via unix socket",
 	)
 
 }

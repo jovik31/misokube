@@ -1,0 +1,160 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: misokube-vcluster-services
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["services"]
+      scope: Namespaced
+  variables:
+  - name: registered
+    expression: >-
+      has(namespaceObject.metadata.annotations) &&
+      'misokube.com/vcluster' in namespaceObject.metadata.annotations
+  # The pinned syncer caches the discovered CIDR on its API Service.
+  - name: annotations
+    expression: object.metadata.?annotations.orValue({})
+  - name: oldAnnotations
+    expression: "oldObject == null ? {} : oldObject.metadata.?annotations.orValue({})"
+  - name: cacheServiceCIDR
+    expression: >-
+      oldObject != null &&
+      request.userInfo.username == 'system:serviceaccount:' + request.namespace + ':vc-' + object.metadata.name &&
+      oldObject.spec == object.spec &&
+      oldObject.metadata.?labels == object.metadata.?labels &&
+      oldObject.metadata.?ownerReferences == object.metadata.?ownerReferences &&
+      oldObject.metadata.?finalizers == object.metadata.?finalizers &&
+      variables.annotations.all(k, k == 'vcluster.loft.sh/service-cidr' ||
+        (k in variables.oldAnnotations && variables.annotations[k] == variables.oldAnnotations[k])) &&
+      variables.oldAnnotations.all(k, k == 'vcluster.loft.sh/service-cidr' || k in variables.annotations)
+  validations:
+  - expression: >-
+      !variables.registered || !has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0
+    message: Services in a vCluster Namespace cannot set externalIPs.
+  - expression: >-
+      !variables.registered || object.spec.type in ['ClusterIP', 'ExternalName'] ||
+      (object.spec.type == 'NodePort' &&
+      (authorizer.group('misokube.com').resource('tenants').check('create').allowed() || variables.cacheServiceCIDR) &&
+      object.metadata.name == namespaceObject.metadata.annotations['misokube.com/vcluster'] &&
+      has(object.spec.selector) && size(object.spec.selector) == 2 &&
+      'app' in object.spec.selector && object.spec.selector['app'] == 'vcluster' &&
+      'release' in object.spec.selector && object.spec.selector['release'] == object.metadata.name &&
+      size(object.spec.ports) <= 2 &&
+      object.spec.ports.exists(p, has(p.name) && p.name == 'https' && p.port == 443) &&
+      object.spec.ports.all(p, has(p.name) && p.protocol == 'TCP' && p.targetPort == 8443 &&
+        ((p.name == 'https' && p.port == 443) || (p.name == 'kubelet' && p.port == 10250))))
+    message: Only authorized tenant provisioners can expose the registered vCluster HTTPS API as a NodePort.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: misokube-vcluster-services
+spec:
+  policyName: misokube-vcluster-services
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: misokube-vcluster-api-pods
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["pods"]
+      scope: Namespaced
+  matchConditions:
+  - name: external-api-selector
+    expression: >-
+      has(object.metadata.labels) &&
+      object.metadata.labels[?'app'].orValue('') == 'vcluster' &&
+      'release' in object.metadata.labels
+  variables:
+  - name: release
+    expression: >-
+      namespaceObject != null && has(namespaceObject.metadata.annotations) ?
+      namespaceObject.metadata.annotations[?'misokube.com/vcluster'].orValue('') : ''
+  - name: statefulSet
+    expression: >-
+      has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(o,
+        o.apiVersion == 'apps/v1' && o.kind == 'StatefulSet' && o.name == variables.release &&
+        o.?controller.orValue(false) && o.uid != '')
+  - name: replicaSet
+    expression: >-
+      has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(o,
+        o.apiVersion == 'apps/v1' && o.kind == 'ReplicaSet' && o.name.startsWith(variables.release + '-') &&
+        o.?controller.orValue(false) && o.uid != '')
+  - name: controller
+    expression: >-
+      request.userInfo.username == 'system:kube-controller-manager' ||
+      (variables.statefulSet && request.userInfo.username == 'system:serviceaccount:kube-system:statefulset-controller') ||
+      (variables.replicaSet && request.userInfo.username == 'system:serviceaccount:kube-system:replicaset-controller')
+  validations:
+  - expression: >-
+      variables.release == '' || object.metadata.labels.release != variables.release ||
+      object.spec.serviceAccountName == 'vc-' + variables.release &&
+      (variables.statefulSet || variables.replicaSet) &&
+      (variables.controller ||
+       (oldObject != null && has(oldObject.metadata.labels) &&
+        oldObject.metadata.labels[?'app'].orValue('') == 'vcluster' &&
+        oldObject.metadata.labels[?'release'].orValue('') == variables.release &&
+        oldObject.metadata.?ownerReferences == object.metadata.?ownerReferences))
+    message: The registered API Service selector is reserved for its native vCluster controller Pods.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: misokube-vcluster-api-pods
+spec:
+  policyName: misokube-vcluster-api-pods
+  validationActions: [Deny]
+---
+# Tolerations can be appended after Pod creation. Enforce this on both
+# operations, including after any mutating admission plugins have run.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: misokube-worker-eligibility
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["pods"]
+      scope: Namespaced
+  matchConditions:
+  - name: outside-kube-system
+    expression: request.namespace != 'kube-system'
+  # Resolve the Namespace in validation. A Pod does not need to carry a
+  # tenant label itself when the Namespace identifies its tenant.
+  variables:
+  - name: tenantPod
+    expression: >-
+      (namespaceObject != null && has(namespaceObject.metadata.labels) &&
+        namespaceObject.metadata.labels[?'misokube.com/tenant'].orValue('default') != 'default') ||
+      (has(object.metadata.labels) &&
+        object.metadata.labels[?'misokube.com/tenant'].orValue('default') != 'default')
+  validations:
+  - expression: >-
+      !variables.tenantPod || !has(object.spec.tolerations) || object.spec.tolerations.all(t,
+        !(t.?effect.orValue('') in ['', 'NoSchedule'] &&
+          t.?key.orValue('') in ['', 'misokube.com/policy-unavailable']))
+    message: Tenant Pods cannot tolerate the MisoKube worker policy taint, including by wildcard.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: misokube-worker-eligibility
+spec:
+  policyName: misokube-worker-eligibility
+  validationActions: [Deny]

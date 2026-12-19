@@ -1,2 +1,87 @@
+# MisoKube
 
+MisoKube's primary contribution is **automated tenant-aware dataplane isolation**.
+A cluster administrator enrolls a host Namespace and provisions a tenant.
+From then on, the tenant deploys ordinary Kubernetes workloads and Services
+through its vCluster. MisoKube derives and enforces the tenant boundary as
+those resources change, without requiring per-tenant or per-application
+`NetworkPolicy` objects.
 
+## Architecture
+
+```mermaid
+flowchart TD
+    Admin["Cluster administrator"] -->|Enroll| Binding["Host Namespace binding"]
+    Admin -->|Provision| API["Tenant API and orchestrator"]
+    API --> Cluster["vCluster on assigned workers"]
+    Binding --> Agent["NodeAgent on each worker"]
+    Cluster -->|Synced Pods and Services| Agent
+    Agent -->|Policy heartbeat| Lease["Host Lease for worker eligibility"]
+    CNI["Local CNI attachments"] --> Agent
+    Agent --> Direct["eBPF checks Pod identity and tenant"]
+    Agent --> Service["nftables checks Service access and replies"]
+```
+
+When a tenant adds a replica, the NodeAgent verifies the new Pod's identity
+and updates the Service's authorized backends. If the tenant deletes the
+Service, the agent withdraws its grant on reconciliation. All tenants on a
+worker share one VXLAN tunnel endpoint. This design assumes trusted workers,
+host control-plane components and an underlay restricted to authorized peers.
+
+A worker that loses the host API rejects new network attachments when live
+checks fail. On a failed policy refresh, the NodeAgent attempts to withdraw
+existing permissions. A separate heartbeat lets the scheduler avoid stale
+workers. Kernel deadlines limit stale access if the agent stalls. Detection
+takes time and a partition can interrupt legitimate traffic.
+
+## Security boundary
+
+The [threat model](docs/threat-model.md) covers hostile tenant administrators
+and workloads on managed, unfragmented IPv4 TCP and UDP paths. Applications
+in the same tenant can reach one another directly. The boundary depends on
+host authority, worker integrity and a restricted underlay. It provides
+neither payload encryption nor instantaneous revocation.
+
+The [attack register](docs/threat-model.md#threat-register) maps each
+attacker's required access to the impact, mitigation, evidence and remaining
+action. Start with [critical paths that need independent checks](docs/threat-model.md#which-attacks-need-work-first).
+Before sharing workers, check the [deployment gates](docs/threat-model.md#deployment-gates)
+and record [which paths were actually verified](docs/threat-model.md#deployment-decision-record).
+The model also covers [tenant responsibilities](docs/threat-model.md#tenant-operating-rules)
+and [incident response](docs/threat-model.md#incident-response).
+
+## Validation
+
+The [two-worker host checks](docs/service-review-findings.md#host-network-checks-at-c3554aa)
+at `c3554aa` exercised the worker policy changes together with the UDP
+forwarding fix. The cluster passed cross-worker Pod IP, Service, DNS and
+tenant admission readiness checks.
+
+The 12 December worker-policy build based on `9c823fc` passed all 21
+acceptance cases across two runs on a two-worker kind cluster with two
+vClusters. The partition test caught loss of policy eligibility while
+Kubernetes still reported the worker Ready.
+[Worker eligibility and recovery](docs/vcluster-service-specification.md#worker-eligibility-and-attachment) ·
+[Partition test evidence](docs/service-review-findings.md#worker-partition-test-on-12-december-2026)
+
+The archived release rehearsal at `9c823fc` tested managed IPv4 Pod traffic and selector-backed
+TCP and UDP ClusterIP Services across three vClusters. All 8,022 probes
+matched expectations through Service changes and worker joins and removals.
+[How isolation works](docs/vcluster-service-specification.md#automated-tenant-aware-dataplane-isolation) ·
+[Threat model and security invariants](docs/threat-model.md) ·
+[Results and scope](docs/service-review-findings.md#qualified-kind-release)
+
+## Install and verify
+
+- [Publish private Docker Hub images, install on an existing Kubernetes lab and test two tenants on Proxmox VMs](hack/proxmox/README.md)
+- [Operator installation, Helm and kind release rehearsal](docs/production-install.md)
+- [Tenant API and vCluster provisioning](tenant-api/README.md)
+- [Service packet paths](docs/vcluster-service-specification.md#control-plane-and-packet-path)
+- [Acceptance tests](docs/vcluster-service-specification.md#acceptance-checks)
+- [Service decisions and packet counters](docs/vcluster-service-specification.md#inspect-a-decision)
+
+NodeAgents write Service policy decisions and reconciliation summaries to their
+logs. Packet and byte counters are available in worker-local nftables chains.
+
+For installations that used an older admission webhook, check the cluster's
+CA bundle for the [historical public key and recovery procedure](docs/webhook-credential-exposure.md).

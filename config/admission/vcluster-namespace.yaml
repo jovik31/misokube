@@ -1,0 +1,62 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: misokube-vcluster-namespace
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["namespaces", "namespaces/status", "namespaces/finalize"]
+      scope: Cluster
+  matchConditions:
+  - name: vcluster-registration
+    expression: >-
+      (has(object.metadata.annotations) && 'misokube.com/vcluster' in object.metadata.annotations) ||
+      (oldObject != null && has(oldObject.metadata.annotations) && 'misokube.com/vcluster' in oldObject.metadata.annotations)
+  variables:
+  - name: subresource
+    expression: has(request.subResource) && request.subResource != ''
+  - name: registration
+    expression: object.metadata.?annotations[?'misokube.com/vcluster']
+  - name: tenant
+    expression: object.metadata.?labels[?'misokube.com/tenant']
+  - name: podSecurity
+    expression: object.metadata.?labels[?'pod-security.kubernetes.io/enforce']
+  - name: oldRegistration
+    expression: "oldObject == null ? optional.none() : oldObject.metadata.?annotations[?'misokube.com/vcluster']"
+  - name: oldTenant
+    expression: "oldObject == null ? optional.none() : oldObject.metadata.?labels[?'misokube.com/tenant']"
+  validations:
+  - expression: >-
+      variables.subresource ||
+      (object.metadata.name != 'kube-system' &&
+      variables.registration.hasValue() && variables.registration == variables.tenant &&
+      variables.tenant.value() != 'default' &&
+      variables.tenant.value().matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'))
+    message: A vCluster Namespace requires matching tenant and registration values for a named tenant.
+  - expression: >-
+      variables.subresource || oldObject == null ||
+      (variables.oldTenant == variables.tenant &&
+      (!variables.oldRegistration.hasValue() || variables.oldRegistration == variables.registration))
+    message: A vCluster registration cannot change tenants or assign a new tenant to an existing Namespace.
+  - expression: >-
+      variables.subresource || variables.podSecurity.orValue('') in ['baseline', 'restricted']
+    message: A vCluster Namespace requires Baseline or Restricted Pod Security enforcement.
+  # Status and finalization must preserve the metadata even when an existing Namespace is malformed.
+  - expression: >-
+      !variables.subresource ||
+      (variables.registration == variables.oldRegistration &&
+      variables.tenant == variables.oldTenant &&
+      variables.podSecurity == oldObject.metadata.?labels[?'pod-security.kubernetes.io/enforce'])
+    message: Namespace subresource updates must preserve vCluster tenant and Pod Security metadata.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: misokube-vcluster-namespace
+spec:
+  policyName: misokube-vcluster-namespace
+  validationActions: [Deny]

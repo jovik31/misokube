@@ -1,0 +1,75 @@
+{{- /* The package script copies the canonical manifests into files/. */ -}}
+{{- $sources := list "daemon-role.yaml" "orchestrator-role.yaml" "vcluster-namespace.yaml" "vcluster-services.yaml" "runtime.yaml" "tenant-api-rbac.yaml" "tenant-api-deployment.yaml" "tenant-api-service.yaml" -}}
+{{- range $source := $sources -}}
+  {{- $contents := $.Files.Get (printf "files/%s" $source) -}}
+  {{- if not $contents -}}
+    {{- fail (printf "%s is missing; build the chart with make package-helm" $source) -}}
+  {{- end -}}
+  {{- range $yaml := splitList "\n---\n" $contents -}}
+    {{- $object := fromYaml $yaml -}}
+    {{- if hasKey $object "Error" -}}
+      {{- fail (printf "parse %s: %s" $source $object.Error) -}}
+    {{- end -}}
+    {{- if $object.kind -}}
+      {{- if hasKey $object.metadata "namespace" -}}
+        {{- $_ := set $object.metadata "namespace" $.Release.Namespace -}}
+      {{- end -}}
+      {{- if or (eq $object.kind "ClusterRoleBinding") (eq $object.kind "RoleBinding") -}}
+        {{- range $subject := $object.subjects -}}
+          {{- if and (eq $subject.kind "ServiceAccount") (eq $subject.namespace "default") -}}
+            {{- $_ := set $subject "namespace" $.Release.Namespace -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+      {{- if and (eq $object.kind "DaemonSet") (eq $object.metadata.name "daemon") -}}
+        {{- range $container := $object.spec.template.spec.initContainers -}}
+          {{- $_ := set $container "image" $.Values.images.cni -}}
+        {{- end -}}
+        {{- range $container := $object.spec.template.spec.containers -}}
+          {{- if eq $container.name "daemon" -}}
+            {{- $_ := set $container "image" $.Values.images.daemon -}}
+            {{- range $env := $container.env -}}
+              {{- if eq $env.name "CLUSTER_POD_CIDR" -}}
+                {{- $_ := set $env "value" $.Values.network.podCIDR -}}
+              {{- end -}}
+            {{- end -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+      {{- if and (eq $object.kind "Deployment") (eq $object.metadata.name "orchestrator") -}}
+        {{- range $container := $object.spec.template.spec.containers -}}
+          {{- if eq $container.name "orchestrator" -}}
+            {{- $_ := set $container "image" $.Values.images.orchestrator -}}
+          {{- end -}}
+        {{- end -}}
+        {{- range $volume := $object.spec.template.spec.volumes -}}
+          {{- if eq $volume.name "webhook-tls" -}}
+            {{- $_ := set $volume.secret "secretName" $.Values.secrets.webhookTLS -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+      {{- if and (eq $object.kind "Deployment") (eq $object.metadata.name "tenant-api") -}}
+        {{- $annotations := default (dict) $object.spec.template.metadata.annotations -}}
+        {{- $_ := set $annotations "misokube.com/tenant-api-endpoints-sha256" (include (print $.Template.BasePath "/endpoints.yaml") $ | sha256sum) -}}
+        {{- $_ := set $object.spec.template.metadata "annotations" $annotations -}}
+        {{- range $container := $object.spec.template.spec.containers -}}
+          {{- if eq $container.name "tenant-api" -}}
+            {{- $_ := set $container "image" $.Values.images.tenantAPI -}}
+            {{- $_ := set $container "imagePullPolicy" "IfNotPresent" -}}
+            {{- range $env := $container.env -}}
+              {{- if eq $env.name "TENANT_API_TOKEN" -}}
+                {{- $_ := set $env.valueFrom.secretKeyRef "name" $.Values.secrets.tenantAPIAuth -}}
+              {{- end -}}
+            {{- end -}}
+          {{- end -}}
+        {{- end -}}
+        {{- range $volume := $object.spec.template.spec.volumes -}}
+          {{- if eq $volume.name "tenant-api-tls" -}}
+            {{- $_ := set $volume.secret "secretName" $.Values.secrets.tenantAPITLS -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+{{ printf "---\n%s\n" (toYaml $object) }}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
