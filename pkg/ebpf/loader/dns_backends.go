@@ -36,7 +36,7 @@ func addDNSBackendsReplacement(opts *ebpf.CollectionOptions) (*ebpf.Map, error) 
 }
 
 func openOrCreateDNSBackendsMap() (*ebpf.Map, error) {
-	if err := ensureBPFFSMounted("/sys/fs/bpf"); err != nil {
+	if err := ensureBPFFSMounted(BPFFSRoot); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(tcPinRoot, 0755); err != nil {

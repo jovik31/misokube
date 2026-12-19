@@ -15,7 +15,7 @@ import (
 
 // Action constants matching the BPF program defines.
 const (
-	tcPinRoot                    = "/sys/fs/bpf/misokube/tc"
+	tcPinRoot                    = BPFFSRoot + "/misokube/tc"
 	tcPodIDsMapPath              = tcPinRoot + "/tc_podIDs"
 	tcVXLANIfIndexMapPath        = tcPinRoot + "/tc_vxlan_ifindex"
 	tcPodIDsMaxEntries    uint32 = 4096
@@ -155,7 +155,7 @@ func prepareTcCollectionSpec(
 }
 
 func openOrCreateSharedTcPodIDsMap() (*ebpf.Map, error) {
-	if err := ensureBPFFSMounted("/sys/fs/bpf"); err != nil {
+	if err := ensureBPFFSMounted(BPFFSRoot); err != nil {
 		return nil, err
 	}
 
@@ -229,7 +229,7 @@ func openOrCreateSharedTcPodIDsMap() (*ebpf.Map, error) {
 }
 
 func openOrCreateSharedTcVXLANIfIndexMap() (*ebpf.Map, error) {
-	if err := ensureBPFFSMounted("/sys/fs/bpf"); err != nil {
+	if err := ensureBPFFSMounted(BPFFSRoot); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(tcPinRoot, 0755); err != nil {

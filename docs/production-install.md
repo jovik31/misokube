@@ -324,6 +324,9 @@ This tests local and remote Pod lifecycle, restart recovery and TC program
 map sharing. Run trusted code on a disposable Linux amd64 Docker host.
 The test container has its own network namespace and BPF filesystem and
 receives the `NET_ADMIN`, `BPF` and `PERFMON` capabilities.
+The test script compiles with `misokube_test_bpffs` to mount the private
+filesystem at `/run/test-bpffs` on runners that restrict writes under `/sys`.
+Regular builds and the live kind test use the node path `/sys/fs/bpf`.
 
 PRs targeting `main`, merge groups and pushes to `main` also run
 **Helm and two-tenant isolation on kind**. Each run builds the four images
