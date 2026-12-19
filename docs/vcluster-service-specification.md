@@ -59,7 +59,7 @@ rejects conflicting placement, tolerations for the policy taint and host
 networking. A label supplied by the workload cannot change its owner.
 [Enrollment](../hack/install/enroll-tenant.sh) ·
 [Provisioning](../tenant-api/tenant-api/server/handlers.go) ·
-[Assignment](../internal/tenantcontroller/assignement.go) ·
+[Assignment](../internal/tenantcontroller/assignment.go) ·
 [Pod admission](../internal/webhook/pod_validation.go)
 
 ### How isolation follows a workload
