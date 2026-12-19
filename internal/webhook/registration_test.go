@@ -15,7 +15,7 @@ import (
 func TestEnsureMutatingWebhookConfiguration(
 	t *testing.T,
 ) {
-	client := fake.NewSimpleClientset()
+	client := fake.NewClientset()
 
 	caBundle := []byte("test-ca")
 
@@ -122,7 +122,7 @@ func TestEnsureMutatingWebhookConfigurationUpdatesCA(
 	oldCA := []byte("old-ca")
 	newCA := []byte("new-ca")
 
-	client := fake.NewSimpleClientset(
+	client := fake.NewClientset(
 		&admissionregistrationv1.
 			MutatingWebhookConfiguration{
 			ObjectMeta: metav1.ObjectMeta{

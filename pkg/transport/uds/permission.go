@@ -10,7 +10,7 @@ import (
 
 // PermOptions controls how ValidateSocketPermissions enforces ownership & modes.
 type PermOptions struct {
-	// If true, require socket owner uid == 0 (root). Default: true.
+	// Require root ownership by default. Local tests can use the current user.
 	RequireRootOwner bool
 	// If true, allow group-writable socket (e.g., 0660). Default: false.
 	AllowGroupWrite bool
@@ -26,7 +26,7 @@ func WithAllowGroupWrite(b bool) PermOption  { return func(o *PermOptions) { o.A
 func WithAllowedGID(gid uint32) PermOption   { return func(o *PermOptions) { o.AllowedGID = &gid } }
 
 // ValidateSocketPermissions checks that:
-//   - the parent directory exists, is a directory, and is NOT world-writable
+//   - the parent is a trusted directory without group or world write access
 //   - the path is a Unix domain socket
 //   - the socket is NOT world-writable
 //   - if AllowGroupWrite=false, the socket is NOT group-writable
@@ -47,16 +47,21 @@ func ValidateSocketPermissions(sock string, opts ...PermOption) error {
 		fn(o)
 	}
 
-	dir := filepath.Dir(sock)
-	dfi, err := os.Stat(dir)
-	if err != nil {
-		return fmt.Errorf("stat dir %q: %w", dir, err)
+	uid := uint32(0)
+	if !o.RequireRootOwner {
+		uid = uint32(os.Geteuid())
 	}
-	if !dfi.IsDir() {
-		return fmt.Errorf("socket dir %q is not a directory", dir)
-	}
-	if isWorldWritable(dfi.Mode().Perm()) {
-		return fmt.Errorf("socket dir %q is world-writable; tighten to 0700/0755", dir)
+	return validateSocket(sock, uid, o.AllowGroupWrite, o.AllowedGID)
+}
+
+// The NodeAgent and CNI share an effective UID (root on a worker).
+func validateProcessSocket(sock string) error {
+	return validateSocket(sock, uint32(os.Geteuid()), false, nil)
+}
+
+func validateSocket(sock string, uid uint32, allowGroupWrite bool, gid *uint32) error {
+	if err := validateDirectory(filepath.Dir(sock), uid); err != nil {
+		return err
 	}
 
 	fi, err := os.Lstat(sock)
@@ -70,20 +75,32 @@ func ValidateSocketPermissions(sock string, opts ...PermOption) error {
 	if isWorldWritable(perm) {
 		return fmt.Errorf("socket %q is world-writable (%#o); refused", sock, perm)
 	}
-	if !o.AllowGroupWrite && isGroupWritable(perm) {
+	if !allowGroupWrite && isGroupWritable(perm) {
 		return fmt.Errorf("socket %q is group-writable (%#o) but AllowGroupWrite=false", sock, perm)
 	}
 
-	// Ownership checks (best-effort; only if Stat_t is available)
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		if o.RequireRootOwner && st.Uid != 0 {
-			return fmt.Errorf("socket %q must be owned by root (uid 0), got uid %d", sock, st.Uid)
-		}
-		if o.AllowedGID != nil && st.Gid != *o.AllowedGID {
-			return fmt.Errorf("socket %q gid %d != allowed gid %d", sock, st.Gid, *o.AllowedGID)
-		}
-	}
+	return validateOwner(fi, uid, gid)
+}
 
+func validateDirectory(dir string, uid uint32) error {
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("stat socket directory: %w", err)
+	}
+	if !fi.IsDir() || fi.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("socket directory %q must be a directory without group or world write access", dir)
+	}
+	return validateOwner(fi, uid, nil)
+}
+
+func validateOwner(fi fs.FileInfo, uid uint32, gid *uint32) error {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != uid {
+		return fmt.Errorf("%q must be owned by uid %d", fi.Name(), uid)
+	}
+	if gid != nil && st.Gid != *gid {
+		return fmt.Errorf("%q must belong to gid %d", fi.Name(), *gid)
+	}
 	return nil
 }
 

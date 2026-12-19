@@ -15,7 +15,7 @@ import (
 
 func TestLeaseLifecycle(t *testing.T) {
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", UID: "first"}}
-	leases := fake.NewSimpleClientset().CoordinationV1().Leases("platform")
+	leases := fake.NewClientset().CoordinationV1().Leases("platform")
 	publisher := NewPublisher(leases, node)
 	now := time.Now().Truncate(time.Microsecond)
 	publish := func(at time.Time) *coordinationv1.Lease {
@@ -88,7 +88,7 @@ func TestLeaseLifecycle(t *testing.T) {
 
 func TestHeartbeatRequiresWriteAccessAfterFailure(t *testing.T) {
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", UID: "original"}}
-	client := fake.NewSimpleClientset()
+	client := fake.NewClientset()
 	leases := client.CoordinationV1().Leases("platform")
 	publisher := NewPublisher(leases, node)
 	now := time.Now()

@@ -259,7 +259,7 @@ func remotePodFor(
 
 	if pod.UID == "" {
 		return ebpfmanager.RemotePod{}, false, fmt.Errorf(
-			"Pod UID is empty",
+			"pod UID is empty",
 		)
 	}
 

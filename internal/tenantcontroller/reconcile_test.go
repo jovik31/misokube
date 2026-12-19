@@ -36,7 +36,7 @@ func TestReconcileInitialTenantAssignsNodesAndUpdatesStatus(t *testing.T) {
 	nodeC := readyNode("node-c")
 
 	misokubeClient := misokubefake.NewSimpleClientset(tenant.DeepCopy())
-	kubeClient := fake.NewSimpleClientset(
+	kubeClient := fake.NewClientset(
 		nodeA.DeepCopy(),
 		nodeB.DeepCopy(),
 		nodeC.DeepCopy(),
@@ -151,7 +151,7 @@ func TestTenantDeletionWaitsForBoundNamespaceWithNoPods(t *testing.T) {
 	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 		Name: "misokube-tenant-a", Labels: map[string]string{tenantmeta.NamespaceTenantLabel: tenant.Name},
 	}}
-	kube := fake.NewSimpleClientset(namespace)
+	kube := fake.NewClientset(namespace)
 	tenants := misokubefake.NewSimpleClientset(tenant)
 	controller := &Controller{
 		logger: klog.Background(), kube: kube, misokube: tenants, pods: newKubePodReader(kube),

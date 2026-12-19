@@ -62,7 +62,7 @@ func TestResolveServiceCIDR(t *testing.T) {
 					Spec:       networkingv1.ServiceCIDRSpec{CIDRs: tt.cidrs},
 				})
 			}
-			client := fake.NewSimpleClientset(objects...)
+			client := fake.NewClientset(objects...)
 			got, err := resolveServiceCIDR(context.Background(), client.NetworkingV1().ServiceCIDRs(),
 				tt.override, "10.244.0.0/16", node)
 			if tt.wantError != "" {

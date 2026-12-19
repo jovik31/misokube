@@ -162,7 +162,7 @@ func findPodVethLink(veth Veth) (netlink.Link, error) {
 		return nil, err
 	}
 	if link.Type() != "veth" || link.Attrs().Index != veth.HostIfIndex {
-		return nil, fmt.Errorf("Pod veth %q changed since discovery", veth.HostName)
+		return nil, fmt.Errorf("pod veth %q changed since discovery", veth.HostName)
 	}
 	return link, nil
 }

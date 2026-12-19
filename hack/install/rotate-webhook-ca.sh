@@ -65,7 +65,7 @@ roll_and_verify() {
     k rollout restart deployment/orchestrator
     k rollout status deployment/orchestrator --timeout=180s
     # The current leader publishes the CA after its TLS listener is ready.
-    for attempt in $(seq 1 30); do
+    for ((attempt=0; attempt<30; attempt++)); do
         actual=$(k get mutatingwebhookconfiguration misokube-pod-admission \
             -o 'jsonpath={range .webhooks[*]}{.clientConfig.caBundle}{"\n"}{end}')
         if [[ "$actual" == "$expected"$'\n'"$expected" ]]; then

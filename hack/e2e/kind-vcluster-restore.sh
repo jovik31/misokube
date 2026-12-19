@@ -45,7 +45,7 @@ resume_vcluster() {
     paused=false
     k wait --for=create "pod/$tenant-0" --timeout=120s
     k wait --for=condition=Ready "pod/$tenant-0" --timeout=180s
-    for attempt in $(seq 1 24); do
+    for ((attempt=0; attempt<24; attempt++)); do
         if v get namespace default -o name >/dev/null 2>&1; then return 0; fi
         sleep 2
     done

@@ -29,7 +29,7 @@ func TestWorkerPolicyHealth(t *testing.T) {
 	node.Labels[tenantKey] = "true"
 	other := corev1.Taint{Key: "test.example/load", Effect: corev1.TaintEffectPreferNoSchedule}
 	node.Spec.Taints = []corev1.Taint{other}
-	client := fake.NewSimpleClientset(node)
+	client := fake.NewClientset(node)
 	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	c := &Controller{kube: client, nodeLister: corelisters.NewNodeLister(indexer), logger: klog.Background()}
 	outage := false

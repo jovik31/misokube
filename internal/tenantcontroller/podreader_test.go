@@ -12,7 +12,7 @@ import (
 )
 
 func TestKubePodReaderActiveTenantPodNodes(t *testing.T) {
-	client := fake.NewSimpleClientset(
+	client := fake.NewClientset(
 		&corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "tenant-a-running",
@@ -76,7 +76,7 @@ func TestKubePodReaderActiveTenantPodNodes(t *testing.T) {
 }
 
 func TestKubePodReaderIgnoresUnscheduledPods(t *testing.T) {
-	client := fake.NewSimpleClientset(
+	client := fake.NewClientset(
 		&corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "pending",

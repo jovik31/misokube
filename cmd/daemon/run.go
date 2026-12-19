@@ -338,18 +338,18 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 			if err == nil && runCtx.Err() != nil {
 				return nil
 			}
-			return fmt.Errorf("Pod watcher stopped before readiness: %w", err)
+			return fmt.Errorf("pod watcher stopped before readiness: %w", err)
 
 		case err := <-nodeWatcherErr:
 			if err == nil && runCtx.Err() != nil {
 				return nil
 			}
-			return fmt.Errorf("Node watcher stopped before readiness: %w", err)
+			return fmt.Errorf("node watcher stopped before readiness: %w", err)
 		case err := <-serviceWatcherErr:
 			if runCtx.Err() != nil {
 				return nil
 			}
-			return fmt.Errorf("Service policy watcher stopped before readiness: %w", err)
+			return fmt.Errorf("service policy watcher stopped before readiness: %w", err)
 
 		case <-runCtx.Done():
 			return nil
@@ -381,9 +381,9 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 			if ctx.Err() != nil {
 				return nil
 			}
-			return fmt.Errorf("Pod watcher stopped unexpectedly")
+			return fmt.Errorf("pod watcher stopped unexpectedly")
 		}
-		return fmt.Errorf("Pod watcher stopped: %w", err)
+		return fmt.Errorf("pod watcher stopped: %w", err)
 
 	case err := <-nodeWatcherErr:
 		cancel()
@@ -391,14 +391,14 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 			if ctx.Err() != nil {
 				return nil
 			}
-			return fmt.Errorf("Node watcher stopped unexpectedly")
+			return fmt.Errorf("node watcher stopped unexpectedly")
 		}
-		return fmt.Errorf("Node watcher stopped: %w", err)
+		return fmt.Errorf("node watcher stopped: %w", err)
 	case err := <-serviceWatcherErr:
 		if ctx.Err() != nil {
 			return nil
 		}
-		return fmt.Errorf("Service policy watcher stopped: %w", err)
+		return fmt.Errorf("service policy watcher stopped: %w", err)
 
 	case err := <-cniErr:
 		cancel()
@@ -444,7 +444,7 @@ func nodeIPv4PodCIDR(node *corev1.Node) (netip.Prefix, error) {
 	}
 
 	return netip.Prefix{}, fmt.Errorf(
-		"Node %s does not have an IPv4 PodCIDR",
+		"node %s does not have an IPv4 PodCIDR",
 		node.Name,
 	)
 }

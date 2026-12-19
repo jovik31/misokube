@@ -43,7 +43,7 @@ func TestWatcherWithdrawsPolicyOnEndpointSliceDeletion(t *testing.T) {
 	for _, pod := range f.pods {
 		objects = append(objects, pod)
 	}
-	client := kubefake.NewSimpleClientset(objects...)
+	client := kubefake.NewClientset(objects...)
 	core := informers.NewSharedInformerFactory(client, 0)
 	sliceInformer := core.Discovery().V1().EndpointSlices().Informer()
 	reader := SnapshotReader{Kubernetes: client, Tenants: tenantfake.NewSimpleClientset(f.tenants[0], f.tenants[1])}
@@ -108,7 +108,7 @@ func TestWatcherReplacesIdenticalTupleAfterAllocationChanges(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			f := newPolicyFixture()
 			input := policyInputs{tenants: f.tenants, namespaces: f.namespaces, pods: f.pods}
-			objects := kubefake.NewSimpleClientset(f.service, f.slice, fixtureIPAddress(f.service))
+			objects := kubefake.NewClientset(f.service, f.slice, fixtureIPAddress(f.service))
 			reader := SnapshotReader{Kubernetes: objects, Tenants: tenantfake.NewSimpleClientset(f.tenants[0], f.tenants[1]), TrackAddresses: test.modern}
 			read := func(ctx context.Context) (policyInputs, error) {
 				current, err := reader.read(ctx)
@@ -323,7 +323,7 @@ func TestWithdrawalRetriesEveryFailedCleanup(t *testing.T) {
 
 func TestSnapshotRefusesReplacementWorker(t *testing.T) {
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", UID: "new"}}
-	r := SnapshotReader{Kubernetes: kubefake.NewSimpleClientset(node), Tenants: tenantfake.NewSimpleClientset(), NodeName: node.Name, NodeUID: "previous"}
+	r := SnapshotReader{Kubernetes: kubefake.NewClientset(node), Tenants: tenantfake.NewClientset(), NodeName: node.Name, NodeUID: "previous"}
 	if _, err := r.read(t.Context()); err == nil {
 		t.Fatal("old agent renewed policy for replacement worker")
 	}

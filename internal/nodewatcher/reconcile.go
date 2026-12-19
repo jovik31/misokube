@@ -47,7 +47,7 @@ func remoteNodeFor(node *corev1.Node) (noderouting.RemoteNode, bool, error) {
 
 	vtep, ready, err := tenantmeta.VTEPFromMetadata(node.Labels, node.Annotations)
 	if err != nil {
-		return noderouting.RemoteNode{}, false, fmt.Errorf("Node %s VTEP metadata: %w", node.Name, err)
+		return noderouting.RemoteNode{}, false, fmt.Errorf("node %s VTEP metadata: %w", node.Name, err)
 	}
 	if !ready {
 		return noderouting.RemoteNode{}, false, nil

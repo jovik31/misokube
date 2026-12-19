@@ -179,7 +179,7 @@ func TestFenceDuringAttachment(t *testing.T) {
 				now := metav1.Now()
 				pod.DeletionTimestamp = &now
 			}
-			client := fake.NewSimpleClientset(pod, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: req.PodNamespace}}, node)
+			client := fake.NewClientset(pod, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: req.PodNamespace}}, node)
 			if tc.name == "Namespace read failed" {
 				client.PrependReactor("get", "namespaces", func(clienttesting.Action) (bool, runtime.Object, error) {
 					return true, nil, errors.New("API unavailable")
@@ -548,7 +548,7 @@ func testAuthority(node *corev1.Node, objects ...runtime.Object) Authority {
 			Status: misokubev1.TenantStatus{AssignedNodes: []string{node.Name}}}
 	}
 	tenants := tenantfake.NewSimpleClientset(tenant("tenant-a"), tenant("tenant-b"), tenant("red"), tenant("blue"))
-	return Authority{Core: fake.NewSimpleClientset(append(objects, node)...).CoreV1(),
+	return Authority{Core: fake.NewClientset(append(objects, node)...).CoreV1(),
 		Tenants: tenants.MIsoKubeV1().Tenants(), NodeUID: node.UID, AttachmentEpoch: func() uint64 { return 1 }}
 }
 

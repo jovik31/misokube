@@ -209,6 +209,16 @@ API or the Kubernetes API.
 [CNI attachment](../internal/podnetwork/configurator.go) ·
 [Policy reconciliation](../internal/servicepolicy/watcher.go)
 
+The [CNI plugin](../internal/cniplugin/api.go) requires an unambiguous
+Pod name, Namespace and UID on ADD. The agent checks those values against
+the host API. CHECK uses the local attachment and sandbox. DEL uses the
+container ID and interface name even after the Pod or network namespace
+has disappeared. A repeated DEL for an absent allocation succeeds. A
+failed cleanup or an unreachable agent returns an error to the runtime
+so it can retry. Keep the NodeAgent running until workloads drain.
+[CNI command semantics](https://www.cni.dev/docs/spec/) ·
+[Socket and command tests](../internal/cniplugin/api_test.go)
+
 The diagram traces ordinary managed IPv4 TCP and UDP requests. A failed
 identity, lease, grant or forwarding check stops delivery. Shared host DNS
 and platform access have separate, scoped grants.

@@ -87,7 +87,7 @@ func BoundTenant(namespace *corev1.Namespace) (string, error) {
 	tenant, exists := namespace.Labels[NamespaceTenantLabel]
 	if release, registered := namespace.Annotations[VClusterAnnotation]; registered &&
 		(!exists || tenant == "" || tenant == DefaultTenant || release != tenant) {
-		return "", fmt.Errorf("Namespace %q has an inconsistent vCluster tenant binding", namespace.Name)
+		return "", fmt.Errorf("namespace %q has an inconsistent vCluster tenant binding", namespace.Name)
 	}
 	if !exists {
 		return "", nil

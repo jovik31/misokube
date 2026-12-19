@@ -37,11 +37,11 @@ func resolveServiceCIDR(ctx context.Context, serviceCIDRs networkingclient.Servi
 func parseServiceCIDR(value, clusterPodCIDR string, nodePodCIDR netip.Prefix) (netip.Prefix, error) {
 	prefix, err := netip.ParsePrefix(value)
 	if err != nil || !prefix.Addr().Is4() || prefix.Bits() == 0 {
-		return netip.Prefix{}, fmt.Errorf("Service CIDR must be a specific IPv4 prefix, got %q", value)
+		return netip.Prefix{}, fmt.Errorf("service CIDR must be a specific IPv4 prefix, got %q", value)
 	}
 	prefix = prefix.Masked()
 	if prefix.Overlaps(nodePodCIDR) {
-		return netip.Prefix{}, fmt.Errorf("Service CIDR %s overlaps node Pod CIDR %s", prefix, nodePodCIDR)
+		return netip.Prefix{}, fmt.Errorf("service CIDR %s overlaps node Pod CIDR %s", prefix, nodePodCIDR)
 	}
 	if clusterPodCIDR != "" {
 		cluster, err := netip.ParsePrefix(clusterPodCIDR)
@@ -49,7 +49,7 @@ func parseServiceCIDR(value, clusterPodCIDR string, nodePodCIDR netip.Prefix) (n
 			return netip.Prefix{}, fmt.Errorf("parse cluster Pod CIDR %q: %w", clusterPodCIDR, err)
 		}
 		if prefix.Overlaps(cluster) {
-			return netip.Prefix{}, fmt.Errorf("Service CIDR %s overlaps cluster Pod CIDR %s", prefix, cluster)
+			return netip.Prefix{}, fmt.Errorf("service CIDR %s overlaps cluster Pod CIDR %s", prefix, cluster)
 		}
 	}
 	return prefix, nil

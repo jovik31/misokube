@@ -71,7 +71,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-api=tenant-api.misokube-system.svc
+api="tenant-api.misokube-system.svc"
 touch "$stage/forward.log"
 kubectl --context "$context" -n misokube-system port-forward --address 127.0.0.1 \
     deployment/tenant-api :8080 >"$stage/forward.log" 2>&1 &

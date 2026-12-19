@@ -15,6 +15,13 @@ CIDRs, kube-proxy mode, and existing registered vCluster API backends. On each
 node the CNI installer checks kernel BTF and refuses a competing CNI config
 before publishing its binary or configuration.
 
+The NodeAgent and CNI run as root. Keep the host directory
+`/var/run/misokube` root-owned and unwritable by group and others.
+The agent binds `misokube.sock` there with mode `0600`. It refuses to
+replace a live socket, symlink or regular file. Treat repeated CNI DEL
+errors as incomplete cleanup and investigate the agent before draining
+or removing the node.
+
 Require effective Baseline or Restricted Pod Security Admission enforcement
 for tenant workloads on the host. Review workloads in existing Namespaces
 before enrollment. Restrict virtual API NodePorts to authorized clients and

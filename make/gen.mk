@@ -74,4 +74,4 @@ manifests: crd rbac-all ## Generate CRDs and all RBAC
 ##@ Client/lister/informer codegen
 .PHONY: generate-code
 generate-code: ## Generate API clients, listers and informers
-	GOFLAGS="-mod=mod" hack/codegen.sh
+	GOFLAGS="-mod=mod" bash hack/codegen.sh

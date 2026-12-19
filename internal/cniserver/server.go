@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"syscall"
 	"time"
 
 	"github/misokube/internal/podnetwork"
@@ -125,8 +126,8 @@ func (s *Server) Run(ctx context.Context) error {
 				return nil
 			}
 
-			if netErr, ok := err.(net.Error); ok &&
-				netErr.Temporary() {
+			if errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.ECONNABORTED) ||
+				errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
 				time.Sleep(50 * time.Millisecond)
 				continue
 			}

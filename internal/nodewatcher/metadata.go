@@ -48,7 +48,7 @@ func (w *Watcher) publishLocalVTEP(ctx context.Context, local noderouting.LocalN
 
 func nodeIPv4PodCIDR(node *corev1.Node) (netip.Prefix, error) {
 	if node == nil {
-		return netip.Prefix{}, fmt.Errorf("Node is nil")
+		return netip.Prefix{}, fmt.Errorf("node is nil")
 	}
 
 	candidates := make([]string, 0, len(node.Spec.PodCIDRs)+1)
@@ -71,12 +71,12 @@ func nodeIPv4PodCIDR(node *corev1.Node) (netip.Prefix, error) {
 		}
 	}
 
-	return netip.Prefix{}, fmt.Errorf("Node %s does not have an IPv4 PodCIDR", node.Name)
+	return netip.Prefix{}, fmt.Errorf("node %s does not have an IPv4 PodCIDR", node.Name)
 }
 
 func nodeInternalIPv4(node *corev1.Node) (netip.Addr, error) {
 	if node == nil {
-		return netip.Addr{}, fmt.Errorf("Node is nil")
+		return netip.Addr{}, fmt.Errorf("node is nil")
 	}
 
 	for _, address := range node.Status.Addresses {
@@ -93,5 +93,5 @@ func nodeInternalIPv4(node *corev1.Node) (netip.Addr, error) {
 		}
 	}
 
-	return netip.Addr{}, fmt.Errorf("Node %s does not have an IPv4 InternalIP", node.Name)
+	return netip.Addr{}, fmt.Errorf("node %s does not have an IPv4 InternalIP", node.Name)
 }

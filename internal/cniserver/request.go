@@ -127,7 +127,7 @@ func (s *Server) authorizeAdd(ctx context.Context, req *wire.Request) (string, e
 	}
 	if string(pod.UID) != req.PodUID || pod.DeletionTimestamp != nil ||
 		pod.Spec.HostNetwork || pod.Spec.NodeName != s.nodeName {
-		return "", fmt.Errorf("Pod %s/%s is not a live local attachment for UID %s", req.PodNamespace, req.PodName, req.PodUID)
+		return "", fmt.Errorf("pod %s/%s is not a live local attachment for UID %s", req.PodNamespace, req.PodName, req.PodUID)
 	}
 	namespace, err := a.Core.Namespaces().Get(ctx, pod.Namespace, metav1.GetOptions{})
 	if err != nil {
@@ -145,7 +145,7 @@ func (s *Server) authorizeAdd(ctx context.Context, req *wire.Request) (string, e
 		return "", fmt.Errorf("verify Tenant: %w", err)
 	}
 	if tenant.DeletionTimestamp != nil || !slices.Contains(tenant.Status.AssignedNodes, s.nodeName) {
-		return "", fmt.Errorf("Tenant %q has no active assignment on %q", id, s.nodeName)
+		return "", fmt.Errorf("tenant %q has no active assignment on %q", id, s.nodeName)
 	}
 	node, err := a.Core.Nodes().Get(ctx, s.nodeName, metav1.GetOptions{})
 	if err != nil {
@@ -154,7 +154,7 @@ func (s *Server) authorizeAdd(ctx context.Context, req *wire.Request) (string, e
 	if node.UID != a.NodeUID || node.DeletionTimestamp != nil ||
 		node.Labels[tenantmeta.NodeVTEPReadyLabel] != "true" || node.Labels[tenantmeta.NodePolicyReadyLabel] != "true" ||
 		!tenantmeta.HasTenant(node.Labels, id) {
-		return "", fmt.Errorf("Node %q is not authorized for Tenant %q", s.nodeName, id)
+		return "", fmt.Errorf("node %q is not authorized for Tenant %q", s.nodeName, id)
 	}
 	return id, ctx.Err()
 }

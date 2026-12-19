@@ -411,7 +411,7 @@ func newTestWebhookServer(
 		misokubefake.NewSimpleClientset(
 			objects...,
 		),
-		fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}),
+		fake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}),
 		nil,
 	)
 }

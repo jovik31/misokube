@@ -95,7 +95,7 @@ observed_destination=$(k -n "$probe" get pod echo -o 'jsonpath={.spec.nodeName}'
 
 for address in "$edge_ip" "echo"; do
     result=
-    for attempt in $(seq 1 12); do
+    for ((attempt=0; attempt<12; attempt++)); do
         if result=$(k -n "$probe" exec client -- wget -qO- -T 3 "http://$address:8080") && [[ "$result" == ready ]]; then
             break
         fi

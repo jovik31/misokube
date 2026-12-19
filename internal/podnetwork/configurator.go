@@ -138,10 +138,10 @@ func (c *Configurator) AddPod(ctx context.Context, req Request) (Result, error) 
 	defer c.mu.Unlock()
 	owner := ownerFromRequest(req)
 	if _, revoked := c.revoked[owner]; revoked {
-		return Result{}, fmt.Errorf("Pod attachment has been revoked")
+		return Result{}, fmt.Errorf("pod attachment has been revoked")
 	}
 	if existing, ok := c.ipam.Get(owner); ok {
-		return Result{}, fmt.Errorf("Pod attachment already holds IP %s", existing.IP)
+		return Result{}, fmt.Errorf("pod attachment already holds IP %s", existing.IP)
 	}
 	allocation, err := c.ipam.Allocate(ctx, nodeipam.Request{
 		Owner:    owner,

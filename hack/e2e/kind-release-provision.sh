@@ -30,7 +30,7 @@ kubectl --context "$context" -n "$platform" port-forward --address 127.0.0.1 \
     deployment/tenant-api :8080 > "$stage/forward.log" 2>&1 &
 pid=$!
 port=
-for attempt in $(seq 1 25); do
+for ((attempt=0; attempt<25; attempt++)); do
     port=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9][0-9]*\) ->.*/\1/p' "$stage/forward.log")
     if [[ -n "$port" ]] || ! kill -0 "$pid" 2>/dev/null; then break; fi
     sleep 1
@@ -77,7 +77,7 @@ Path(sys.argv[2]).write_text(result["kubeconfig"])
 print(f'{result["tenant"]} assigned {result["endpoint"]}')
 PY
     connected=false
-    for attempt in $(seq 1 12); do
+    for ((attempt=0; attempt<12; attempt++)); do
         if kubectl --kubeconfig "$stage/$tenant.kubeconfig" --request-timeout=3s \
             get namespace kube-system -o name > "$stage/access.log" 2>&1; then
             connected=true
