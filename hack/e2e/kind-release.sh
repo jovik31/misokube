@@ -42,6 +42,12 @@ mkdir "$workspace/source"
 git -C "$root" archive "$source_commit" | tar -xf - -C "$workspace/source"
 cd -- "$workspace/source"
 
+images=${MISOKUBE_TEST_IMAGES:-"$workspace/images"}
+if [[ -z ${MISOKUBE_TEST_IMAGES:-} ]]; then
+    bash hack/e2e/release-images.sh build "$images" "$source_commit"
+fi
+bash hack/e2e/release-images.sh load "$images" "$source_commit"
+
 kind create cluster --config config/cluster/kind_cluster_release.yaml --name "$cluster" --kubeconfig "$KUBECONFIG"
 k get nodes -o wide > "$artifacts/nodes-before-cni.txt"
 k -n kube-system get pods -l k8s-app=kube-dns -o wide > "$artifacts/dns-before-cni.txt"
@@ -57,15 +63,11 @@ bash hack/install/preflight.sh "$context" "$MISOKUBE_POD_CIDR"
 
 for image in daemon orchestrator cni tenant-api; do
     tag="localhost:5005/misokube/$image:$cluster"
-    if [[ "$image" == tenant-api ]]; then
-        docker build -f tenant-api/tenant-api/deploy/Dockerfile -t "$tag" tenant-api/tenant-api > "$artifacts/$image-build.txt" 2>&1
-    else
-        docker build --build-arg "BINARY=$image" -t "$tag" . > "$artifacts/$image-build.txt" 2>&1
-    fi
+    docker tag "localhost/misokube/$image:ci-$source_commit" "$tag"
     docker push "$tag" > "$artifacts/$image-push.txt" 2>&1
-    docker image inspect "$tag" --format '{{range .RepoDigests}}{{println .}}{{end}}' |
-        awk -v image="localhost:5005/misokube/$image@sha256:" 'index($0, image) == 1' > "$artifacts/$image.ref"
-    test "$(wc -l < "$artifacts/$image.ref")" -eq 1
+    digest=$(awk '/digest: sha256:/ {print $3}' "$artifacts/$image-push.txt")
+    [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+    printf 'localhost:5005/misokube/%s@%s\n' "$image" "$digest" > "$artifacts/$image.ref"
 done
 
 k apply -f config/production/namespace.yaml

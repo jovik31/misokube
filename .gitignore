@@ -1,5 +1,8 @@
 bin/
 
+# Operator-specific overrides. Shared manifests and test fixtures stay tracked.
+/config/local/
+
 # Local credentials for registry tools. GitHub Actions reads its environment secret.
 .docker/
 .secrets/

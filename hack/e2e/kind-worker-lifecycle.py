@@ -4,7 +4,9 @@ import argparse
 import importlib.util
 import ipaddress
 import json
+import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import uuid
@@ -107,11 +109,14 @@ def run():
         check_assignment(tenant, original)
     expected = {}
     image = docker('inspect', '-f', '{{.Config.Image}}', original[0])
+    # kubeadm looks for the running kernel's configuration inside the node.
+    config = Path('/boot') / f'config-{os.uname().release}'
+    mounts = ['--mount', f'type=bind,src={config},dst={config},readonly'] if config.is_file() else []
     docker('run', '-d', '--name', joined, '--hostname', joined, '--label', f'io.x-k8s.kind.cluster={cluster}',
            '--label', 'io.x-k8s.kind.role=worker', '--network', 'kind', '--privileged', '--security-opt',
            'seccomp=unconfined', '--security-opt', 'apparmor=unconfined', '--security-opt', 'label=disable',
            '--cgroupns=private', '--tmpfs', '/run', '--tmpfs', '/tmp', '--volume', '/var', '--volume',
-           '/lib/modules:/lib/modules:ro', '--restart', 'on-failure', image)
+           '/lib/modules:/lib/modules:ro', *mounts, '--restart', 'on-failure', image)
     created = []
     failures = []
     try:
@@ -144,6 +149,16 @@ def run():
                 kube('host', 'patch', 'tenant', tenant, '--type=merge', '-p', json.dumps({'spec': {'zones': len(original)}}))
 
 
+def missing_kernel_config(output):
+    # Some hosted kernels expose neither /boot/config-* nor /proc/config.gz.
+    # Only retry this particular failure on the disposable kind worker.
+    errors = re.findall(r'\[ERROR [^\n]+', output)
+    return (len(errors) == 1
+            and errors[0].startswith('[ERROR SystemVerification]: failed to parse kernel config:')
+            and 'unable to load kernel module: "configs"' in errors[0]
+            and 'Module configs not found in directory /lib/modules/' in output)
+
+
 def join_worker():
     command = shlex.split(docker('exec', control_plane, 'kubeadm', 'token', 'create', '--ttl=5m', '--print-join-command'))
     token = command[command.index('--token') + 1]
@@ -153,12 +168,22 @@ def join_worker():
         # TimeoutExpired can carry bytes even when subprocess.run uses text mode.
         def decode(value):
             return value.decode(errors='replace') if isinstance(value, bytes) else (value or '')
-        log.write_text((decode(result.stdout) + decode(result.stderr)).replace(token, '[redacted]'))
+        output = (decode(result.stdout) + decode(result.stderr)).replace(token, '[redacted]')
+        with log.open('a') as stream:
+            stream.write(output)
+        return output
+
+    def attempt(*options):
+        return subprocess.run(['docker', 'exec', '-i', joined, '/bin/sh', '-es'], text=True, capture_output=True,
+                              input=shlex.join(command + ['--node-name', joined, *options]) + '\n', timeout=200)
 
     try:
-        proc = subprocess.run(['docker', 'exec', '-i', joined, '/bin/sh', '-es'], text=True, capture_output=True,
-                              input=shlex.join(command + ['--node-name', joined]) + '\n', timeout=200)
-        record(proc)
+        proc = attempt()
+        output = record(proc)
+        if proc.returncode and missing_kernel_config(output):
+            print('kind worker kernel config unavailable. Retrying once without SystemVerification.', flush=True)
+            proc = attempt('--ignore-preflight-errors=SystemVerification')
+            record(proc)
         if proc.returncode:
             raise RuntimeError(f'kubeadm join failed, see {log}')
     except subprocess.TimeoutExpired as error:

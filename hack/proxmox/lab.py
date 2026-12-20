@@ -18,7 +18,7 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 INSTALL = HERE.parent / "install"
 sys.path.insert(0, str(INSTALL))
-import dockerhub
+import dockerhub  # noqa: E402 - shared with the standalone installer in the operator ZIP
 
 ROOT = HERE.parents[1]
 PLATFORM = "misokube-system"

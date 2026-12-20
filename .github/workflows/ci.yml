@@ -5,129 +5,39 @@ on:
   push:
     branches: ['**']
   merge_group:
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
-  go:
-    name: Go checks (${{ matrix.name }})
+  lint:
     if: github.event.deleted != true
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: MisoKube
-            module: .
-          - name: Tenant API
-            module: tenant-api/tenant-api
-    defaults:
-      run:
-        working-directory: ${{ matrix.module }}
-    env:
-      GOTOOLCHAIN: local
-      GOFLAGS: -mod=readonly
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
-        with:
-          go-version: '1.27.4'
-          cache-dependency-path: ${{ matrix.module }}/go.sum
-      - name: Check formatting
-        if: matrix.module == '.'
-        run: make fmt-check
-      - name: Verify the generated Tenant client matches the API
-        if: matrix.module == '.'
-        run: |
-          make generate-code
-          git diff --exit-code -- go.mod go.sum pkg/api pkg/generated
-          test -z "$(git ls-files --others --exclude-standard -- pkg/api pkg/generated)"
-      - name: Verify module checksums
-        run: go mod verify
-      - name: Vet
-        run: go vet ./...
-      - name: Test with race detection
-        run: go test -race -count=1 ./...
-      - name: Exercise TC attachments, pinned maps and restart recovery
-        if: matrix.module == '.'
-        run: bash hack/e2e/test-ebpf.sh
+    uses: ./.github/workflows/lint.yml
 
-  manifests:
-    name: Production manifest rendering
+  vet:
     if: github.event.deleted != true
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/cluster-tools
-      - name: Install manifest checker dependencies
-        run: |
-          python3 -m venv "$RUNNER_TEMP/chart-check"
-          "$RUNNER_TEMP/chart-check/bin/pip" install PyYAML==6.0.2
-      - name: Check VM lab and release scripts without a cluster or registry credentials
-        run: |
-          for script in hack/{proxmox,install,e2e}/*.sh; do bash -n "$script"; done
-          python3 -B hack/proxmox/test_lab.py
-          python3 -B hack/install/test_public_release.py
-          python3 -B hack/e2e/test_worker_join.py
-      - name: Check that local credential paths stay ignored
-        run: |
-          for path in DOCKERHUB_TOKEN dockerhub-token.txt .dockerhub-token docker-token.txt .secrets/dockerhub-token .docker/config.json .env; do
-            git check-ignore -q "$path" || { echo "Unprotected credential path $path"; exit 1; }
-          done
-      - name: Verify Helm packaging, invalid inputs and parity with the production installer
-        run: |
-          export PATH="$RUNNER_TEMP/chart-check/bin:$PATH"
-          bash hack/install/test-chart.sh "$RUNNER_TEMP/charts"
-          cd "$RUNNER_TEMP/charts"
-          printf '%s\n' "$GITHUB_SHA" > source-commit
-          sha256sum source-commit misokube-*.tgz > SHA256SUMS
-      - name: Downloadable chart for the tested revision
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: misokube-helm-${{ github.sha }}
-          path: ${{ runner.temp }}/charts
-          if-no-files-found: error
-          overwrite: true
+    uses: ./.github/workflows/vet.yml
 
-  kind:
-    name: Helm and two-tenant isolation on kind
-    if: github.event.deleted != true && (github.event_name == 'merge_group' || github.base_ref == 'main' || github.ref == 'refs/heads/main')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/cluster-tools
-      - name: Build four images, deploy and test Service, DNS and Pod traffic
-        run: |
-          if (( $(sysctl -n fs.inotify.max_user_instances) < 1024 )); then
-            sudo sysctl -w fs.inotify.max_user_instances=1024
-          fi
-          bash hack/e2e/kind-release.sh --smoke "$RUNNER_TEMP/smoke"
-      - name: Show image build and registry diagnostics
-        if: failure()
-        run: |
-          for log in "$RUNNER_TEMP"/smoke/*-{build,push}.txt; do
-            if [[ -f "$log" ]]; then
-              echo "Last lines of ${log##*/}"
-              tail -n 25 "$log"
-            fi
-          done
-      - name: Upload traffic results
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: misokube-smoke-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/smoke/source-commit
-            ${{ runner.temp }}/smoke/acceptance/results.json
-          if-no-files-found: warn
-          overwrite: true
+  credentials:
+    if: github.event.deleted != true
+    uses: ./.github/workflows/credential-scan.yml
+
+  unit:
+    if: github.event.deleted != true
+    uses: ./.github/workflows/unit.yml
+
+  integration:
+    needs: [lint, vet, credentials, unit]
+    uses: ./.github/workflows/integration.yml
+
+  build:
+    needs: integration
+    if: github.event_name != 'push' || github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/build.yml
+
+  e2e:
+    needs: build
+    uses: ./.github/workflows/e2e.yml
+    with:
+      full: ${{ github.event_name == 'workflow_dispatch' }}

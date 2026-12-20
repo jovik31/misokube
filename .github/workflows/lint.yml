@@ -1,0 +1,59 @@
+name: Lint
+
+on: workflow_call
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: Go formatting and Staticcheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-go
+      - run: make fmt-check
+      - run: go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+      - run: make lint
+
+  syntax:
+    name: Actions, shell, Python and YAML
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-go
+      - name: Install linters
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.9
+          python3 -m venv "$RUNNER_TEMP/lint"
+          "$RUNNER_TEMP/lint/bin/pip" install ruff==0.11.13 yamllint==1.37.1 PyYAML==6.0.2
+          cd "$RUNNER_TEMP"
+          curl --retry 3 -fsSLo shellcheck.tar.xz \
+            https://github.com/koalaman/shellcheck/releases/download/v0.10.0/shellcheck-v0.10.0.linux.x86_64.tar.xz
+          echo '6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87  shellcheck.tar.xz' | sha256sum --check
+          tar -xf shellcheck.tar.xz shellcheck-v0.10.0/shellcheck
+          install -m 0755 shellcheck-v0.10.0/shellcheck lint/bin/shellcheck
+          echo "$RUNNER_TEMP/lint/bin" >> "$GITHUB_PATH"
+      - name: Lint scripts and configuration
+        run: PYTHONPYCACHEPREFIX="$RUNNER_TEMP/bytecode" make lint-scripts
+
+  native:
+    name: eBPF C and Dockerfiles
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install BPF headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libbpf-dev clang
+      - run: make lint-bpf
+      - run: make lint-dockerfiles

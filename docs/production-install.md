@@ -121,11 +121,13 @@ resources already managed by the direct installer.
 
 ### Native Helm commands
 
-If you manage values files yourself, use the [chart defaults](../charts/misokube/values.yaml)
-to create `release-values.yaml` with the four image digests and three network
+For site-specific values inside the checkout, create `config/local/` and
+copy the [chart defaults](../charts/misokube/values.yaml) to
+`config/local/values.yaml`. Git ignores this directory. Helm reads the file
+only when you pass it with `-f`. Supply the four image digests and three network
 values. Set `imagePullSecret` for private images. All Secret settings take
 existing Secret names. For a public bundle, use its packaged chart and add
-`-f images-values.json` after `-f release-values.yaml` for the verified digests.
+`-f images-values.json` after `-f config/local/values.yaml` for the verified digests.
 For a source build, `make package-helm` assembles the shared RBAC, workloads,
 admission policies and CRD into a self-contained package. The source chart
 directory requires this build step.
@@ -135,7 +137,7 @@ MISOKUBE_POD_CIDR=10.244.0.0/16 make preflight-production PRODUCTION_CONTEXT=my-
 make bootstrap-production PRODUCTION_CONTEXT=my-host
 make package-helm
 helm --kube-context my-host upgrade --install misokube bin/helm/misokube-0.1.0.tgz \
-  --namespace misokube-system --skip-crds --wait --timeout 5m -f release-values.yaml
+  --namespace misokube-system --skip-crds --wait --timeout 5m -f config/local/values.yaml
 make verify-production PRODUCTION_CONTEXT=my-host
 ```
 
@@ -284,7 +286,7 @@ tenant principal. [vCluster backup scope](https://www.vcluster.com/docs/vcluster
 
 ## Rehearse on kind with a local registry
 
-Run the release rehearsal from a clean Git checkout with Docker, kind,
+Run the release rehearsal from a clean Git checkout with Docker Buildx, kind,
 kubectl, Helm, OpenSSL and Python 3 available. Pass a new artifact directory.
 The [tool installer](../.github/actions/cluster-tools/action.yml) pins client
 versions used by CI. The [release workflow](../.github/workflows/release-rehearsal.yml) uses a disposable
@@ -300,11 +302,21 @@ mkdir -p artifacts
 bash hack/e2e/kind-release.sh artifacts/release-rehearsal
 ```
 
-The script builds from an archive of the checked-out commit and records the
-source revision, image digests, Helm package and test evidence. It runs the
+The script uses a disposable BuildKit builder and a Git archive of the
+checked-out commit. CI passes the checksummed build archives to the same
+script. Both paths record the revision, image digests, Helm package and
+test evidence. The full rehearsal runs the
 full vCluster acceptance suite, the three-tenant traffic matrix, held-reply
 and VIP reuse checks, both worker membership scenarios and a PVC restore.
 [Release evidence](service-review-findings.md)
+
+For the extra kind worker, the test mounts the running kernel's configuration
+read-only when it exists in `/boot`. If kubeadm's only reported preflight
+error is the missing kernel configuration module, the test logs the failure
+and retries once with `--ignore-preflight-errors=SystemVerification`.
+This skips that group of kubeadm checks for the disposable worker. It still
+requires registration, readiness, the CNI socket, a fresh policy heartbeat
+and the traffic checks. Keep normal preflight checks on production nodes.
 
 For an existing disposable cluster, use `make kind-release-registry` to
 configure the loopback image registry. The [acceptance suite](vcluster-service-specification.md#acceptance-checks)
@@ -312,14 +324,30 @@ can run against vClusters you already provisioned with the Tenant API.
 
 ## Continuous integration
 
-Pull requests, pushes and merge groups run module verification, Go vet,
-race testing, generated client checks, script tests and Helm checks. CI
-compares both public and private image configurations and rejects invalid
-inputs. A separate [credential scan](../.github/workflows/credential-scan.yml)
-examines the commits introduced by pushes and pull requests.
+The [CI workflow](../.github/workflows/ci.yml) calls separate workflows.
+The first four run in parallel. Each later stage requires the preceding
+checks to pass.
 
-The ordinary Go tests skip five kernel integration tests. CI runs them
-separately with `bash hack/e2e/test-ebpf.sh` and fails on a skipped case.
+| Workflow | Checks |
+| --- | --- |
+| [Lint](../.github/workflows/lint.yml) | Go formatting, Staticcheck on handwritten packages, actionlint, Bash syntax, ShellCheck, Python compilation, Ruff, YAML parsing and duplicate keys, Clang for both eBPF variants and BuildKit Dockerfile checks |
+| [Vet](../.github/workflows/vet.yml) | Go vet, module verification, tidy checks in both modules, regeneration and drift checks for Kubernetes clients |
+| [Credential scan](../.github/workflows/credential-scan.yml) | Gitleaks on the source tree, introduced commits for Git events and checks for ignored credential paths |
+| [Unit](../.github/workflows/unit.yml) | Both Go modules with the race detector and coverage summaries, offline tests for publication and worker joins |
+| [Integration](../.github/workflows/integration.yml) | IPAM persistence, live eBPF, offline VM lab scripts, strict Helm lint, negative inputs and parity with the direct installer for private and public images |
+| [Build](../.github/workflows/build.yml) | Four Linux amd64 archives, SHA-256 checksums and the commit used to build them |
+| [End to end](../.github/workflows/e2e.yml) | Load those archives and verify real tenant traffic on kind |
+
+Branch pushes outside `main` run through integration. Pull requests,
+merge groups and pushes to `main` also build and run end-to-end tests.
+The default is the smoke suite. Pull requests changing the release driver,
+worker lifecycle, restore script or release workflow run the full suite.
+Manual rehearsals always run the full suite. Only the manual workflow
+can continue to [publication](#publish-a-tested-revision).
+
+The unit suite excludes tests named `TestIntegration*`. CI runs the five
+kernel integration tests separately with `bash hack/e2e/test-ebpf.sh` and
+fails on a skipped case.
 This tests local and remote Pod lifecycle, restart recovery and TC program
 map sharing. Run trusted code on a disposable Linux amd64 Docker host.
 The test container has its own network namespace and BPF filesystem and
@@ -328,9 +356,7 @@ The test script compiles with `misokube_test_bpffs` to mount the private
 filesystem at `/run/test-bpffs` on runners that restrict writes under `/sys`.
 Regular builds and the live kind test use the node path `/sys/fs/bpf`.
 
-PRs targeting `main`, merge groups and pushes to `main` also run
-**Helm and two-tenant isolation on kind**. Each run builds the four images
-from the tested revision, pushes only to a loopback registry and exercises
+The smoke suite pushes the loaded images to a loopback registry and exercises
 `make install-helm` on a fresh three-worker cluster. It checks admission,
 provisions two vClusters through the Tenant API and runs S1, S2, S3, S5,
 S6 and D1. These cover local and remote ClusterIPs, direct Pod traffic and
@@ -339,10 +365,15 @@ and backend delivery, with successful same-tenant probes before and after.
 DNS probes separately check resolution and lack of cross-tenant replies.
 
 To reproduce the checks, use a clean commit and the tools listed above.
-The offline chart test also requires PyYAML. Use new output directories.
+The offline chart test also requires PyYAML. The lint workflow lists tool
+versions. Use new output directories.
 
 ```bash
 mkdir -p artifacts
+make fmt-check lint lint-scripts lint-bpf lint-dockerfiles
+make verify-modules vet unit
+go test -race -count=1 -run '^TestIntegration' ./internal/nodeipam
+bash hack/e2e/test-ebpf.sh
 bash hack/install/test-chart.sh artifacts/checked-chart
 bash hack/e2e/kind-release.sh --smoke artifacts/ci-smoke
 ```
@@ -363,9 +394,18 @@ The release repository is `docker.io/jovik31/misokube`. Each release has
 four images for Linux amd64. The daemon includes the eBPF programs compiled
 from the same source revision, the CNI image supplies the host binary, the
 orchestrator handles assignment and admission, and the Tenant API image
-includes the pinned vCluster chart. The tags use
-`<component>-<git-sha>-<run-id>-<attempt>`. A bare repository name or
+includes the pinned vCluster chart. Tags use `<component>-<image-id>`,
+where the ID is the full 64 hexadecimal digits of the tested Docker
+image ID. Deploy using the manifest digests from the verified bundle.
+A bare repository name or
 `latest` cannot identify a complete release.
+
+The [image builder](../hack/e2e/release-images.sh) sets
+[`SOURCE_DATE_EPOCH`](https://docs.docker.com/build/ci/github-actions/reproducible-builds/)
+and [rewrites layer timestamps](https://github.com/moby/buildkit/blob/master/docs/build-repro.md).
+The image ID includes runtime configuration and uncompressed layer identities.
+Changing only a commit or run number leaves the tags unchanged. A change to
+an installed package can still produce a new image from unchanged Go code.
 
 ### Install a published build
 
@@ -424,9 +464,16 @@ PY
 4. From GitHub Actions, dispatch **Release rehearsal** on `main` with
    **publish** selected. The default runs the rehearsal alone. Pull requests
    and pushes cannot start this publishing workflow.
-5. After the kind tests pass, a separate job imports the tested images and
-   checks all four image IDs before pushing. It verifies anonymous access by
-   digest and compares the pulled image IDs with the tested IDs. Only then
-   does it produce the public bundle. A failed push can leave partial tags.
-   Investigate the failure and rerun with a fresh attempt. Deploy only the
-   bundle from a successful run. These checks do not sign or attest the build.
+5. After all checks pass, the comparison job queries the public tags without
+   the publisher token. It pulls existing images by digest and checks their
+   IDs against the rehearsal. A mismatched ID or registry error stops the
+   run. Only an HTTP 404 on a content tag marks that component as new.
+   If all four already exist, the protected job is skipped. The summary
+   lists the verified digests and no new public bundle is issued.
+6. If any component is new, the protected job loads the original archives,
+   checks all four IDs against the rehearsal, repeats the public lookup
+   and pushes only missing tags. It verifies anonymous digest access and
+   the IDs of newly uploaded images before packaging all four references
+   with the tested chart. A failed push can leave partial tags. Investigate
+   the failure and rerun to reuse verified tags. Deploy only the bundle
+   from a successful run. These checks do not sign or attest the build.

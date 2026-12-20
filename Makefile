@@ -12,7 +12,7 @@ KIND_CONTEXT      ?= kind-$(KIND_CLUSTER_NAME)
 KIND_CONFIG       ?= config/cluster/kind_cluster_deployment.yaml
 
 KIND_NODE_IMG        ?= kind-node-nettool:v1.33.1
-KIND_NODE_DOCKERFILE ?= Dockerfile.kindnode
+KIND_NODE_DOCKERFILE ?= hack/e2e/kind-node/Dockerfile
 
 # Local runtime image tags. These must match config/cluster/local_daemon.yaml.
 DAEMON_COMPONENT       ?= daemon
@@ -38,9 +38,9 @@ LOCAL_DEPLOYMENT      ?= config/cluster/local_daemon.yaml
 WEBHOOK_CONFIGURATION ?= misokube-pod-admission
 
 # Local E2E fixtures and test runner.
-E2E_TENANT_A ?= config/examples/tenants/1.yaml
-E2E_TENANT_B ?= config/examples/tenants/2.yaml
-E2E_PODS     ?= config/cluster/pod_examples/total.yaml
+E2E_TENANT_A ?= hack/e2e/fixtures/tenant-a.yaml
+E2E_TENANT_B ?= hack/e2e/fixtures/tenant-b.yaml
+E2E_PODS     ?= hack/e2e/fixtures/pods.yaml
 E2E_TEST     ?= hack/e2e/connectivity.sh
 E2E_TIMEOUT  ?= 180s
 
@@ -169,8 +169,8 @@ install-helm: ## Preflight, bootstrap and install or upgrade MisoKube in PRODUCT
 .PHONY: kind-node-image
 kind-node-image: ## Build the custom kind node image with networking/eBPF tools
 	$(DOCKER) build \
-		-f $(KIND_NODE_DOCKERFILE) \
-		-t $(KIND_NODE_IMG) .
+		-f "$(KIND_NODE_DOCKERFILE)" \
+		-t "$(KIND_NODE_IMG)" "$(dir $(KIND_NODE_DOCKERFILE))"
 
 .PHONY: kind-cluster
 kind-cluster: kind-node-image ## Create the main MisoKube kind cluster if it does not already exist

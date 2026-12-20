@@ -20,7 +20,8 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -mod=readonly -trimpath -buil
 
 FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 ARG BINARY
-RUN if [ "$BINARY" = daemon ]; then apk add --no-cache iptables nftables; fi
+# The package transaction log embeds the wall clock in an otherwise identical layer.
+RUN if [ "$BINARY" = daemon ]; then apk add --no-cache iptables nftables && rm -f /var/log/apk.log; fi
 COPY --from=builder /out/component /${BINARY}
 RUN ln -s "/$BINARY" /usr/local/bin/misokube
 ENTRYPOINT ["/usr/local/bin/misokube"]

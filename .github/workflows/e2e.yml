@@ -1,0 +1,84 @@
+name: End-to-end tests
+
+on:
+  workflow_call:
+    inputs:
+      full:
+        type: boolean
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  kind:
+    name: Helm and tenant isolation on kind
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Select the traffic suite
+        id: suite
+        env:
+          FULL: ${{ inputs.full }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Exercise the full lifecycle when a PR changes the rehearsal itself.
+          if [[ -n "$BASE" ]]; then
+            files=$(git diff --name-only "$BASE" "$GITHUB_SHA" -- hack/e2e/kind-worker-lifecycle.py \
+              hack/e2e/kind-release.sh hack/e2e/kind-vcluster-restore.sh .github/workflows/release-rehearsal.yml)
+            if [[ -n "$files" ]]; then FULL=true; fi
+          fi
+          echo "full=$FULL" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/cluster-tools
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: misokube-images-${{ github.sha }}
+          path: ${{ runner.temp }}/images
+      - name: Deploy the candidate on three workers and test tenant isolation
+        env:
+          MISOKUBE_TEST_IMAGES: ${{ runner.temp }}/images
+          FULL: ${{ steps.suite.outputs.full }}
+        run: |
+          if (( $(sysctl -n fs.inotify.max_user_instances) < 1024 )); then
+            sudo sysctl -w fs.inotify.max_user_instances=1024
+          fi
+          if [[ "$FULL" == true ]]; then
+            echo 'Running the full three-tenant rehearsal' >> "$GITHUB_STEP_SUMMARY"
+            bash hack/e2e/kind-release.sh "$RUNNER_TEMP/misokube-rehearsal"
+            (cd "$RUNNER_TEMP/misokube-rehearsal" && sha256sum --check SHA256SUMS)
+            python3 -B hack/install/public_release.py stage
+          else
+            echo 'Running the two-tenant smoke test' >> "$GITHUB_STEP_SUMMARY"
+            bash hack/e2e/kind-release.sh --smoke "$RUNNER_TEMP/smoke"
+          fi
+      - name: Record the exact tested image IDs and chart
+        if: steps.suite.outputs.full == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tested-images
+          path: ${{ runner.temp }}/candidate
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+      - name: Upload full test results
+        if: always() && steps.suite.outputs.full == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: misokube-rehearsal
+          path: ${{ runner.temp }}/misokube-rehearsal
+          if-no-files-found: warn
+          overwrite: true
+      - name: Upload smoke test results
+        if: always() && steps.suite.outputs.full == 'false'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: misokube-smoke-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/smoke/source-commit
+            ${{ runner.temp }}/smoke/acceptance/results.json
+          if-no-files-found: warn
+          overwrite: true
