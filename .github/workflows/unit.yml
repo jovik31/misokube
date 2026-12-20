@@ -1,0 +1,42 @@
+name: Unit tests
+
+on: workflow_call
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: Race and coverage (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: MisoKube
+            module: .
+          - name: Tenant API
+            module: tenant-api/tenant-api
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-go
+      - name: Run unit tests
+        working-directory: ${{ matrix.module }}
+        run: |
+          go test -race -count=1 -skip '^TestIntegration' -coverprofile="$RUNNER_TEMP/coverage.out" ./...
+          go tool cover -func="$RUNNER_TEMP/coverage.out" | tail -1 >> "$GITHUB_STEP_SUMMARY"
+
+  scripts:
+    name: Release and worker join decisions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -B hack/install/test_public_release.py
+          python3 -B hack/e2e/test_worker_join.py

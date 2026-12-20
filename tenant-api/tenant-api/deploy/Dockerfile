@@ -16,6 +16,7 @@ ARG VCLUSTER_CHART_VERSION=0.37.8
 ARG VCLUSTER_CHART_SHA256=c61e7d6c148a2a8aa405e48275dd60a302912c251273aa022621dcf2ef323a96
 
 RUN apk add --no-cache ca-certificates helm && \
+    rm -f /var/log/apk.log && \
     mkdir -p /usr/local/share/vcluster && \
     cd /usr/local/share/vcluster && \
     chart="vcluster-${VCLUSTER_CHART_VERSION}.tgz" && \
@@ -35,7 +36,9 @@ RUN case "$VCLUSTER_CHART_VERSION" in \
 WORKDIR /
 COPY --from=builder /app/tenant-api .
 
+# Omit the build date in the locked service account's password-age field.
 RUN addgroup -S -g 10001 tenant-api && adduser -S -u 10001 -G tenant-api tenant-api && \
+    sed -i 's/^\(tenant-api:[^:]*:\)[0-9]*:/\1:/' /etc/shadow && \
     mkdir -p /home/tenant-api/.cache /home/tenant-api/.config && \
     chown -R tenant-api:tenant-api /home/tenant-api
 

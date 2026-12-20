@@ -27,8 +27,8 @@ def image_id(ref):
     return result.split()[0]
 
 
-def candidate(name):
-    return f"localhost/misokube/{name}:candidate"
+def candidate(name, commit):
+    return f"localhost/misokube/{name}:ci-{commit}"
 
 
 def stage(rehearsal, directory):
@@ -39,32 +39,57 @@ def stage(rehearsal, directory):
         if not re.fullmatch(rf"localhost:5005/misokube/{name}@sha256:[a-f0-9]{{64}}", ref):
             raise ValueError(f"Unexpected rehearsal reference for {name}")
         tested[name] = image_id(ref)
-        docker("tag", tested[name], candidate(name))
-    docker("image", "save", "--output", directory / "images.tar", *(candidate(name) for name in tested))
     (directory / "tested.json").write_text(json.dumps(tested))
     chart, = rehearsal.glob("misokube-*.tgz")
     shutil.copy(chart, directory)
     shutil.copy(rehearsal / "source-commit", directory)
 
 
-def publish(tested, commit, run, token):
-    if not re.fullmatch(r"[a-f0-9]{40}", commit) or not re.fullmatch(r"[0-9]+-[0-9]+", run):
-        raise ValueError("Invalid source revision or run ID")
-    if not token or any(char.isspace() for char in token):
-        raise ValueError("Configure DOCKERHUB_TOKEN in the dockerhub-public environment")
+def verify_images(digests, tested):
+    with tempfile.TemporaryDirectory() as anonymous:
+        for name, digest in digests.items():
+            ref = f"docker.io/{REPOSITORY}@{digest}"
+            docker("--config", anonymous, "pull", "--platform", "linux/amd64", ref)
+            if image_id(ref) != tested[name]:
+                raise RuntimeError(f"Pulled {name} differs from the image tested on kind")
+
+
+def plan(tested):
+    """Resolve immutable content tags anonymously. Only an explicit 404 means new."""
+    if (set(tested) != set(dockerhub.COMPONENTS) or len(set(tested.values())) != len(tested)
+            or any(not re.fullmatch(r"sha256:[a-f0-9]{64}", value) for value in tested.values())):
+        raise ValueError("Expected four distinct image IDs tested on kind")
     metadata = dockerhub.request("hub.docker.com", f"/v2/namespaces/{OWNER}/repositories/{PROJECT}")
     if (metadata.get("namespace"), metadata.get("name")) != (OWNER, PROJECT) or metadata.get("is_private") is not False:
         raise RuntimeError(f"Cannot confirm public Docker Hub repository {REPOSITORY}")
-    local = {name: image_id(candidate(name)) for name in dockerhub.COMPONENTS}
-    if local != tested or len(set(local.values())) != len(local):
-        raise RuntimeError("The four loaded images must match the distinct images tested on kind")
+    auth = dockerhub.request("auth.docker.io", f"/token?service=registry.docker.io&scope=repository:{REPOSITORY}:pull")
+    tags = {name: f"{name}-{tested[name].removeprefix('sha256:')}" for name in dockerhub.COMPONENTS}
+    existing = {}
+    for name, tag in tags.items():
+        digest = dockerhub.request("registry-1.docker.io", f"/v2/{REPOSITORY}/manifests/{tag}",
+                                   authorization="Bearer " + auth["token"], head=True, allow_missing=True)
+        if digest is not None:
+            existing[name] = digest
+    verify_images(existing, tested)
+    return tags, existing
 
-    tags = {name: f"{name}-{commit}-{run}" for name in local}
-    digests = {}
+
+def publish(tested, commit, token):
+    if not token or any(char.isspace() for char in token):
+        raise ValueError("Configure DOCKERHUB_TOKEN in the dockerhub-public environment")
+    local = {name: image_id(candidate(name, commit)) for name in dockerhub.COMPONENTS}
+    if local != tested:
+        raise RuntimeError("The four loaded images must match the images tested on kind")
+
+    # Check again after environment approval, including any previous partial push.
+    tags, existing = plan(tested)
+    pushed = {}
     with tempfile.TemporaryDirectory() as config:
         auth = base64.b64encode(f"{OWNER}:{token}".encode()).decode()
         (Path(config) / "config.json").write_text(dockerhub.docker_config(auth))
         for name, tag in tags.items():
+            if name in existing:
+                continue
             ref = f"docker.io/{REPOSITORY}:{tag}"
             docker("tag", local[name], ref)
             print(f"Publishing {ref}", flush=True)
@@ -72,16 +97,11 @@ def publish(tested, commit, run, token):
             matches = re.findall(r"\bdigest: (sha256:[a-f0-9]{64})\b", result)
             if len(matches) != 1:
                 raise RuntimeError(f"Could not identify the pushed digest for {ref}")
-            digests[name] = matches[0]
+            pushed[name] = matches[0]
 
-    release = {"repository": REPOSITORY, "source_commit": commit, "tags": tags, "digests": digests}
+    release = {"repository": REPOSITORY, "source_commit": commit, "tags": tags, "digests": existing | pushed}
     dockerhub.verify_pulls(release)
-    with tempfile.TemporaryDirectory() as anonymous:
-        for name, digest in digests.items():
-            ref = f"docker.io/{REPOSITORY}@{digest}"
-            docker("--config", anonymous, "pull", "--platform", "linux/amd64", ref)
-            if image_id(ref) != local[name]:
-                raise RuntimeError(f"Pulled {name} differs from the image tested on kind")
+    verify_images(pushed, tested)
     return release
 
 
@@ -100,21 +120,30 @@ def write_release(directory, release):
 
 def main():
     token = os.environ.pop("DOCKERHUB_TOKEN", "")
-    if sys.argv[1:] not in (["stage"], ["publish"]):
-        sys.exit("Usage: public_release.py stage | publish")
+    if sys.argv[1:] not in (["stage"], ["plan"], ["publish"]):
+        sys.exit("Usage: public_release.py stage | plan | publish")
+    if sys.argv[1] == "stage":
+        source = Path(os.environ["RUNNER_TEMP"]) / "candidate"
+        stage(source.parent / "misokube-rehearsal", source)
+        return
     if (os.getenv("GITHUB_REPOSITORY"), os.getenv("GITHUB_REF"), os.getenv("GITHUB_EVENT_NAME")) != (
             REPOSITORY, "refs/heads/main", "workflow_dispatch"):
         sys.exit("Public promotion requires a manual run on main")
     source = Path(os.environ["RUNNER_TEMP"]) / "candidate"
-    if sys.argv[1] == "stage":
-        stage(source.parent / "misokube-rehearsal", source)
-        return
     commit = os.environ["GITHUB_SHA"]
-    if (source / "source-commit").read_text().strip() != commit:
+    if not re.fullmatch(r"[a-f0-9]{40}", commit) or (source / "source-commit").read_text().strip() != commit:
         sys.exit("The rehearsal used a different commit")
     tested = json.loads((source / "tested.json").read_text())
-    run = f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
-    release = publish(tested, commit, run, token)
+    if sys.argv[1] == "plan":
+        tags, existing = plan(tested)
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+            for name in tags:
+                status = f"reuse `{existing[name]}`" if name in existing else "new image"
+                print(f"- **{name}** {status}", file=summary)
+        with open(os.environ["GITHUB_OUTPUT"], "a") as outputs:
+            print(f"changed={str(len(existing) < len(tags)).lower()}", file=outputs)
+        return
+    release = publish(tested, commit, token)
     write_release(source.parent / "release", release)
 
 

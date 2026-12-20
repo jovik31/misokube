@@ -34,7 +34,7 @@ def release_images(release):
             f"docker.io/{repo}@{digests[name]}" for name in COMPONENTS}
 
 
-def request(host, path, *, authorization=None, data=None, head=False):
+def request(host, path, *, authorization=None, data=None, head=False, allow_missing=False):
     # Never follow redirects with credentials or print the response body on failure.
     client = http.client.HTTPSConnection(host, timeout=30)
     headers = {"Content-Type": "application/json"}
@@ -51,9 +51,16 @@ def request(host, path, *, authorization=None, data=None, head=False):
         method = "POST" if data else "HEAD" if head else "GET"
         client.request(method, path, json.dumps(data) if data else None, headers)
         response = client.getresponse()
+        if head and allow_missing and response.status == 404:
+            return None
         if response.status != 200:
             raise RuntimeError(f"Docker Hub {method} {host}{path} returned HTTP {response.status}. Check repository and token access.")
-        return response.getheader("Docker-Content-Digest") if head else json.load(response)
+        if not head:
+            return json.load(response)
+        digest = response.getheader("Docker-Content-Digest")
+        if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest or ""):
+            raise RuntimeError(f"Docker Hub did not return a valid digest for {path}")
+        return digest
     finally:
         client.close()
 

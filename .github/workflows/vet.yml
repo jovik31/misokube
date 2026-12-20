@@ -1,0 +1,33 @@
+name: Go verification
+
+on: workflow_call
+
+permissions:
+  contents: read
+
+jobs:
+  vet:
+    name: Vet and verify both modules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-go
+      - run: make verify-modules
+      - run: make vet
+
+  generated:
+    name: Kubernetes API and generated clients
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-go
+      - run: |
+          make generate-code
+          git diff --exit-code -- go.mod go.sum pkg/api pkg/generated
+          test -z "$(git ls-files --others --exclude-standard -- pkg/api pkg/generated)"

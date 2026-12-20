@@ -6,7 +6,7 @@ umask 077
 usage() {
     echo 'Usage: bash create-tenant.sh --context HOST_CONTEXT --tenant NAME [--workers N]'
     echo 'Defaults: 2 workers, TENANT_API_CA=/secure/tenant-api/ca.crt, TENANT_API_TOKEN_FILE=/secure/tenant-api/token'
-    echo 'Writes $HOME/.kube/misokube/TENANT.yaml and checks the virtual API.'
+    echo 'Writes ~/.kube/misokube/TENANT.yaml and checks the virtual API.'
 }
 context=
 tenant=
@@ -61,6 +61,8 @@ fi
 mkdir -p "$directory"
 stage=$(mktemp -d "$directory/.provision.XXXXXXXX")
 pid=
+# Called by the EXIT trap.
+# shellcheck disable=SC2317
 cleanup() {
     if [[ -n $pid ]]; then
         kill "$pid" 2>/dev/null || true
