@@ -78,10 +78,11 @@ cluster prepared for IPv4, iptables kube-proxy and a first CNI installation.
 Provision storage and metrics for the vClusters. An existing primary CNI
 requires a separate migration plan.
 
-The public release target is `docker.io/jovik31/misokube`. A successful
-release produces four image digests, one per component, and a matching
-Helm chart. Use the digest file from the approved run. Until the first
-release, build locally or use the private lab publisher.
+Use a [verified release bundle](docs/production-install.md#install-a-published-build)
+for the version you plan to deploy. It pairs the Helm chart with the four
+image digests from `docker.io/jovik31/misokube`. Public images can be
+pulled without a Docker Hub account. If the revision has no public bundle,
+you can [build private images for your lab](hack/proxmox/README.md#publish-four-images-to-private-docker-hub).
 
 For a prepared host, follow the [Helm setup](docs/production-install.md#install-with-helm)
 to provision the three Secrets and set your image digests and network addresses.
@@ -96,11 +97,9 @@ make verify-production PRODUCTION_CONTEXT=my-host
 The [CI workflow](.github/workflows/ci.yml) runs lint, vet, credential scans
 and unit tests before integration tests. Pull requests also build all four
 images and test them on three kind workers with real vClusters.
-Publication requires a manual request on `main`, a successful full rehearsal
-and at least one new image. The release reuses verified digests for unchanged
-components. [Run the checks locally or get the CI chart](docs/production-install.md#continuous-integration).
+[Run the checks locally or get the CI chart](docs/production-install.md#continuous-integration).
 
-- [Get a release, verify the images or publish a tested build](docs/production-install.md#public-docker-hub-releases)
+- [Download a release and verify the images](docs/production-install.md#public-docker-hub-releases)
 - [Install on existing Kubernetes VMs and test two tenants with public or private images](hack/proxmox/README.md)
 - [Operator installation, Helm and kind release rehearsal](docs/production-install.md)
 - [Tenant API and vCluster provisioning](tenant-api/README.md)
