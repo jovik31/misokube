@@ -18,7 +18,8 @@ before publishing images or handing out tenant access.
 ## Publish four images to private Docker Hub
 
 On a Linux build machine with Docker Buildx and Python 3.10+, create a
-**private** Docker Hub repository first. Replace the sample account names.
+**private** Docker Hub repository under your own account or organization.
+Replace the sample account names with yours.
 Use a Docker Hub personal access token with read and write access at the
 hidden prompt. Use `--token-file /secure/publisher-token` for automation.
 

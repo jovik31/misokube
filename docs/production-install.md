@@ -2,7 +2,8 @@
 
 For an existing Kubernetes lab on VMs, the [Proxmox workflow](../hack/proxmox/README.md)
 automates platform installation, tenant provisioning and Service tests.
-It accepts a public release or images built with the private lab publisher.
+It accepts a [public release](#public-docker-hub-releases) or images from
+your own private Docker Hub repository.
 
 The production manifest targets a fresh Linux amd64 host cluster or an upgrade
 of MisoKube already installed in `misokube-system`. The legacy install in
@@ -342,8 +343,7 @@ Branch pushes outside `main` run through integration. Pull requests,
 merge groups and pushes to `main` also build and run end-to-end tests.
 The default is the smoke suite. Pull requests changing the release driver,
 worker lifecycle, restore script or release workflow run the full suite.
-Manual rehearsals always run the full suite. Only the manual workflow
-can continue to [publication](#publish-a-tested-revision).
+Manual rehearsals always run the full suite.
 
 The unit suite excludes tests named `TestIntegration*`. CI runs the five
 kernel integration tests separately with `bash hack/e2e/test-ebpf.sh` and
@@ -384,46 +384,33 @@ Use trusted runs and check `source-commit` and `sha256sum --check SHA256SUMS`
 before using a chart with your own pinned images. The chart artifact contains
 no published image references. For public deployments, download the matching
 [release bundle](#install-a-published-build). CI needs no deployment secrets.
-An administrator can require the checks in the target branch's ruleset.
-[Repository workflow](../.github/workflows/ci.yml) ·
-[GitHub status checks](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#require-status-checks-to-pass-before-merging)
 
 ## Public Docker Hub releases
 
-The release repository is `docker.io/jovik31/misokube`. Each release has
-four images for Linux amd64. The daemon includes the eBPF programs compiled
-from the same source revision, the CNI image supplies the host binary, the
-orchestrator handles assignment and admission, and the Tenant API image
-includes the pinned vCluster chart. Tags use `<component>-<image-id>`,
-where the ID is the full 64 hexadecimal digits of the tested Docker
-image ID. Deploy using the manifest digests from the verified bundle.
-A bare repository name or
-`latest` cannot identify a complete release.
-
-The [image builder](../hack/e2e/release-images.sh) sets
-[`SOURCE_DATE_EPOCH`](https://docs.docker.com/build/ci/github-actions/reproducible-builds/)
-and [rewrites layer timestamps](https://github.com/moby/buildkit/blob/master/docs/build-repro.md).
-The image ID includes runtime configuration and uncompressed layer identities.
-Changing only a commit or run number leaves the tags unchanged. A change to
-an installed package can still produce a new image from unchanged Go code.
+The project owner publishes official Linux amd64 images to
+`docker.io/jovik31/misokube`. Cluster operators can pull them anonymously.
+Use the four digests and Helm chart from the same release bundle.
+The daemon includes the eBPF programs, the CNI image supplies the host
+binary, the orchestrator handles assignment and admission, and the Tenant
+API image includes the pinned vCluster chart.
 
 ### Install a published build
 
-1. Select the approved **Release rehearsal** run for the commit being deployed.
-   Download its `misokube-public-<git-sha>-<attempt>` artifact. The other
-   rehearsal artifact points to a loopback registry and works only in the lab.
-   If a public bundle is unavailable, obtain a verified copy from the
-   maintainer or [build private images](../hack/proxmox/README.md#publish-four-images-to-private-docker-hub).
-2. Extract into a fresh directory, check `source-commit` against the approved
-   commit and run `sha256sum --check SHA256SUMS` there. The checksum detects
-   file changes. Establish who produced the bundle through the trusted GitHub
-   run independently. Keep a copy with your release records.
+1. Sign in to GitHub and open the [release runs](https://github.com/jovik31/misokube/actions/workflows/release-rehearsal.yml).
+   Find a successful run on `main` for the revision you intend to deploy.
+   Download `misokube-public-<git-sha>-<attempt>` from its artifacts.
+   The `misokube-rehearsal` artifact contains test results and loopback
+   registry references. If the run has no public bundle, choose a published
+   revision or [build images in your own private repository](../hack/proxmox/README.md#publish-four-images-to-private-docker-hub).
+2. Extract the bundle into a fresh directory. Confirm that `source-commit`
+   matches the commit shown on the project's release run, then run
+   `sha256sum --check SHA256SUMS` there. Stop if any check fails.
+   The checksums detect file changes. They do not authenticate the publisher.
 3. Use the matching checkout and set `MISOKUBE_IMAGES_FILE` for direct
    installation or use the [Helm instructions](#install-with-helm) with the
    included chart and `images-values.json`. Use `--public` for the
    [VM lab](../hack/proxmox/README.md#install-and-run-the-complete-demo).
-   No Docker Hub credential is required for public pulls. The platform
-   still needs TLS and the Tenant API provisioning token.
+   The platform still needs TLS and the Tenant API provisioning token.
 
 To check the four references from the bundle directory on a machine with Docker,
 run the following command. The cluster nodes must also have registry access.
@@ -439,41 +426,3 @@ for name in ("daemon", "orchestrator", "cni", "tenantAPI"):
     subprocess.run(["docker", "pull", "--platform", "linux/amd64", images[name]], check=True)
 PY
 ```
-
-### Publish a tested revision
-
-1. Create or verify the [public repository](https://docs.docker.com/docker-hub/repos/manage/access/)
-   `jovik31/misokube` under the intended Docker Hub account. The publisher
-   refuses to proceed unless the anonymous Docker Hub API confirms the name,
-   owner and public visibility.
-2. Sign in to Docker as `jovik31`. Open **Account settings → Personal access
-   tokens → Generate new token**. Use a descriptive name, an expiry and
-   **Read & Write** permissions. Leave delete access disabled.
-   [Docker token guide](https://docs.docker.com/security/access-tokens/personal-access-tokens/)
-3. In the repository's [Settings → Environments](https://github.com/jovik31/misokube/settings/environments),
-   create or select `dockerhub-public`. Under **Deployment branches and tags**
-   choose **Selected branches and tags** and allow only the branch `main`.
-   Configure required reviewers where available. Under **Environment secrets**
-   choose **Add secret**, enter `DOCKERHUB_TOKEN`, paste the token as the value
-   and save. Only the publish step reads it. Keep the token out of Git,
-   workflow inputs, Helm values and cluster Secrets. The repository ignores
-   local paths including `.secrets/`, `.docker/`, `DOCKERHUB_TOKEN` and
-   `dockerhub-token.txt`. Ignore rules protect filenames only. Revoke and
-   replace any token that was committed or logged.
-   [GitHub environment secrets](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets#creating-secrets-for-an-environment)
-4. From GitHub Actions, dispatch **Release rehearsal** on `main` with
-   **publish** selected. The default runs the rehearsal alone. Pull requests
-   and pushes cannot start this publishing workflow.
-5. After all checks pass, the comparison job queries the public tags without
-   the publisher token. It pulls existing images by digest and checks their
-   IDs against the rehearsal. A mismatched ID or registry error stops the
-   run. Only an HTTP 404 on a content tag marks that component as new.
-   If all four already exist, the protected job is skipped. The summary
-   lists the verified digests and no new public bundle is issued.
-6. If any component is new, the protected job loads the original archives,
-   checks all four IDs against the rehearsal, repeats the public lookup
-   and pushes only missing tags. It verifies anonymous digest access and
-   the IDs of newly uploaded images before packaging all four references
-   with the tested chart. A failed push can leave partial tags. Investigate
-   the failure and rerun to reuse verified tags. Deploy only the bundle
-   from a successful run. These checks do not sign or attest the build.
