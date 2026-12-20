@@ -11,7 +11,7 @@ import (
 	filestore "github/misokube/pkg/store/file"
 )
 
-func TestFileStoreRestore(t *testing.T) {
+func TestIntegrationFileStoreRestore(t *testing.T) {
 	root := t.TempDir()
 	ctx := context.Background()
 

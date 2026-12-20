@@ -93,10 +93,12 @@ make install-helm PRODUCTION_CONTEXT=my-host
 make verify-production PRODUCTION_CONTEXT=my-host
 ```
 
-The [CI workflow](.github/workflows/ci.yml) runs both Go modules with race
-detection and checks the chart against the direct installer. Pull requests
-to `main` also build all four images, deploy on three kind workers and
-exercise two real vClusters. [Run these checks locally or get the CI chart](docs/production-install.md#continuous-integration).
+The [CI workflow](.github/workflows/ci.yml) runs lint, vet, credential scans
+and unit tests before integration tests. Pull requests also build all four
+images and test them on three kind workers with real vClusters.
+Publication requires a manual request on `main`, a successful full rehearsal
+and at least one new image. The release reuses verified digests for unchanged
+components. [Run the checks locally or get the CI chart](docs/production-install.md#continuous-integration).
 
 - [Get a release, verify the images or publish a tested build](docs/production-install.md#public-docker-hub-releases)
 - [Install on existing Kubernetes VMs and test two tenants with public or private images](hack/proxmox/README.md)

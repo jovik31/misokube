@@ -1,0 +1,46 @@
+name: Integration tests
+
+on: workflow_call
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    name: IPAM persistence and live eBPF
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-go
+      - run: go test -race -count=1 -run '^TestIntegration' ./internal/nodeipam
+      - name: Exercise TC attachments, pinned maps and restart recovery
+        run: bash hack/e2e/test-ebpf.sh
+
+  packaging:
+    name: Helm, installer parity and VM lab
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/cluster-tools
+      - run: python3 -B hack/proxmox/test_lab.py
+      - name: Check packaging, invalid inputs and installer parity
+        run: |
+          python3 -m venv "$RUNNER_TEMP/chart-check"
+          "$RUNNER_TEMP/chart-check/bin/pip" install PyYAML==6.0.2
+          export PATH="$RUNNER_TEMP/chart-check/bin:$PATH"
+          bash hack/install/test-chart.sh "$RUNNER_TEMP/charts"
+          cd "$RUNNER_TEMP/charts"
+          printf '%s\n' "$GITHUB_SHA" > source-commit
+          sha256sum source-commit misokube-*.tgz > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: misokube-helm-${{ github.sha }}
+          path: ${{ runner.temp }}/charts
+          if-no-files-found: error
+          overwrite: true

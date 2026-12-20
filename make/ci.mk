@@ -29,13 +29,16 @@ tools-pull:
 	docker pull $(KUBELINTER_IMG)
 
 # Standard CI (native) targets
-.PHONY: fmt fmt-check vet test race cover lint vuln sast sca ci
+.PHONY: fmt fmt-check vet test race cover lint vuln sast sca ci verify-modules lint-scripts lint-bpf lint-dockerfiles
 fmt:
 	$(GO) fmt ./...
 	cd tenant-api/tenant-api && $(GO) fmt ./...
 fmt-check:
-	@files=$$(gofmt -l cmd internal pkg tenant-api/tenant-api) || exit 1; \
+	@files=$$(gofmt -l cmd hack internal pkg tenant-api/tenant-api) || exit 1; \
 	  if [[ -n $$files ]]; then printf '%s\n' "$$files"; exit 1; fi
+verify-modules:
+	$(GO) mod verify && $(GO) mod tidy -diff
+	cd tenant-api/tenant-api && $(GO) mod verify && $(GO) mod tidy -diff
 vet:
 	$(GO) vet ./...
 	cd tenant-api/tenant-api && $(GO) vet ./...
@@ -46,7 +49,24 @@ race:
 	$(GO) test -race -count=1 ./...
 	cd tenant-api/tenant-api && $(GO) test -race -count=1 ./...
 cover:; $(GO) test -coverprofile=coverage.out ./...
-lint: ; golangci-lint run ./...
+lint:
+	# Kubernetes generators retain deprecated compatibility APIs. Vet and regenerate those separately.
+	@set -eo pipefail; packages=$$($(GO) list ./... | grep -v '^github/misokube/pkg/generated/'); staticcheck $$packages
+	cd tenant-api/tenant-api && staticcheck ./...
+lint-scripts:
+	actionlint
+	@set -o pipefail; git ls-files -z '*.sh' | xargs -0 -n1 bash -n
+	@set -o pipefail; git ls-files -z '*.sh' | xargs -0 shellcheck
+	python3 -m compileall -q hack
+	ruff check --no-cache hack
+	@set -o pipefail; git ls-files -z '*.yaml' '*.yml' ':!charts/*/templates/*' | xargs -0 yamllint -d '{rules: {key-duplicates: enable, trailing-spaces: enable}}'
+lint-bpf:
+	clang -target bpfel -O2 -Wall -Werror -I pkg/ebpf/bpf -fsyntax-only pkg/ebpf/bpf/*.c
+	clang -target bpfel -O2 -Wall -Werror -I pkg/ebpf/bpf -DMISOKUBE_SERVICE_REPLIES -fsyntax-only pkg/ebpf/bpf/*.c
+lint-dockerfiles:
+	docker buildx build --check --build-arg BUILDKIT_DOCKERFILE_CHECK=error=true --build-arg BINARY=daemon .
+	docker buildx build --check --build-arg BUILDKIT_DOCKERFILE_CHECK=error=true -f tenant-api/tenant-api/deploy/Dockerfile tenant-api/tenant-api
+	docker buildx build --check --build-arg BUILDKIT_DOCKERFILE_CHECK=error=true hack/e2e/kind-node
 vuln: ; govulncheck ./...
 sast: ; gosec ./...
 sca:  ; trivy fs --scanners vuln,secret,config --exit-code 1 --ignore-unfixed .
@@ -74,4 +94,8 @@ kube-linter-docker:
 	docker run --rm -v "$$PWD":/repo $(KUBELINTER_IMG) lint /repo/config
 
 .PHONY: unit
-unit: test
+unit:
+	$(GO) test -race -count=1 -skip '^TestIntegration' ./...
+	cd tenant-api/tenant-api && $(GO) test -race -count=1 -skip '^TestIntegration' ./...
+	python3 -B hack/install/test_public_release.py
+	python3 -B hack/e2e/test_worker_join.py

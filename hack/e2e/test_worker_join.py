@@ -6,6 +6,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+NO_CONFIG = ('[ERROR SystemVerification]: failed to parse kernel config: unable to load kernel module: '
+             '"configs", output: "modprobe: FATAL: Module configs not found in directory /lib/modules/7.0-aws"\n')
+
 
 class WorkerJoin(unittest.TestCase):
     def setUp(self):
@@ -46,6 +49,26 @@ class WorkerJoin(unittest.TestCase):
         self.assertEqual(output, "bootstrap [redacted] timed out")
         self.assertEqual(self.docker.call_args.args[-3:], ("token", "delete", "test"))
         self.kube.assert_not_called()
+
+    def test_only_retry_an_unavailable_kernel_config(self):
+        self.run_join.side_effect = [subprocess.CompletedProcess([], 1, "test.secret", NO_CONFIG),
+                                     subprocess.CompletedProcess([], 0, "joined", "")]
+        self.worker.join_worker()
+        first, retry = self.run_join.call_args_list
+        self.assertNotIn("--ignore-preflight-errors", first.kwargs["input"])
+        self.assertIn("--ignore-preflight-errors=SystemVerification", retry.kwargs["input"])
+        output = (self.worker.artifacts / "kubeadm-join.log").read_text()
+        self.assertEqual(output, "[redacted]" + NO_CONFIG + "joined")
+        self.assertEqual(self.docker.call_args.args[-3:], ("token", "delete", "test"))
+
+    def test_other_preflight_errors_are_fatal(self):
+        for error in (NO_CONFIG + "[ERROR Port-10250]: in use", "[ERROR SystemVerification]: missing cgroup"):
+            self.run_join.reset_mock()
+            self.run_join.return_value = subprocess.CompletedProcess([], 1, "", error)
+            with self.assertRaisesRegex(RuntimeError, "join failed"):
+                self.worker.join_worker()
+            self.run_join.assert_called_once()
+            self.kube.assert_not_called()
 
 
 if __name__ == "__main__":
