@@ -38,9 +38,9 @@ LOCAL_DEPLOYMENT      ?= config/cluster/local_daemon.yaml
 WEBHOOK_CONFIGURATION ?= misokube-pod-admission
 
 # Local E2E fixtures and test runner.
-E2E_TENANT_A ?= config/examples/tenants/1.yaml
-E2E_TENANT_B ?= config/examples/tenants/2.yaml
-E2E_PODS     ?= config/cluster/pod_examples/total.yaml
+E2E_TENANT_A ?= hack/e2e/fixtures/tenant-a.yaml
+E2E_TENANT_B ?= hack/e2e/fixtures/tenant-b.yaml
+E2E_PODS     ?= hack/e2e/fixtures/pods.yaml
 E2E_TEST     ?= hack/e2e/connectivity.sh
 E2E_TIMEOUT  ?= 180s
 

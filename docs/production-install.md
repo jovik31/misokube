@@ -121,11 +121,13 @@ resources already managed by the direct installer.
 
 ### Native Helm commands
 
-If you manage values files yourself, use the [chart defaults](../charts/misokube/values.yaml)
-to create `release-values.yaml` with the four image digests and three network
+For site-specific values inside the checkout, create `config/local/` and
+copy the [chart defaults](../charts/misokube/values.yaml) to
+`config/local/values.yaml`. Git ignores this directory. Helm reads the file
+only when you pass it with `-f`. Supply the four image digests and three network
 values. Set `imagePullSecret` for private images. All Secret settings take
 existing Secret names. For a public bundle, use its packaged chart and add
-`-f images-values.json` after `-f release-values.yaml` for the verified digests.
+`-f images-values.json` after `-f config/local/values.yaml` for the verified digests.
 For a source build, `make package-helm` assembles the shared RBAC, workloads,
 admission policies and CRD into a self-contained package. The source chart
 directory requires this build step.
@@ -135,7 +137,7 @@ MISOKUBE_POD_CIDR=10.244.0.0/16 make preflight-production PRODUCTION_CONTEXT=my-
 make bootstrap-production PRODUCTION_CONTEXT=my-host
 make package-helm
 helm --kube-context my-host upgrade --install misokube bin/helm/misokube-0.1.0.tgz \
-  --namespace misokube-system --skip-crds --wait --timeout 5m -f release-values.yaml
+  --namespace misokube-system --skip-crds --wait --timeout 5m -f config/local/values.yaml
 make verify-production PRODUCTION_CONTEXT=my-host
 ```
 

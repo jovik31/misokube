@@ -227,10 +227,10 @@ The script leaves a new `mk-demo-*` Namespace in the vCluster and prints
 the cleanup command. Append `--cleanup` to remove that Namespace automatically.
 Use `--help` for all options. It never silently selects the host context.
 
-**Common mistake.** `/config/examples/tenants/1.yaml` starts at the VM
-filesystem root. The repository file `./config/examples/tenants/1.yaml`
-declares `kind: Tenant` for worker assignment. It contains no cluster
-endpoint or credentials. Provision a vCluster first. Running as root
+A [Tenant manifest](../e2e/fixtures/tenant-a.yaml)
+requests worker assignment. It contains no cluster endpoint or credentials.
+Provision a vCluster first and use the kubeconfig returned by the Tenant API.
+A leading slash selects a path from the VM filesystem root. Running as root
 normally searches `/root/.kube`. Use the original operator account or pass
 the full path to its authorized tenant kubeconfig.
 

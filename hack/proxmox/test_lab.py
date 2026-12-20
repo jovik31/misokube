@@ -69,8 +69,8 @@ esac
             (["--tenant", "../escape"], "tenant name"),
             (["--tenant", "blue", "--context", "host"], "Use --tenant alone"),
             (["--unknown"], "Unknown option"),
-            (["/config/examples/tenants/1.yaml"], "filesystem root"),
-            (["--kubeconfig", lab.ROOT / "config/examples/tenants/1.yaml"], "Tenant manifest"),
+            ([self.config.with_name("missing.kubeconfig")], "filesystem root"),
+            (["--kubeconfig", lab.ROOT / "hack/e2e/fixtures/tenant-a.yaml"], "Tenant manifest"),
         ):
             with self.subTest(argv=argv):
                 self.assertIn(message, self.cli(*argv, status=2))

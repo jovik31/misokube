@@ -560,6 +560,7 @@ which expected backend saw each request. The runner requires a result for
 every selected case.
 
 `make kind-e2e-test` recreates kind and runs the legacy connectivity suite.
+Its [test fixtures](../hack/e2e/fixtures/) define two Tenants and six Pods.
 That suite checks Pod connectivity, host-native Services, shared DNS and
 external access. Its external HTTP check requires the lab's CoreDNS upstream
 and public HTTP endpoint to be reachable. The vCluster matrix and the

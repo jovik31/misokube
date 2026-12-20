@@ -6,7 +6,7 @@ usage() {
     cat <<'EOF'
 Create and test an HTTP Service in a tenant vCluster.
 Requires a tenant kubeconfig issued by the Tenant API. A Tenant manifest
-such as config/examples/tenants/1.yaml only requests worker assignment.
+only requests worker assignment and contains no credentials.
 
 Usage:
   create-service.sh --tenant NAME [--cleanup]
@@ -78,7 +78,7 @@ if [[ -n $config ]]; then
             bad_argument "Run as the user who provisioned $tenant, or use --kubeconfig FILE with the saved path."
         fi
         [[ $config != /* ]] || echo "A leading / selects a path from the filesystem root." >&2
-        bad_argument "Use the kubeconfig returned by the Tenant API. Files in config/examples/tenants/ are Tenant manifests."
+        bad_argument "Use the kubeconfig returned by the Tenant API or select a provisioned tenant with --tenant NAME."
     fi
     if grep -Eq '^kind:[[:space:]]*Tenant([[:space:]]|$)' -- "$config"; then
         bad_argument "$config is a Tenant manifest. Use --kubeconfig with the vCluster credentials returned by the Tenant API."
