@@ -93,7 +93,8 @@ make install-helm PRODUCTION_CONTEXT=my-host
 make verify-production PRODUCTION_CONTEXT=my-host
 ```
 
-The [CI workflow](.github/workflows/ci.yml) runs lint, vet, credential scans
+The [CI workflow](.github/workflows/ci.yml) skips documentation-only pushes
+and pull requests. For other changes it runs lint, vet, credential scans
 and unit tests before integration tests. Pull requests also build all four
 images and test them on three kind workers with real vClusters.
 Publication requires a manual request on `main`, a successful full rehearsal

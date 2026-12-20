@@ -324,6 +324,10 @@ can run against vClusters you already provisioned with the Tenant API.
 
 ## Continuous integration
 
+Pushes and pull requests skip CI when every changed file is under `docs/`
+or has the `.md` extension. Changes that also touch other files run the
+usual checks. Merge queue checks and manual rehearsals always run.
+
 The [CI workflow](../.github/workflows/ci.yml) calls separate workflows.
 The first four run in parallel. Each later stage requires the preceding
 checks to pass.
