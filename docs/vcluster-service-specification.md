@@ -559,6 +559,11 @@ its handshake and then stalls fails the denial check. Unique payloads identify
 which expected backend saw each request. The runner requires a result for
 every selected case.
 
+The [local kind node image](../hack/e2e/kind-node/Dockerfile) includes
+network diagnostic tools. Build it with `make kind-node-image`. The
+[release rehearsal](../config/cluster/kind_cluster_release.yaml) uses the
+upstream kind node image.
+
 `make kind-e2e-test` recreates kind and runs the legacy connectivity suite.
 Its [test fixtures](../hack/e2e/fixtures/) define two Tenants and six Pods.
 That suite checks Pod connectivity, host-native Services, shared DNS and
