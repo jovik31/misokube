@@ -310,14 +310,17 @@ kind-e2e-fixtures: kind-cluster-check ## Deploy E2E tenants and Pods, then wait 
 	kubectl --context $(KIND_CONTEXT) wait \
 		--for=condition=Assigned tenant/tenant-b \
 		--timeout=$(E2E_TIMEOUT)
+	kubectl --context $(KIND_CONTEXT) apply -f config/cluster/pod_examples/namespaces.yaml
 	kubectl --context $(KIND_CONTEXT) apply -f $(E2E_PODS)
 	kubectl --context $(KIND_CONTEXT) wait \
 		--for=condition=Ready pod \
-		-l misokube.com/tenant=tenant-a \
+		-n misokube-tenant-a \
+		-l misokube.com/test-group=tenant-a \
 		--timeout=$(E2E_TIMEOUT)
 	kubectl --context $(KIND_CONTEXT) wait \
 		--for=condition=Ready pod \
-		-l misokube.com/tenant=tenant-b \
+		-n misokube-tenant-b \
+		-l misokube.com/test-group=tenant-b \
 		--timeout=$(E2E_TIMEOUT)
 
 .PHONY: kind-connectivity-test
@@ -329,7 +332,7 @@ kind-service-policy-test: kind-cluster-check ## Test tenant-aware IPv4 Services 
 	python3 hack/e2e/service-policy.py --context $(KIND_CONTEXT)
 
 .PHONY: kind-service-revocation-test
-kind-service-revocation-test: kind-cluster-check ## Test delayed Service replies after tenant grant withdrawal
+kind-service-revocation-test: kind-cluster-check ## Verify an active tenant Namespace binding cannot be changed
 	python3 hack/e2e/service-policy.py --context $(KIND_CONTEXT) --reply-revocation
 
 .PHONY: kind-service-vip-reuse-test
