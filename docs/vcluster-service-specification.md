@@ -103,14 +103,13 @@ cluster users have no authority over this binding. The NodeAgent recognizes
 eligible host Services by their registered Namespace, including Services created
 directly by authorized host users in that Namespace. vCluster sync metadata
 helps correlate the virtual and host objects during inspection.
-On Kubernetes 1.30 and later, the host admission policy freezes a registered
-Namespace's tenant and requires a Baseline or Restricted Pod Security label.
-Effective Pod Security Admission enforcement is a deployment prerequisite.
-An existing Namespace with the same tenant binding can be enrolled after
-its workloads have been reviewed.
-To move a vCluster to a different tenant, provision a fresh Namespace after
-draining the old workloads. Legacy Namespaces without a registration continue
-to use the existing binding rules.
+On Kubernetes 1.30 and later, the host admission policy requires the explicit
+managed marker, freezes the tenant binding, and requires Baseline or Restricted
+Pod Security for enrolled Namespaces. An administrator may add the managed
+marker to a legacy Namespace without changing its existing tenant. To move a
+vCluster to a different tenant, drain and remove the old Namespace, then
+provision a fresh one.
+
 Host Service admission controls exposure separately. The platform provisioner
 can create the registered vCluster control-plane Service with its chart ports.
 Tenant workload Services are limited to ClusterIP and ExternalName, with
@@ -132,10 +131,9 @@ to verify the assumptions below. The [traffic coverage table](threat-model.md#tr
 distinguishes tested paths from remaining security questions.
 
 Give tenant users the virtual API and keep host Namespace, Pod, EndpointSlice
-and node metadata writes with trusted platform components. Enforce Baseline
-or Restricted Pod Security for tenant workloads on the host. Restrict workload
-creation in unregistered host Namespaces to trusted users because legacy
-tenancy can derive from a Pod label.
+and node metadata writes with trusted platform components. Pods in unbound host
+Namespaces are rejected; Pod labels and annotations cannot assign tenant
+identity. Enroll each host Namespace before placing tenant workloads there.
 
 Restrict VXLAN traffic on UDP 4789 to participating node underlay addresses
 using infrastructure firewall and source anti-spoofing controls. Limit the

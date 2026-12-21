@@ -2,9 +2,8 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: tenant-a-1
-  namespace: default
+  namespace: misokube-tenant-a
   labels:
-    misokube.com/tenant: tenant-a
     misokube.com/test-group: tenant-a
 spec:
   topologySpreadConstraints:
@@ -29,9 +28,8 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: tenant-a-2
-  namespace: default
+  namespace: misokube-tenant-a
   labels:
-    misokube.com/tenant: tenant-a
     misokube.com/test-group: tenant-a
 spec:
   topologySpreadConstraints:
@@ -56,9 +54,8 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: tenant-a-3
-  namespace: default
+  namespace: misokube-tenant-a
   labels:
-    misokube.com/tenant: tenant-a
     misokube.com/test-group: tenant-a
 spec:
   topologySpreadConstraints:
@@ -83,9 +80,8 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: tenant-b-1
-  namespace: default
+  namespace: misokube-tenant-b
   labels:
-    misokube.com/tenant: tenant-b
     misokube.com/test-group: tenant-b
 spec:
   topologySpreadConstraints:
@@ -110,9 +106,8 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: tenant-b-2
-  namespace: default
+  namespace: misokube-tenant-b
   labels:
-    misokube.com/tenant: tenant-b
     misokube.com/test-group: tenant-b
 spec:
   topologySpreadConstraints:
@@ -137,9 +132,8 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: tenant-b-3
-  namespace: default
+  namespace: misokube-tenant-b
   labels:
-    misokube.com/tenant: tenant-b
     misokube.com/test-group: tenant-b
 spec:
   topologySpreadConstraints:

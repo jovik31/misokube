@@ -50,6 +50,7 @@ kind: Namespace
 metadata:
   name: $probe
   labels:
+    misokube.com/managed: "true"
     misokube.com/tenant: $probe
     pod-security.kubernetes.io/enforce: baseline
 EOF

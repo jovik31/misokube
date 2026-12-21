@@ -48,7 +48,7 @@ func (ws *WebhookServer) admitPod(
 	if err != nil {
 		return createAdmissionResponse(false, err.Error()), nil
 	}
-	if namespace.Labels[tenantmeta.NamespaceTenantLabel] != "" && tenantName != tenantmeta.DefaultTenant && pod.Spec.HostNetwork {
+	if tenantName != tenantmeta.DefaultTenant && pod.Spec.HostNetwork {
 		return createAdmissionResponse(false, "host-networked Pods are not permitted in tenant Namespaces"), nil
 	}
 
@@ -90,11 +90,22 @@ func (ws *WebhookServer) admitPod(
 		), nil
 	}
 
-	if pod.Spec.NodeName != "" {
+	if admissionRequest.Operation == admissionv1.Create && pod.Spec.NodeName != "" {
 		return createAdmissionResponse(
 			false,
 			podNodeNameNotAllowed,
 		), nil
+	}
+	if admissionRequest.Operation == admissionv1.Update && pod.Spec.NodeName != "" {
+		node, err := ws.kubernetsClientset.CoreV1().Nodes().Get(ctx, pod.Spec.NodeName, metav1.GetOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("get scheduled Node %q: %w", pod.Spec.NodeName, err)
+		}
+		if !tenantmeta.HasTenant(node.Labels, tenantName) {
+			return createAdmissionResponse(false, "scheduled Node is not assigned to the Pod's bound tenant"), nil
+		}
+		// Do not attempt to mutate nodeSelector on an already scheduled Pod.
+		return createAdmissionResponse(true, podIsValid), nil
 	}
 
 	tenantNodeLabel, err :=

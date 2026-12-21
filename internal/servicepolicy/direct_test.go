@@ -22,7 +22,7 @@ func TestDirectPodIdentitiesFilterAndRevoke(t *testing.T) {
 	}
 	ns := func(name string) *corev1.Namespace {
 		return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-			Name: name, Labels: map[string]string{tenantmeta.NamespaceTenantLabel: name},
+			Name: name, Labels: map[string]string{tenantmeta.NamespaceManagedLabel: "true", tenantmeta.NamespaceTenantLabel: name},
 		}}
 	}
 	local := pod("client", "blue", "node-1", "10.1.1.2")

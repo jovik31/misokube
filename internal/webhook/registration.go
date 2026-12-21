@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github/misokube/pkg/tenantmeta"
-
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -70,6 +68,7 @@ func EnsureMutatingWebhookConfiguration(
 						{
 							Operations: []admissionregistrationv1.OperationType{
 								admissionregistrationv1.Create,
+								admissionregistrationv1.Update,
 							},
 							Rule: admissionregistrationv1.Rule{
 								APIGroups: []string{
@@ -94,27 +93,9 @@ func EnsureMutatingWebhookConfiguration(
 						"v1",
 					},
 
-					ObjectSelector: &metav1.LabelSelector{
-						MatchExpressions: []metav1.LabelSelectorRequirement{
-							{
-								Key:      tenantmeta.PodTenantLabel,
-								Operator: metav1.LabelSelectorOpExists,
-							},
-						},
-					},
-					NamespaceSelector: &metav1.LabelSelector{
-						MatchExpressions: []metav1.LabelSelectorRequirement{{
-							Key: tenantmeta.NamespaceTenantLabel, Operator: metav1.LabelSelectorOpDoesNotExist,
-						}},
-					},
 				},
 			},
 		}
-	boundPods := *desired.Webhooks[0].DeepCopy()
-	boundPods.Name = "tenant-namespace-pods.misokube.com"
-	boundPods.ObjectSelector = nil
-	boundPods.NamespaceSelector.MatchExpressions[0].Operator = metav1.LabelSelectorOpExists
-	desired.Webhooks = append(desired.Webhooks, boundPods)
 
 	client := kubeClient.
 		AdmissionregistrationV1().

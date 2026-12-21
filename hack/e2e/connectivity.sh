@@ -9,7 +9,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 TENANT_A="tenant-a"
 TENANT_B="tenant-b"
 
-TENANT_LABEL="misokube.com/tenant"
+TEST_GROUP_LABEL="misokube.com/test-group"
 
 log() {
     printf '\n==> %s\n' "$*"
@@ -60,18 +60,26 @@ on_exit() {
 trap on_exit EXIT
 
 pod_node() {
-    k get pod "$1" \
+    k -n "$(pod_namespace "$1")" get pod "$1" \
         -o jsonpath='{.spec.nodeName}'
 }
 
 pod_ip() {
-    k get pod "$1" \
+    k -n "$(pod_namespace "$1")" get pod "$1" \
         -o jsonpath='{.status.podIP}'
 }
 
+pod_namespace() {
+    case "$1" in
+        tenant-a-*) printf '%s' misokube-tenant-a ;;
+        tenant-b-*) printf '%s' misokube-tenant-b ;;
+        *) fail "cannot determine Namespace for test Pod $1" ;;
+    esac
+}
+
 pods_for_tenant() {
-    k get pods \
-        -l "${TENANT_LABEL}=$1" \
+    k -n "misokube-$1" get pods \
+        -l "${TEST_GROUP_LABEL}=$1" \
         -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' |
         sort
 }
@@ -149,7 +157,7 @@ expect_ping_allow() {
     destination_ip="$(pod_ip "$destination_pod")"
 
     if output="$(
-        k exec "$source_pod" -- \
+        k -n "$(pod_namespace "$source_pod")" exec "$source_pod" -- \
             ping -c 2 -W 1 "$destination_ip" \
             2>&1
     )"; then
@@ -172,7 +180,7 @@ expect_ping_deny() {
     destination_ip="$(pod_ip "$destination_pod")"
 
     if output="$(
-        k exec "$source_pod" -- \
+        k -n "$(pod_namespace "$source_pod")" exec "$source_pod" -- \
             ping -c 2 -W 1 "$destination_ip" \
             2>&1
     )"; then
@@ -197,7 +205,7 @@ expect_exec_allow() {
     shift 2
 
     if output="$(
-        k exec "$pod" -- "$@" \
+        k -n "$(pod_namespace "$pod")" exec "$pod" -- "$@" \
             2>&1
     )"; then
         pass "$label"
@@ -216,7 +224,7 @@ expect_dns_timeout() {
     local output
 
     if output="$(
-        k exec "$pod" -- nslookup -timeout=3 -retry=1 kubernetes.default.svc.cluster.local "$server" \
+        k -n "$(pod_namespace "$pod")" exec "$pod" -- nslookup -timeout=3 -retry=1 kubernetes.default.svc.cluster.local "$server" \
             2>&1
     )"; then
         printf '%s\n' "$output" >&2
@@ -251,9 +259,9 @@ mapfile -t B_PODS < <(
     fail \
         "expected 3 $TENANT_B Pods, got ${#B_PODS[@]}"
 
-k get pods \
-    -l "$TENANT_LABEL" \
-    -o custom-columns='POD:.metadata.name,TENANT:.metadata.labels.misokube\.com/tenant,NODE:.spec.nodeName,IP:.status.podIP'
+k get pods -A \
+    -l "$TEST_GROUP_LABEL" \
+    -o custom-columns='NAMESPACE:.metadata.namespace,POD:.metadata.name,GROUP:.metadata.labels.misokube\.com/test-group,NODE:.spec.nodeName,IP:.status.podIP'
 
 A_NODE_COUNT="$(
     unique_node_count "${A_PODS[@]}"

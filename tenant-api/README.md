@@ -25,13 +25,61 @@ The API returns HTTP 409 for an unsupported upgrade or downgrade. Export
 and migrate Deployment-backed vClusters before using this provisioning path.
 [Version guard and recovery](../docs/production-install.md#upgrade-and-recover)
 
-## Provision a tenant
+The Tenant CRD accepts `spec.zones` and uses `metadata.name` for tenant
+identity. A platform operator enrolls each host namespace before calling the
+API. Enrollment sets the administrator-managed `misokube.com/managed: "true"`
+and `misokube.com/tenant: TENANT` Namespace labels, applies Pod Security
+Baseline or preserves Restricted, and grants the API Helm and syncer
+delegation permissions in that namespace. These Namespace labels—not Pod
+labels or annotations—are the tenant identity source. Pod-supplied
+`misokube.com/tenant` labels and `misokube.com/tenant` / `misokube.io/tenant`
+annotations are rejected. The API has cluster-scope access
+to read Namespaces and manage Tenant records. Admission uses the Namespace
+binding to assign the corresponding `misokube.com/tenant.NAME=true` node
+selector. [Tenant API roles](tenant-api/deploy/rbac.yaml)
 
-Follow the [host installation guide](../docs/production-install.md) to
-deploy the API and create its TLS and bearer-token Secrets in
-`misokube-system`. Configure `VCLUSTER_EXTERNAL_HOST` for clients and
-`VCLUSTER_HOST_API_IP` for the host API address that the syncer uses on
-TCP 6443. Restrict virtual API NodePorts to authorized client networks.
+On Kubernetes 1.30 and later, install the host admission policy with
+`kubectl apply -f config/admission/vcluster-namespace.yaml` from the repository
+root. The kind and production Helm installations include it. Before enabling
+the policy, ensure each enrolled Namespace has the managed marker, a matching
+tenant label and (for vClusters) registration annotation, and enforces at least
+Baseline. The enrollment script can add the managed marker to an existing
+binding; run it as a cluster administrator before enabling the policy. After
+enrollment, the binding is immutable. Unenrolled application Namespaces cannot
+host MIsoKube Pods. Only the explicit infrastructure Namespace allowlist in
+`pkg/tenantmeta` receives the default tenant automatically.
+[Namespace admission policy](../config/admission/vcluster-namespace.yaml)
+
+The Tenant API runs on the control-plane node with host networking and binds
+HTTPS to `127.0.0.1:8080` by default. Operators connect with Kubernetes
+port-forward through Kubernetes RBAC. Apply the updated Service manifest to
+remove the old provisioning NodePort. The bearer token for `/tenant` gives
+operator access across tenants. Distribute it to platform operators only.
+
+Keep kube-proxy for Kubernetes Service translation and external NodePort access
+to the provisioned virtual APIs. The vCluster control plane runs on the Pod network
+and uses the configured host API IPv4 address on TCP 6443 to bootstrap. Set
+`VCLUSTER_HOST_API_IP` if this differs from `VCLUSTER_EXTERNAL_HOST` or if the
+external address is a DNS name. The host API route is restricted to the
+verified vCluster syncer. The Service
+guard permits access to the vCluster's registered API VIP on TCP 443 from its
+own tenant, including its CoreDNS Pods.
+
+New vClusters use a StatefulSet with a retained PVC. The host needs a default
+StorageClass that can bind the claim. The provisioner sets the host API
+endpoint before starting the syncer. For an existing Deployment-backed
+release, export the virtual cluster state and migrate it before using the
+persistent provisioning path. Keep the existing Pod and its data through
+the export.
+
+The host Service admission policy blocks external IPs and general NodePort
+and LoadBalancer Services in registered Namespaces. The platform provisioner
+can create the registered control-plane Service with the chart's HTTPS and
+kubelet proxy ports. The syncer can cache its Service CIDR without changing
+those ports or selectors.
+Restrict those NodePorts to authorized client networks and keep VXLAN traffic
+within the trusted node underlay.
+[Service admission policy](../config/admission/vcluster-services.yaml) ·
 [Deployment trust boundary](../docs/vcluster-service-specification.md#deployment-trust-boundary)
 
 Enroll the tenant on the same host context. Enrollment establishes its

@@ -58,12 +58,11 @@ func reconcileAllocationTenants(ctx context.Context, client kubernetes.Interface
 			continue
 		}
 		tenant, err := tenantmeta.BoundTenant(namespace)
-		if err != nil {
-			return err
-		}
-		if tenant != "" && tenant != allocation.TenantID {
-			if err := ipam.RebindTenant(ctx, allocation.Owner, allocation.PodUID, tenant); err != nil {
-				return fmt.Errorf("update Pod %s/%s allocation: %w", pod.Namespace, pod.Name, err)
+		if err != nil || tenant != allocation.TenantID {
+			// An allocation is usable only while the live host Namespace still
+			// carries the same trusted binding. Do not silently rebind stale state.
+			if err := network.Revoke(ctx, allocation); err != nil {
+				return fmt.Errorf("revoke stale Pod %s/%s allocation: %w", pod.Namespace, pod.Name, err)
 			}
 		}
 	}

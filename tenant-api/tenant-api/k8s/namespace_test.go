@@ -13,18 +13,20 @@ func TestCheckNamespaceRequiresOperatorRegistration(t *testing.T) {
 	const namespace, tenant = "misokube-blue", "blue"
 	for _, test := range []struct {
 		name, label, registration, level string
+		managed                          bool
 		wantError                        bool
 	}{
-		{name: "baseline", label: tenant, registration: tenant, level: "baseline"},
-		{name: "restricted", label: tenant, registration: tenant, level: "restricted"},
-		{name: "unregistered", label: tenant, level: "baseline", wantError: true},
-		{name: "another tenant", label: "red", registration: "red", level: "baseline", wantError: true},
-		{name: "insufficient Pod Security", label: tenant, registration: tenant, level: "privileged", wantError: true},
+		{name: "baseline", managed: true, label: tenant, registration: tenant, level: "baseline"},
+		{name: "restricted", managed: true, label: tenant, registration: tenant, level: "restricted"},
+		{name: "missing managed marker", label: tenant, registration: tenant, level: "baseline", wantError: true},
+		{name: "unregistered", managed: true, label: tenant, level: "baseline", wantError: true},
+		{name: "another tenant", managed: true, label: "red", registration: "red", level: "baseline", wantError: true},
+		{name: "insufficient Pod Security", managed: true, label: tenant, registration: tenant, level: "privileged", wantError: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			client := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 				Name: namespace, Labels: map[string]string{
-					namespaceTenantLabel: test.label, podSecurityEnforce: test.level,
+					namespaceTenantLabel: test.label, namespaceManaged: boolLabel(test.managed), podSecurityEnforce: test.level,
 				},
 				Annotations: map[string]string{vclusterAnnotation: test.registration},
 			}})
@@ -40,4 +42,11 @@ func TestCheckNamespaceRequiresOperatorRegistration(t *testing.T) {
 	if err := CheckNamespace(context.Background(), fake.NewSimpleClientset(), namespace, tenant); err == nil {
 		t.Fatal("an absent namespace was accepted")
 	}
+}
+
+func boolLabel(value bool) string {
+	if value {
+		return "true"
+	}
+	return "false"
 }

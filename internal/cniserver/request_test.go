@@ -22,12 +22,9 @@ import (
 func TestHandleAddUsesPodMetadata(t *testing.T) {
 	pods := testPods(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: "default",
+			Namespace: "tenant-a-ns",
 			Name:      "pod-a",
 			UID:       "pod-uid-a",
-			Labels: map[string]string{
-				tenantmeta.PodTenantLabel: "tenant-a",
-			},
 		},
 	})
 
@@ -40,6 +37,7 @@ func TestHandleAddUsesPodMetadata(t *testing.T) {
 	}
 
 	server := newTestServer(t, pods, podNetwork)
+	server.SetNamespaceLister(newNamespaceLister(t, boundNamespace("tenant-a-ns", "tenant-a")))
 
 	response := server.handleRequest(
 		context.Background(),
@@ -49,7 +47,7 @@ func TestHandleAddUsesPodMetadata(t *testing.T) {
 			ContainerID:  "container-a",
 			NetNS:        "/var/run/netns/pod-a",
 			IfName:       "eth0",
-			PodNamespace: "default",
+			PodNamespace: "tenant-a-ns",
 			PodName:      "pod-a",
 			PodUID:       "pod-uid-a",
 		},
@@ -239,9 +237,6 @@ func TestHandleAddRejectsPodUIDMismatch(t *testing.T) {
 			Namespace: "default",
 			Name:      "pod-a",
 			UID:       "current-uid",
-			Labels: map[string]string{
-				tenantmeta.PodTenantLabel: "tenant-a",
-			},
 		},
 	})
 
@@ -270,6 +265,27 @@ func TestHandleAddRejectsPodUIDMismatch(t *testing.T) {
 			"got %d AddPod calls, want 0",
 			podNetwork.addCalls,
 		)
+	}
+}
+
+func TestHandleAddRejectsPodSuppliedTenantLabel(t *testing.T) {
+	pods := newPodLister(t, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "pod-a",
+			UID:       "pod-uid-a",
+			Labels:    map[string]string{tenantmeta.PodTenantLabel: "tenant-a"},
+		},
+	})
+	podNetwork := &fakePodNetwork{}
+	server := newTestServer(t, pods, podNetwork)
+	response := server.handleRequest(context.Background(), &wire.Request{
+		Cmd: wire.CmdADD, CNIVersion: "1.1.0", ContainerID: "container-a",
+		NetNS: "/var/run/netns/pod-a", IfName: "eth0", PodNamespace: "default",
+		PodName: "pod-a", PodUID: "pod-uid-a",
+	})
+	if response.OK || podNetwork.addCalls != 0 {
+		t.Fatalf("Pod-supplied tenant identity was accepted: response=%+v calls=%d", response, podNetwork.addCalls)
 	}
 }
 
@@ -336,9 +352,6 @@ func TestHandleAddUsesDefaultTenantForKubeSystemPod(
 			Namespace: "kube-system",
 			Name:      "coredns-a",
 			UID:       "coredns-uid-a",
-			Labels: map[string]string{
-				tenantmeta.PodTenantLabel: "tenant-a",
-			},
 		},
 	})
 
@@ -391,18 +404,29 @@ func TestHandleAddRejectsTenantNotAssignedToLocalNode(
 ) {
 	pods := testPods(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: "default",
+			Namespace: "tenant-b-ns",
 			Name:      "pod-a",
 			UID:       "pod-uid-a",
-			Labels: map[string]string{
-				tenantmeta.PodTenantLabel: "tenant-b",
-			},
 		},
 	})
 
 	podNetwork := &fakePodNetwork{}
 
-	server := newTestServer(t, pods, podNetwork)
+	server, err := New(
+		"/tmp/misokube-test.sock",
+		"node-a",
+		pods,
+		newNodeLister(
+			t,
+			nodeWithTenants(t, "node-a", "tenant-a"),
+		),
+		podNetwork,
+		"1.1.0",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.SetNamespaceLister(newNamespaceLister(t, boundNamespace("tenant-b-ns", "tenant-b")))
 
 	response := server.handleRequest(
 		context.Background(),
@@ -412,7 +436,7 @@ func TestHandleAddRejectsTenantNotAssignedToLocalNode(
 			ContainerID:  "container-a",
 			NetNS:        "/var/run/netns/pod-a",
 			IfName:       "eth0",
-			PodNamespace: "default",
+			PodNamespace: "tenant-b-ns",
 			PodName:      "pod-a",
 			PodUID:       "pod-uid-a",
 		},
@@ -534,12 +558,54 @@ func newTestServer(t *testing.T, pods []runtime.Object, network podNetwork) *Ser
 	if err != nil {
 		t.Fatal(err)
 	}
+	server.SetNamespaceLister(newNamespaceLister(t,
+		boundNamespace("default", tenantmeta.DefaultTenant),
+		boundNamespace("kube-system", tenantmeta.DefaultTenant),
+	))
+
 	return server
 }
 
-func testPods(pod *corev1.Pod) []runtime.Object {
-	pod.Spec.NodeName = "node-a"
-	return []runtime.Object{pod, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: pod.Namespace}}}
+func boundNamespace(name, tenant string) *corev1.Namespace {
+	labels := map[string]string{}
+	if tenant != tenantmeta.DefaultTenant {
+		labels[tenantmeta.NamespaceManagedLabel] = "true"
+		labels[tenantmeta.NamespaceTenantLabel] = tenant
+	}
+	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}}
+}
+
+func newNamespaceLister(t *testing.T, namespaces ...*corev1.Namespace) corev1listers.NamespaceLister {
+	t.Helper()
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	for _, namespace := range namespaces {
+		if err := indexer.Add(namespace); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return corev1listers.NewNamespaceLister(indexer)
+}
+
+func newPodLister(
+	t *testing.T,
+	pods ...*corev1.Pod,
+) corev1listers.PodLister {
+	t.Helper()
+
+	indexer := cache.NewIndexer(
+		cache.MetaNamespaceKeyFunc,
+		cache.Indexers{
+			cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
+		},
+	)
+
+	for _, pod := range pods {
+		if err := indexer.Add(pod); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	return corev1listers.NewPodLister(indexer)
 }
 
 func testAuthority(node *corev1.Node, objects ...runtime.Object) Authority {

@@ -5,8 +5,6 @@ import (
 	"context"
 	"testing"
 
-	"github/misokube/pkg/tenantmeta"
-
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
@@ -41,17 +39,16 @@ func TestEnsureMutatingWebhookConfiguration(
 		t.Fatal(err)
 	}
 
-	if len(config.Webhooks) != 2 {
+	if len(config.Webhooks) != 1 {
 		t.Fatalf(
-			"got %d webhooks, want 2",
+			"got %d webhooks, want 1",
 			len(config.Webhooks),
 		)
 	}
 
 	got := config.Webhooks[0]
-	bound := config.Webhooks[1]
-	if bound.ObjectSelector != nil || bound.NamespaceSelector.MatchExpressions[0].Operator != metav1.LabelSelectorOpExists {
-		t.Fatal("bound Namespace hook must include unlabelled Pods")
+	if got.ObjectSelector != nil || got.NamespaceSelector != nil {
+		t.Fatal("Pod admission must cover every Pod so workload labels cannot bypass tenant checks")
 	}
 
 	if got.ClientConfig.Service == nil {
@@ -94,25 +91,10 @@ func TestEnsureMutatingWebhookConfiguration(
 		)
 	}
 
-	if got.ObjectSelector == nil ||
-		len(
-			got.ObjectSelector.MatchExpressions,
-		) != 1 {
-		t.Fatal(
-			"webhook tenant object selector is missing",
-		)
-	}
-
-	if got.ObjectSelector.
-		MatchExpressions[0].
-		Key != tenantmeta.PodTenantLabel {
-		t.Fatalf(
-			"got selector key %q, want %q",
-			got.ObjectSelector.
-				MatchExpressions[0].
-				Key,
-			tenantmeta.PodTenantLabel,
-		)
+	if len(got.Rules) != 1 || len(got.Rules[0].Operations) != 2 ||
+		got.Rules[0].Operations[0] != admissionregistrationv1.Create ||
+		got.Rules[0].Operations[1] != admissionregistrationv1.Update {
+		t.Fatalf("Pod admission must validate CREATE and UPDATE, got rules %+v", got.Rules)
 	}
 }
 

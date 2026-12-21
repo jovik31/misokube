@@ -56,11 +56,14 @@ func TestAdmitPodUsesBoundNamespaceInsteadOfPodLabel(t *testing.T) {
 	ctx := context.Background()
 	server := newTestWebhookServer(readyTenant("tenant-a", 1))
 	if _, err := server.kubernetsClientset.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{Name: "bound", Labels: map[string]string{tenantmeta.NamespaceTenantLabel: "tenant-a"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "bound", Labels: map[string]string{
+			tenantmeta.NamespaceManagedLabel: "true",
+			tenantmeta.NamespaceTenantLabel:  "tenant-a",
+		}},
 	}, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	pod := tenantPod(tenantmeta.DefaultTenant)
+	pod := tenantPod("tenant-a")
 	pod.Namespace = "bound"
 	got, err := server.admitPod(ctx, podAdmissionRequest(t, pod))
 	if err != nil || !got.Allowed || len(got.Patch) == 0 {
@@ -70,6 +73,47 @@ func TestAdmitPodUsesBoundNamespaceInsteadOfPodLabel(t *testing.T) {
 	got, err = server.admitPod(ctx, podAdmissionRequest(t, pod))
 	if err != nil || got.Allowed {
 		t.Fatalf("expected denial for host networking in bound Namespace, got %+v, %v", got, err)
+	}
+}
+
+func TestAdmitPodRejectsWorkloadTenantMetadata(t *testing.T) {
+	server := newTestWebhookServer(readyTenant("tenant-a", 1))
+	for name, mutate := range map[string]func(*corev1.Pod){
+		"legacy tenant label": func(pod *corev1.Pod) { pod.Labels = map[string]string{tenantmeta.PodTenantLabel: "tenant-a"} },
+		"legacy io label":     func(pod *corev1.Pod) { pod.Labels = map[string]string{tenantmeta.LegacyTenantLabel: "tenant-a"} },
+		"tenant annotation":   func(pod *corev1.Pod) { pod.Annotations = map[string]string{tenantmeta.PodTenantAnnotation: "tenant-a"} },
+		"legacy io annotation": func(pod *corev1.Pod) { pod.Annotations = map[string]string{tenantmeta.LegacyTenantAnnotation: "tenant-a"} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			pod := tenantPod("tenant-a")
+			mutate(pod)
+			response, err := server.admitPod(context.Background(), podAdmissionRequest(t, pod))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if response.Allowed {
+				t.Fatal("Pod-supplied tenant identity was trusted")
+			}
+		})
+	}
+}
+
+func TestAdmitPodRejectsUnboundNamespace(t *testing.T) {
+	server := newTestWebhookServer()
+	ctx := context.Background()
+	if _, err := server.kubernetsClientset.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "unbound"},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	pod := tenantPod("tenant-a")
+	pod.Namespace = "unbound"
+	response, err := server.admitPod(ctx, podAdmissionRequest(t, pod))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.Allowed {
+		t.Fatal("Pod in an unbound Namespace was allowed")
 	}
 }
 
@@ -407,12 +451,27 @@ func TestAdmitPodDoesNotPatchExistingTenantSelector(
 func newTestWebhookServer(
 	objects ...runtime.Object,
 ) *WebhookServer {
+	tenantName := "tenant-a"
+	for _, object := range objects {
+		if tenant, ok := object.(*misokubev1.Tenant); ok && tenant.Name != "" {
+			tenantName = tenant.Name
+			break
+		}
+	}
+        namespaceObjects := []runtime.Object{
+    	    &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+        	Name: "tenant-test",
+        	Labels: map[string]string{
+            		tenantmeta.NamespaceManagedLabel: "true",
+            		tenantmeta.NamespaceTenantLabel:  tenantName,
+        	    },
+    		}},
+    		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}},
+	}
 	return NewWebhookServer(
-		misokubefake.NewSimpleClientset(
-			objects...,
-		),
-		fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}),
-		nil,
+    	    misokubefake.NewSimpleClientset(objects...),
+    	    fake.NewSimpleClientset(namespaceObjects...),
+    	    nil,
 	)
 }
 
@@ -429,6 +488,7 @@ func podAdmissionRequest(
 
 	return &admissionv1.AdmissionRequest{
 		Namespace: pod.Namespace,
+		Operation: admissionv1.Create,
 		Object: runtime.RawExtension{
 			Raw: raw,
 		},
@@ -440,11 +500,8 @@ func tenantPod(
 ) *corev1.Pod {
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: "default",
+			Namespace: "tenant-test",
 			Name:      "pod-a",
-			Labels: map[string]string{
-				tenantmeta.PodTenantLabel: tenantName,
-			},
 		},
 	}
 }

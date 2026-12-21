@@ -248,9 +248,9 @@ func newPolicyFixture() policyFixture {
 			{ObjectMeta: metav1.ObjectMeta{Name: "red", UID: "red"}},
 		},
 		namespaces: []*corev1.Namespace{
-			{ObjectMeta: metav1.ObjectMeta{Name: "blue-client", Labels: map[string]string{namespaceTenantLabel: "blue"}}},
-			{ObjectMeta: metav1.ObjectMeta{Name: "blue-app", Labels: map[string]string{namespaceTenantLabel: "blue"}}},
-			{ObjectMeta: metav1.ObjectMeta{Name: "red", Labels: map[string]string{namespaceTenantLabel: "red"}}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "blue-client", Labels: map[string]string{tenantmeta.NamespaceManagedLabel: "true", namespaceTenantLabel: "blue"}}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "blue-app", Labels: map[string]string{tenantmeta.NamespaceManagedLabel: "true", namespaceTenantLabel: "blue"}}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "red", Labels: map[string]string{tenantmeta.NamespaceManagedLabel: "true", namespaceTenantLabel: "red"}}},
 		},
 		service: &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "blue-app", Name: "echo", UID: "service"},

@@ -16,7 +16,6 @@ spec:
     metadata:
       labels:
         app: tenant-api
-        misokube.com/tenant: default
     spec:
       terminationGracePeriodSeconds: 10
       serviceAccountName: tenant-api

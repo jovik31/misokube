@@ -9,6 +9,7 @@ import (
 	"github/misokube/pkg/tenantmeta"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -16,11 +17,8 @@ func TestRemotePodForExplicitTenant(t *testing.T) {
 	local := testNode(t, "node-a", "tenant-a")
 	remoteNode := testNode(t, "node-b", "tenant-a")
 	pod := testPod("app", "pod-a", "node-b", "10.244.2.10")
-	pod.Labels = map[string]string{
-		tenantmeta.PodTenantLabel: "tenant-a",
-	}
 
-	got, relevant, err := remotePodFor(local, remoteNode, pod, nil, false)
+	got, relevant, err := remotePodFor(local, remoteNode, pod, boundTestNamespace("app", "tenant-a"), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,15 +58,11 @@ func TestRemotePodForRequiresTenantOnBothNodes(t *testing.T) {
 				"node-b",
 				"10.244.2.10",
 			)
-			pod.Labels = map[string]string{
-				tenantmeta.PodTenantLabel: "tenant-a",
-			}
-
 			_, relevant, err := remotePodFor(
 				local,
 				remoteNode,
 				pod,
-				nil,
+				boundTestNamespace("app", "tenant-a"),
 				false,
 			)
 			if err != nil {
@@ -84,13 +78,13 @@ func TestRemotePodForRequiresTenantOnBothNodes(t *testing.T) {
 func TestCoreDNSNodeTracksRemoteTenantPods(t *testing.T) {
 	local := testNode(t, "dns-node")
 	pod := testPod("app", "client", "worker", "10.244.2.10")
-	pod.Labels = map[string]string{tenantmeta.PodTenantLabel: "tenant-a"}
 	worker := testNode(t, "worker", "tenant-a")
-	if _, relevant, err := remotePodFor(local, worker, pod, nil, true); err != nil || !relevant {
+	namespace := boundTestNamespace("app", "tenant-a")
+	if _, relevant, err := remotePodFor(local, worker, pod, namespace, true); err != nil || !relevant {
 		t.Fatalf("assigned DNS client should be tracked: relevant=%t, error=%v", relevant, err)
 	}
 	worker.Labels = nil
-	if _, relevant, err := remotePodFor(local, worker, pod, nil, true); err != nil || relevant {
+	if _, relevant, err := remotePodFor(local, worker, pod, namespace, true); err != nil || relevant {
 		t.Fatalf("unassigned DNS client should be excluded: relevant=%t, error=%v", relevant, err)
 	}
 }
@@ -99,13 +93,13 @@ func TestRemotePodForDefaultTenantAlwaysRelevant(t *testing.T) {
 	local := testNode(t, "node-a")
 	remoteNode := testNode(t, "node-b")
 	pod := testPod(
-		"application",
+		"default",
 		"unlabelled",
 		"node-b",
 		"10.244.2.10",
 	)
 
-	got, relevant, err := remotePodFor(local, remoteNode, pod, nil, false)
+	got, relevant, err := remotePodFor(local, remoteNode, pod, boundTestNamespace("default", tenantmeta.DefaultTenant), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +115,7 @@ func TestRemotePodForDefaultTenantAlwaysRelevant(t *testing.T) {
 	}
 }
 
-func TestRemotePodForKubeSystemOverridesExplicitTenant(t *testing.T) {
+func TestRemotePodForKubeSystemUsesExplicitInfrastructureBinding(t *testing.T) {
 	local := testNode(t, "node-a")
 	remoteNode := testNode(t, "node-b")
 	pod := testPod(
@@ -130,11 +124,7 @@ func TestRemotePodForKubeSystemOverridesExplicitTenant(t *testing.T) {
 		"node-b",
 		"10.244.2.53",
 	)
-	pod.Labels = map[string]string{
-		tenantmeta.PodTenantLabel: "tenant-a",
-	}
-
-	got, relevant, err := remotePodFor(local, remoteNode, pod, nil, false)
+	got, relevant, err := remotePodFor(local, remoteNode, pod, boundTestNamespace("kube-system", tenantmeta.DefaultTenant), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,16 +195,13 @@ func TestRemotePodForIgnoresLocalHostNetworkTerminalAndUnscheduled(t *testing.T)
 				"node-b",
 				"10.244.2.10",
 			)
-			pod.Labels = map[string]string{
-				tenantmeta.PodTenantLabel: "tenant-a",
-			}
 			tt.edit(pod)
 
 			_, relevant, err := remotePodFor(
 				local,
 				remoteNode,
 				pod,
-				nil,
+				boundTestNamespace("app", "tenant-a"),
 				false,
 			)
 			if err != nil {
@@ -370,9 +357,14 @@ func testTenantPod(
 	ip string,
 	tenant string,
 ) *corev1.Pod {
-	pod := testPod(namespace, name, nodeName, ip)
-	pod.Labels = map[string]string{
-		tenantmeta.PodTenantLabel: tenant,
+	return testPod(namespace+"-"+tenant, name, nodeName, ip)
+}
+
+func boundTestNamespace(name, tenant string) *corev1.Namespace {
+	labels := map[string]string{}
+	if tenant != tenantmeta.DefaultTenant {
+		labels[tenantmeta.NamespaceManagedLabel] = "true"
+		labels[tenantmeta.NamespaceTenantLabel] = tenant
 	}
-	return pod
+	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}}
 }

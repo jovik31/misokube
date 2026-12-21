@@ -39,6 +39,30 @@ struct veth_tenant {
     __u32 veth_ifindex; // This is the node side interface of the veth pair. If this pod is in a different node the index is -1
 };
 
+static __always_inline int tenant_is_default(const char *tenant)
+{
+    return tenant[0] == 'd' && tenant[1] == 'e' &&
+           tenant[2] == 'f' && tenant[3] == 'a' &&
+           tenant[4] == 'u' && tenant[5] == 'l' &&
+           tenant[6] == 't' && tenant[7] == '\0';
+}
+
+// The default tenant is shared infrastructure; otherwise forwarding is
+// permitted only between endpoints carrying the same tenant identifier.
+static __always_inline int tenant_allows_peer(const char *src, const char *dst)
+{
+    if (tenant_is_default(src) || tenant_is_default(dst))
+        return 1;
+
+    for (int i = 0; i < 64; i++) {
+        if (src[i] != dst[i])
+            return 0;
+        if (src[i] == '\0')
+            return 1;
+    }
+    return 0;
+}
+
 //Key for LPM trie map (for CIDR-based rules)
 struct lpm_v4_key {
     __u32 prefixlen;   // must be first for LPM

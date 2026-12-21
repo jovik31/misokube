@@ -44,9 +44,9 @@ kubectl --context="${CONTEXT:?set the intended kubectl context}" \
 
 1. Identify the controller or deployment manifest that owns each matching registration. Check whether the same CA was installed in any other trust store. A change made only to a generated registration can be overwritten by its controller.
 2. Generate an independent CA **and** serving key. Use the CA rotation command to roll the MisoKube admission replicas. Keep three eligible nodes available so a new host-networked replica can start before either serving replica is removed. For a legacy webhook, update its TLS source and trust bundle together, retaining any unrelated required roots. [Deployment and Service](../config/cluster/local_daemon.yaml)
-3. Remove trust in the exposed public key wherever it was found. Issuing another certificate with that key preserves the exposure. Rerun the check and verify that an admission request matching the webhook's selector succeeds. A server-side dry run for a Pod labelled with an assigned tenant should return the node selector `misokube.com/tenant.<tenant>=true` without creating the Pod. [Pod admission behavior](../internal/webhook/pod_validation.go)
+3. Remove trust in the exposed public key wherever it was found. Issuing another certificate with that key preserves the exposure. Rerun the check and verify admission for a Pod created in an enrolled tenant Namespace. The tenant comes from the Namespace binding, not a Pod label; a server-side dry run should return the node selector `misokube.com/tenant.<tenant>=true` without creating the Pod. [Pod admission behavior](../internal/webhook/pod_validation.go)
 
-In the disposable two-worker Service test cluster the inventory contained the MisoKube mutating webhook. Its explicit CA bundle returned `CLEAR`. A server-side dry run returned the expected tenant node selector. This result covers that test cluster's admission configuration.
+In the disposable two-worker Service test cluster the inventory contained the MisoKube mutating webhook. Its explicit CA bundle returned `CLEAR`. A server-side dry run for a Pod in a namespace bound to the tenant returned the expected tenant node selector. This result covers that test cluster's admission configuration.
 
 ## Prevent another publication
 

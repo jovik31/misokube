@@ -72,7 +72,8 @@ func (w *Watcher) onNodeDelete(_ any) {
 func (w *Watcher) onNamespaceUpdate(oldObj, newObj any) {
 	old := oldObj.(*corev1.Namespace)
 	current := newObj.(*corev1.Namespace)
-	if old.Labels[tenantmeta.NamespaceTenantLabel] != current.Labels[tenantmeta.NamespaceTenantLabel] ||
+	if old.Labels[tenantmeta.NamespaceManagedLabel] != current.Labels[tenantmeta.NamespaceManagedLabel] ||
+		old.Labels[tenantmeta.NamespaceTenantLabel] != current.Labels[tenantmeta.NamespaceTenantLabel] ||
 		old.Annotations[tenantmeta.VClusterAnnotation] != current.Annotations[tenantmeta.VClusterAnnotation] ||
 		(old.DeletionTimestamp == nil) != (current.DeletionTimestamp == nil) ||
 		old.Status.Phase != current.Status.Phase {

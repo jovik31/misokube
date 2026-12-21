@@ -155,7 +155,7 @@ def main():
                         help="two existing tenants assigned to the same test workers")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--reply-revocation", action="store_true",
-                       help="hold TCP and UDP replies across withdrawal of a test namespace grant")
+                       help="verify a bound Namespace tenant cannot be changed while traffic is active")
     modes.add_argument("--vip-reuse", action="store_true",
                        help="check old and new flows when test Services reuse a ClusterIP")
     parser.add_argument("--cilium-baseline", action="store_true",
@@ -175,7 +175,7 @@ def main():
     if tenant_a == tenant_b:
         parser.error("--tenants requires two distinct tenants")
     run_id = uuid.uuid4().hex[:10]
-    prefix = args.namespace_prefix + ("-revocation" if args.reply_revocation else "")
+    prefix = args.namespace_prefix + ("-binding" if args.reply_revocation else "")
     if args.vip_reuse:
         prefix = f"{prefix}-reuse-{run_id[:6]}"
     elif args.reply_revocation:
@@ -255,9 +255,21 @@ def main():
                 try:
                     wait_for_log(f"held {token}", time.monotonic() + 5)
                     if revoke:
-                        kube("label", "namespace", same, f"{TENANT_LABEL}-", timeout=4)
-                        probe(vip, 8080, False, release_deadline)
-                        print(f"{backend} fresh {protocol} Service request denied after grant withdrawal", flush=True)
+                        # The trusted Namespace binding is immutable. A workload
+                        # or operator action must not withdraw or reassign it
+                        # while this live namespace has tenant-owned traffic.
+                        try:
+                            kube("label", "namespace", same, f"{TENANT_LABEL}-", timeout=4)
+                        except RuntimeError as error:
+                            if "denied" not in str(error).lower() and "admission" not in str(error).lower():
+                                raise
+                        else:
+                            raise RuntimeError("the host API allowed changing an enrolled tenant Namespace binding")
+                        current = get("namespace", same)["metadata"].get("labels", {}).get(TENANT_LABEL)
+                        if current != tenant_a:
+                            raise RuntimeError(f"tenant Namespace binding changed unexpectedly: {current!r}")
+                        probe(vip, 8080, True, release_deadline)
+                        print(f"{backend} {protocol} Namespace tenant binding remained immutable", flush=True)
                     if time.monotonic() >= release_deadline or client.poll() is not None:
                         raise RuntimeError(f"{backend} held {protocol} reply missed its release window")
                     kube("-n", apps, "exec", backend, "--", "python", "-c", RELEASE, token, timeout=4)
@@ -265,7 +277,7 @@ def main():
                     if revoke and time.monotonic() >= release_deadline:
                         raise RuntimeError(f"{backend} could not confirm the {protocol} release in time")
                     reply, error = client.communicate(timeout=22)
-                    expected = "no reply" if revoke else f"{vip}:8080 {token}"
+                    expected = f"{vip}:8080 {token}"
                     if client.returncode or reply.strip() != expected:
                         raise RuntimeError(f"{backend} held {protocol} reply with grant {phase}: {(error or reply).strip()!r}, "
                                            f"want {expected!r}")
@@ -275,8 +287,6 @@ def main():
                 finally:
                     if client.poll() is None:
                         client.kill()
-                    if revoke:
-                        kube("label", "namespace", same, f"{TENANT_LABEL}={tenant_a}", "--overwrite", timeout=4)
         probe(vip, 8080, True, time.monotonic() + 10)
 
     def check_vip_reuse(backend):
@@ -408,7 +418,8 @@ def main():
         for backend, node in zip(BACKENDS, workers):
             pods.append((backend, namespace, tenant, node, program))
     for name, tenant in namespaces:
-        labels = {TENANT_LABEL: tenant}
+        labels = {"misokube.com/managed": "true", TENANT_LABEL: tenant,
+                  "pod-security.kubernetes.io/enforce": "baseline"}
         if args.reply_revocation or args.vip_reuse:
             labels[E2E_RUN_LABEL] = run_id
         fixtures.append({"apiVersion": "v1", "kind": "Namespace",
@@ -417,7 +428,7 @@ def main():
         fixtures.append({
             "apiVersion": "v1", "kind": "Pod",
             "metadata": {"namespace": namespace, "name": name,
-                         "labels": {"app": name, TENANT_LABEL: tenant}},
+                         "labels": {"app": name}},
             "spec": {"nodeSelector": {"kubernetes.io/hostname": node}, "containers": [{
                 "name": "probe", "image": "python:3.12-alpine", "command": ["python", "-u", "-c", program],
             }]},
@@ -428,7 +439,7 @@ def main():
             fixtures.append({
                 "apiVersion": "v1", "kind": "Pod",
                 "metadata": {"namespace": namespace, "name": f"dns-client-{index}",
-                             "labels": {TENANT_LABEL: tenant}},
+                             "labels": {}},
                 "spec": {"nodeSelector": {"kubernetes.io/hostname": node}, "containers": [{
                     "name": "dnsutils", "image": "registry.k8s.io/e2e-test-images/agnhost:2.39",
                 }]},

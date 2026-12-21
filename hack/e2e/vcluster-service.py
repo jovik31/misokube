@@ -1064,6 +1064,7 @@ def namespace_teardown():
     kube("host", "create", "-f", "-", data={
         "apiVersion": "v1", "kind": "Namespace",
         "metadata": {"name": namespace, "labels": {
+            "misokube.com/managed": "true",
             TENANT: TENANTS["blue"], "pod-security.kubernetes.io/enforce": "baseline",
         }, "annotations": {"misokube.com/vcluster": TENANTS["blue"]}},
     })

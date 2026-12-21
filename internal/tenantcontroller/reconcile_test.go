@@ -149,7 +149,9 @@ func TestTenantDeletionWaitsForBoundNamespaceWithNoPods(t *testing.T) {
 		Name: "tenant-a", Finalizers: []string{tenantFinalizer},
 	}}
 	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-		Name: "misokube-tenant-a", Labels: map[string]string{tenantmeta.NamespaceTenantLabel: tenant.Name},
+		Name: "misokube-tenant-a", Labels: map[string]string{
+			tenantmeta.NamespaceManagedLabel: "true", tenantmeta.NamespaceTenantLabel: tenant.Name,
+		},
 	}}
 	kube := fake.NewSimpleClientset(namespace)
 	tenants := misokubefake.NewSimpleClientset(tenant)
