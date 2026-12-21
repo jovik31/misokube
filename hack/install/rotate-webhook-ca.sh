@@ -68,7 +68,7 @@ roll_and_verify() {
     for ((attempt=0; attempt<30; attempt++)); do
         actual=$(k get mutatingwebhookconfiguration misokube-pod-admission \
             -o 'jsonpath={range .webhooks[*]}{.clientConfig.caBundle}{"\n"}{end}')
-        if [[ "$actual" == "$expected"$'\n'"$expected" ]]; then
+        if [[ "$actual" == "$expected" ]]; then
             return 0
         fi
         sleep 2

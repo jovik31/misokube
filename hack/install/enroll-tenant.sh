@@ -21,21 +21,21 @@ namespace=misokube-"$tenant"
 kubectl --context "$context" -n "$api_namespace" get serviceaccount tenant-api -o name >/dev/null
 kubectl --context "$context" get clusterrole misokube-tenant-api-provisioner -o name >/dev/null
 current=$(kubectl --context "$context" get namespace "$namespace" --ignore-not-found \
-    -o 'jsonpath={.metadata.resourceVersion}{"|"}{.metadata.labels.misokube\.com/tenant}{"|"}{.metadata.annotations.misokube\.com/vcluster}{"|"}{.metadata.labels.pod-security\.kubernetes\.io/enforce}{"|"}{.metadata.deletionTimestamp}')
+    -o 'jsonpath={.metadata.resourceVersion}{"|"}{.metadata.labels.misokube\.com/managed}{"|"}{.metadata.labels.misokube\.com/tenant}{"|"}{.metadata.annotations.misokube\.com/vcluster}{"|"}{.metadata.labels.pod-security\.kubernetes\.io/enforce}{"|"}{.metadata.deletionTimestamp}')
 
 level=baseline
 if [[ -n "$current" ]]; then
-    IFS='|' read -r resource_version bound release policy deletion <<< "$current"
-    if [[ "$bound" != "$tenant" || -n "$deletion" || ( -n "$release" && "$release" != "$tenant" ) ]]; then
-        printf '%s is terminating or has a different tenant binding\n' "$namespace" >&2
+    IFS='|' read -r resource_version managed bound release policy deletion <<< "$current"
+    if [[ "$bound" != "$tenant" || -n "$deletion" || "$release" != "$tenant" || ( -n "$managed" && "$managed" != true ) ]]; then
+        printf '%s is terminating or lacks a matching immutable tenant and vCluster registration\n' "$namespace" >&2
         exit 1
     fi
     if [[ "$policy" == restricted ]]; then
         level=restricted
     fi
-    if [[ "$release" != "$tenant" || "$policy" != "$level" ]]; then
+    if [[ "$managed" != true || "$policy" != "$level" ]]; then
         kubectl --context "$context" patch namespace "$namespace" --type=merge \
-            -p "{\"metadata\":{\"resourceVersion\":\"$resource_version\",\"annotations\":{\"misokube.com/vcluster\":\"$tenant\"},\"labels\":{\"pod-security.kubernetes.io/enforce\":\"$level\"}}}"
+            -p "{\"metadata\":{\"resourceVersion\":\"$resource_version\",\"labels\":{\"misokube.com/managed\":\"true\",\"pod-security.kubernetes.io/enforce\":\"$level\"}}}"
     fi
 else
     kubectl --context "$context" create -f - <<EOF
@@ -44,6 +44,7 @@ kind: Namespace
 metadata:
   name: $namespace
   labels:
+    misokube.com/managed: "true"
     misokube.com/tenant: $tenant
     pod-security.kubernetes.io/enforce: baseline
   annotations:

@@ -24,7 +24,6 @@ func TestCompileDNSSeparatesSharedDNSFromAPIBootstrap(t *testing.T) {
 				{IfIndex: 10, IP: netip.MustParseAddr("10.244.1.9")},
 				{IfIndex: 11, IP: netip.MustParseAddr("10.244.1.10")},
 				{IfIndex: 12, IP: netip.MustParseAddr("10.244.1.8")},
-				{IfIndex: 13, IP: netip.MustParseAddr("10.244.1.7")},
 			}, Backends: []Backend{
 				{VIP: netip.MustParseAddr("10.96.0.10"), Protocol: corev1.ProtocolTCP, Port: 53,
 					IP: netip.MustParseAddr("10.244.0.10"), TargetPort: 53, PodUID: "dns-remote"},

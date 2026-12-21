@@ -60,11 +60,22 @@ func TestRegisteredWorkloadLabelsCannotTransferAccess(t *testing.T) {
 	}
 	check("initial ownership")
 	red.Labels = map[string]string{tenantmeta.PodTenantLabel: "blue"}
+	delete(wantIDs, f.locals[1].IP)
 	check("foreign client claims blue")
-	blue.Labels = map[string]string{tenantmeta.PodTenantLabel: "red"}
-	backend.Labels[tenantmeta.PodTenantLabel] = "red"
 	f.service.Labels = map[string]string{namespaceTenantLabel: "red"}
-	check("blue workloads and Service claim red")
+	check("blue Service claims red")
+	blue.Labels = map[string]string{tenantmeta.PodTenantLabel: "red"}
+	if got := f.compile(); len(got) != 0 {
+		t.Fatalf("client with a Pod identity retained a grant: %+v", got)
+	}
+	blue.Labels = nil
+	backend.Annotations = map[string]string{tenantmeta.LegacyTenantAnnotation: "blue"}
+	if got := f.compile(); len(got) != 0 {
+		t.Fatalf("backend with a Pod identity retained a grant: %+v", got)
+	}
+	if got := directPodIdentities(input); len(got) != 1 || got[f.locals[0].IP] != "blue" {
+		t.Fatalf("only the unmodified blue client should have a direct identity: %v", got)
+	}
 }
 
 func TestBindLocalBackendsUsesExactPodIdentity(t *testing.T) {
@@ -248,9 +259,9 @@ func newPolicyFixture() policyFixture {
 			{ObjectMeta: metav1.ObjectMeta{Name: "red", UID: "red"}},
 		},
 		namespaces: []*corev1.Namespace{
-			{ObjectMeta: metav1.ObjectMeta{Name: "blue-client", Labels: map[string]string{namespaceTenantLabel: "blue"}}},
-			{ObjectMeta: metav1.ObjectMeta{Name: "blue-app", Labels: map[string]string{namespaceTenantLabel: "blue"}}},
-			{ObjectMeta: metav1.ObjectMeta{Name: "red", Labels: map[string]string{namespaceTenantLabel: "red"}}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "blue-client", Labels: map[string]string{tenantmeta.NamespaceManagedLabel: "true", namespaceTenantLabel: "blue"}}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "blue-app", Labels: map[string]string{tenantmeta.NamespaceManagedLabel: "true", namespaceTenantLabel: "blue"}}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "red", Labels: map[string]string{tenantmeta.NamespaceManagedLabel: "true", namespaceTenantLabel: "red"}}},
 		},
 		service: &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "blue-app", Name: "echo", UID: "service"},
@@ -272,7 +283,7 @@ func newPolicyFixture() policyFixture {
 		},
 		pods: []*corev1.Pod{
 			{ObjectMeta: metav1.ObjectMeta{Namespace: "blue-client", Name: "a", UID: "source-a"}, Status: corev1.PodStatus{PodIP: "10.244.1.9"}},
-			{ObjectMeta: metav1.ObjectMeta{Namespace: "red", Name: "b", UID: "source-b", Labels: map[string]string{namespaceTenantLabel: "blue"}},
+			{ObjectMeta: metav1.ObjectMeta{Namespace: "red", Name: "b", UID: "source-b"},
 				Status: corev1.PodStatus{PodIP: "10.244.1.10"}},
 			{ObjectMeta: metav1.ObjectMeta{Namespace: "blue-app", Name: "backend", UID: "backend", Labels: map[string]string{"app": "echo"}},
 				Status: corev1.PodStatus{PodIP: "10.244.2.7"}},

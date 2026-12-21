@@ -56,7 +56,8 @@ projects workloads into the bound host Namespace. Host admission uses the
 binding to require a stable tenant assignment in the Pod's node selector.
 A separate worker taint blocks new placement during policy loss. Admission
 rejects conflicting placement, tolerations for the policy taint and host
-networking. A label supplied by the workload cannot change its owner.
+networking. Pods carrying `misokube.com/tenant` or `misokube.io/tenant` as
+a label or annotation are rejected. Service labels cannot assign ownership.
 [Enrollment](../hack/install/enroll-tenant.sh) ·
 [Provisioning](../tenant-api/tenant-api/server/handlers.go) ·
 [Assignment](../internal/tenantcontroller/assignment.go) ·
@@ -94,23 +95,26 @@ Kubernetes 1.36.4 with kube-proxy in iptables mode.
 [Kubernetes Service proxy behavior](https://kubernetes.io/docs/reference/networking/virtual-ips/#proxy-mode-iptables) ·
 [Release rehearsal](../hack/e2e/kind-release.sh)
 
-The Tenant API provisions one vCluster per dedicated host Namespace. The
-Namespace label `misokube.com/tenant` references a live MisoKube Tenant by name.
-The annotation `misokube.com/vcluster` identifies the registered vCluster and its
-control-plane Service. Administrators control the host Namespace binding and
-host EndpointSlice writes. Workload and Service labels supplied by virtual
+The Tenant API provisions one vCluster per dedicated host Namespace. Enrollment
+sets `misokube.com/managed: "true"` and `misokube.com/tenant: NAME`. A grant
+requires a live MisoKube Tenant with that name. The matching `misokube.com/vcluster`
+annotation identifies the registered vCluster and its control-plane Service.
+Administrators control the host Namespace binding and host EndpointSlice
+writes. Workload and Service labels supplied by virtual
 cluster users have no authority over this binding. The NodeAgent recognizes
 eligible host Services by their registered Namespace, including Services created
 directly by authorized host users in that Namespace. vCluster sync metadata
 helps correlate the virtual and host objects during inspection.
-On Kubernetes 1.30 and later, the host admission policy freezes a registered
-Namespace's tenant and requires a Baseline or Restricted Pod Security label.
-Effective Pod Security Admission enforcement is a deployment prerequisite.
-An existing Namespace with the same tenant binding can be enrolled after
-its workloads have been reviewed.
-To move a vCluster to a different tenant, provision a fresh Namespace after
-draining the old workloads. Legacy Namespaces without a registration continue
-to use the existing binding rules.
+
+On Kubernetes 1.30 and later, the host admission policy requires a Baseline
+or Restricted Pod Security label for enrolled Namespaces. Verify effective
+Pod Security Admission enforcement separately. The tenant binding and
+vCluster registration are immutable. An administrator authorized to create
+Tenants and update the Namespace can add a missing managed label during
+[migration](production-install.md#enroll-and-migrate-tenant-namespaces).
+Changing the tenant or adding or removing a registration requires a fresh
+Namespace.
+
 Host Service admission controls exposure separately. The platform provisioner
 can create the registered vCluster control-plane Service with its chart ports.
 Tenant workload Services are limited to ClusterIP and ExternalName, with
@@ -132,10 +136,11 @@ to verify the assumptions below. The [traffic coverage table](threat-model.md#tr
 distinguishes tested paths from remaining security questions.
 
 Give tenant users the virtual API and keep host Namespace, Pod, EndpointSlice
-and node metadata writes with trusted platform components. Enforce Baseline
-or Restricted Pod Security for tenant workloads on the host. Restrict workload
-creation in unregistered host Namespaces to trusted users because legacy
-tenancy can derive from a Pod label.
+and node metadata writes with trusted platform components. Only `default`,
+`kube-system`, `kube-public`, `kube-node-lease` and `misokube-system` receive
+the default tenant automatically. Pod admission and CNI ADD reject unbound
+application Namespaces. Enroll each host Namespace before placing tenant
+workloads there.
 
 Restrict VXLAN traffic on UDP 4789 to participating node underlay addresses
 using infrastructure firewall and source anti-spoofing controls. Limit the
@@ -173,8 +178,8 @@ host API address on TCP 6443. Its external client NodePort remains a kube-proxy
 path. Registered vClusters use their virtual resolver by default. The
 administrator can opt a host Namespace into the shared host resolver by setting
 the `misokube.com/allow-host-dns=true` annotation. The host resolver can reveal
-host-cluster Service names and addresses. Legacy namespaces retain their
-existing scoped host DNS access. The host CoreDNS bootstrap grant is separate
+host-cluster Service names and addresses. Bound host-native Namespaces retain
+scoped host DNS access. The host CoreDNS bootstrap grant is separate
 from workload DNS access.
 [Provisioning values](../tenant-api/tenant-api/k8s/vcluster.go) ·
 [Host DNS and bootstrap policy](../internal/servicepolicy/dns.go)
@@ -187,7 +192,8 @@ Other connections initiated by Pods in registered vCluster Namespaces are
 denied. The NodeAgent checks the registered StatefulSet or legacy Deployment
 and ReplicaSet owner UIDs and requires their syncer endpoint settings to agree
 with the Pod.
-Unregistered host Namespaces follow the host-native direct egress policy.
+Bound Namespaces without a vCluster registration follow the host-native
+direct egress policy.
 
 Platform DNS, metrics, logging and observability all need an explicit network
 access decision before exposure to tenants. Shared services use their own
@@ -426,15 +432,17 @@ sequenceDiagram
    On a Lease list failure it attempts to remove eligibility. API outages,
    leader changes, clock error, patch conflicts and scheduler caches can
    delay the visible change.
-3. **Constrain placement.** The Pod CREATE webhook requires
-   `misokube.com/tenant.<tenant>=true` for non-default tenants and rejects
-   direct `spec.nodeName` placement, conflicting tenant selectors and a
-   `policy-ready` node selector. The scheduler checks the
+3. **Constrain placement.** One fail-closed [webhook](../internal/webhook/registration.go)
+   checks Pod CREATE and UPDATE across all host Namespaces. For tenant Pods
+   it rejects direct `spec.nodeName` placement at creation. Unscheduled Pods
+   require `misokube.com/tenant.<tenant>=true` and cannot request conflicting
+   tenant selectors or a `policy-ready` node selector. On updates to scheduled
+   Pods, it checks that the Node exists, is free of a deletion timestamp,
+   carries the tenant label and appears in the Tenant's assigned workers.
+   The scheduler checks the
    [NoSchedule taint](https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/).
    Host admission reserves the taint key and disallows wildcard tolerations
-   covering NoSchedule on tenant Pods at CREATE and UPDATE. The policy
-   checks the host Namespace binding even when the Pod carries no tenant
-   label. Other workloads
+   covering NoSchedule on tenant Pods at CREATE and UPDATE. Other workloads
    without a matching toleration also wait. NodeAgents and orchestrators
    tolerate this taint so they can restore service. An eligible assigned
    peer can take new replicas.
@@ -564,7 +572,11 @@ network diagnostic tools. Build it with `make kind-node-image`. The
 [release rehearsal](../config/cluster/kind_cluster_release.yaml) uses the
 upstream kind node image.
 
-`make kind-e2e-test` recreates kind and runs the legacy connectivity suite.
+`make kind-e2e-test` recreates kind and runs the host-native connectivity suite.
+Both kind paths start the metrics API before assigning tenants. Only in this
+disposable lab, the bundled local-path provisioner and its helper Pods run
+in `kube-system` with the provisioner’s Pod permissions there. This keeps
+`local-path-storage` out of the production infrastructure allowlist.
 Its [test fixtures](../hack/e2e/fixtures/) define two Tenants and six Pods.
 That suite checks Pod connectivity, host-native Services, shared DNS and
 external access. Its external HTTP check requires the lab's CoreDNS upstream
@@ -604,9 +616,14 @@ The focused Go test
 stale controller snapshot and verifies rejection until the EndpointSlice target
 UID catches up. The separate Service VIP reuse and delayed-reply fixtures cover
 longer-lived flow checks after Service allocation change or grant withdrawal.
-The withdrawal fixture confirms a TCP echo before revoking access, then
-releases a second reply on the same connection while the backend still
-answers direct traffic. It also checks held UDP replies on both placements.
+The [current withdrawal fixture](../hack/e2e/service-policy.py) first checks
+that admission rejects removal of the client Namespace's tenant binding
+and Service access still works. It then adds an untrusted, empty EndpointSlice
+to the Service to trigger grant withdrawal while preserving the original ready
+endpoint. Fresh requests and held TCP and UDP replies must fail for local and
+remote backends. Direct Pod traffic must still work, and deleting the extra
+slice must restore Service access. The archived results used an earlier
+fixture that changed the Namespace binding.
 [Compiler regression](../internal/servicepolicy/policy_test.go) ·
 [Service VIP reuse results](service-review-findings.md#service-vip-reuse)
 

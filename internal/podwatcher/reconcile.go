@@ -242,7 +242,9 @@ func remotePodFor(
 
 	tenant, err := tenantmeta.TenantForPod(pod, namespace)
 	if err != nil {
-		return ebpfmanager.RemotePod{}, false, err
+		// Invalid metadata is a policy decision. Reconcile the old endpoint
+		// away immediately, just as a full resync would.
+		return ebpfmanager.RemotePod{}, false, nil
 	}
 
 	// The local CoreDNS worker needs to validate and return queries from any

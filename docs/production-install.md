@@ -24,8 +24,9 @@ errors as incomplete cleanup and investigate the agent before draining
 or removing the node.
 
 Require effective Baseline or Restricted Pod Security Admission enforcement
-for tenant workloads on the host. Review workloads in existing Namespaces
-before enrollment. Restrict virtual API NodePorts to authorized clients and
+for tenant workloads on the host. Before upgrading, [review existing
+Namespaces and workloads](#enroll-and-migrate-tenant-namespaces).
+Restrict virtual API NodePorts to authorized clients and
 VXLAN to the trusted worker underlay.
 [Deployment trust boundary](vcluster-service-specification.md#deployment-trust-boundary) ·
 [Security conditions to verify](threat-model.md#conditions-for-applying-the-claim) ·
@@ -88,8 +89,45 @@ make render-production > misokube.yaml
 make preflight-production PRODUCTION_CONTEXT=my-host
 make install-production PRODUCTION_CONTEXT=my-host
 make verify-production PRODUCTION_CONTEXT=my-host
+```
+
+## Enroll and migrate tenant Namespaces
+
+Only `default`, `kube-system`, `kube-public`, `kube-node-lease` and
+`misokube-system` receive the default tenant automatically. Reserve them for
+infrastructure. Every other host Namespace needs a managed tenant binding
+before it can run Pods. Include storage and monitoring add-ons in your review.
+
+For a new vCluster, run [enrollment](../hack/install/enroll-tenant.sh) after
+installation, before calling the [Tenant API](../tenant-api/README.md#provision-a-tenant).
+This example creates `misokube-demo`, grants the API provisioning rights
+there and sets the Pod Security enforcement label to Baseline.
+
+```bash
 make enroll-tenant CONTEXT=my-host TENANT_API_NAMESPACE=misokube-system TENANT=demo
 ```
+
+Before rolling out the new policy and agents on an existing host, pause
+provisioning and check each Namespace against its intended owner.
+
+1. Review the existing workloads. Verify the `misokube.com/tenant` label, the matching
+   `misokube.com/vcluster` annotation for a vCluster, and effective Baseline or
+   Restricted Pod Security. Host-native tenant Namespaces omit the annotation.
+2. For a correctly registered vCluster, rerun enrollment with its existing name
+   to add `misokube.com/managed: "true"`. The script preserves Restricted.
+   For a bound host-native Namespace, add the missing managed label without
+   registering a vCluster. The [Namespace policy](../config/admission/vcluster-namespace.yaml)
+   requires permission to create `tenants.misokube.com` as well as authority
+   to update the Namespace. The enrollment script uses a patch.
+3. The tenant binding and vCluster registration are immutable. To move from
+   an unbound Namespace, change tenant or change registration, back up the
+   workloads and migrate them into a newly provisioned Namespace.
+4. Remove `misokube.com/tenant` and `misokube.io/tenant` labels and annotations
+   from Pod templates and replace affected Pods. Check projected Pods on the
+   host. Admission rejects these keys even when they match the Namespace.
+   The NodeAgent rechecks bindings on restart and refresh. It can revoke
+   an existing attachment if the Pod identity is invalid. Verify worker
+   placement and connectivity after the rollout.
 
 ## Install with Helm
 
@@ -154,6 +192,9 @@ resources. Set `MISOKUBE_PROBE_IMAGE` if workers
 need a mirrored BusyBox image. For uninterrupted admission rollouts, keep
 three eligible nodes available for two host-networked replicas and one surge
 replica. One elected replica writes Tenant placement and webhook registration.
+Verify that `misokube-pod-admission` contains one fail-closed
+`pods.misokube.com` webhook covering Pod CREATE and UPDATE across all
+Namespaces. [Admission checks](webhook-credential-exposure.md#check-an-installation)
 
 ## Inspect worker policy readiness
 
@@ -210,6 +251,15 @@ failed Helm upgrade, roll back to the last verified revision and rerun
 `verify-production`. Confirm that every node runs the selected daemon image
 before reopening tenant access. Rollback to an image predating direct leases
 restores that image's behavior on any worker where its TC programs load.
+
+Keep an existing [Pod webhook](../internal/webhook/registration.go) replica
+available while repairing connectivity, serving certificates or trust.
+Losing all endpoints can block Pod creation and updates cluster-wide,
+including replacement orchestrator Pods. If no replica can recover, restrict
+workload writes and use the host's administrative recovery procedure.
+Before reopening access, check both replicas and the
+[registration and CA](webhook-credential-exposure.md#replace-affected-trust).
+Verify allowed and denied Pod requests and review any writes during the outage.
 
 When introducing worker readiness, roll out the RBAC, NodeAgents, leader
 and webhook together. Check the Lease and both labels on every participating

@@ -11,6 +11,7 @@ import (
 
 const (
 	namespaceTenantLabel = "misokube.com/tenant"
+	namespaceManaged     = "misokube.com/managed"
 	vclusterAnnotation   = "misokube.com/vcluster"
 	podSecurityEnforce   = "pod-security.kubernetes.io/enforce"
 )
@@ -27,7 +28,7 @@ func CheckNamespace(ctx context.Context, client kubernetes.Interface, name, tena
 	if namespace.DeletionTimestamp != nil {
 		return fmt.Errorf("namespace %q is terminating", name)
 	}
-	if namespace.Labels[namespaceTenantLabel] != tenant || namespace.Annotations[vclusterAnnotation] != tenant {
+	if namespace.Labels[namespaceManaged] != "true" || namespace.Labels[namespaceTenantLabel] != tenant || namespace.Annotations[vclusterAnnotation] != tenant {
 		return fmt.Errorf("namespace %q must register tenant %q", name, tenant)
 	}
 	if level := namespace.Labels[podSecurityEnforce]; level != "baseline" && level != "restricted" {

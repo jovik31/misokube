@@ -7,6 +7,12 @@ through its vCluster. MisoKube derives and enforces the tenant boundary as
 those resources change, without requiring per-tenant or per-application
 `NetworkPolicy` objects.
 
+The [host Namespace binding](tenant-api/README.md#host-enrollment-and-admission)
+determines tenant identity. Host admission rejects Pods in unenrolled
+application Namespaces and Pods that claim a tenant through labels or
+annotations. Before upgrading, [review existing bindings and workload
+templates](docs/production-install.md#enroll-and-migrate-tenant-namespaces).
+
 ## Architecture
 
 ```mermaid
@@ -51,6 +57,9 @@ The model also covers [tenant responsibilities](docs/threat-model.md#tenant-oper
 and [incident response](docs/threat-model.md#incident-response).
 
 ## Validation
+
+These results apply to the builds named below. They predate the current
+Namespace enrollment rules and Pod update checks.
 
 The [two-worker host checks](docs/service-review-findings.md#host-network-checks-at-c3554aa)
 at `c3554aa` exercised the worker policy changes together with the UDP

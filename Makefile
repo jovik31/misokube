@@ -259,6 +259,7 @@ kind-deploy: ## Build/load images and deploy daemon + orchestrator to the existi
 kind-e2e: ## Create cluster if needed, build/load images, and deploy complete local MisoKube E2E
 	$(MAKE) kind-cluster
 	$(MAKE) kind-deploy
+	bash hack/e2e/kind-metrics.sh "$(KIND_CONTEXT)"
 
 .PHONY: kind-e2e-fixtures
 kind-e2e-fixtures: kind-cluster-check ## Deploy E2E tenants and Pods, then wait until they are ready
@@ -270,14 +271,17 @@ kind-e2e-fixtures: kind-cluster-check ## Deploy E2E tenants and Pods, then wait 
 	kubectl --context $(KIND_CONTEXT) wait \
 		--for=condition=Assigned tenant/tenant-b \
 		--timeout=$(E2E_TIMEOUT)
+	kubectl --context $(KIND_CONTEXT) apply -f hack/e2e/fixtures/namespaces.yaml
 	kubectl --context $(KIND_CONTEXT) apply -f $(E2E_PODS)
 	kubectl --context $(KIND_CONTEXT) wait \
 		--for=condition=Ready pod \
-		-l misokube.com/tenant=tenant-a \
+		-n misokube-tenant-a \
+		-l misokube.com/test-group=tenant-a \
 		--timeout=$(E2E_TIMEOUT)
 	kubectl --context $(KIND_CONTEXT) wait \
 		--for=condition=Ready pod \
-		-l misokube.com/tenant=tenant-b \
+		-n misokube-tenant-b \
+		-l misokube.com/test-group=tenant-b \
 		--timeout=$(E2E_TIMEOUT)
 
 .PHONY: kind-connectivity-test
@@ -289,7 +293,7 @@ kind-service-policy-test: kind-cluster-check ## Test tenant-aware IPv4 Services 
 	python3 hack/e2e/service-policy.py --context $(KIND_CONTEXT)
 
 .PHONY: kind-service-revocation-test
-kind-service-revocation-test: kind-cluster-check ## Test delayed Service replies after tenant grant withdrawal
+kind-service-revocation-test: kind-cluster-check ## Test immutable bindings and held replies after grant withdrawal
 	python3 hack/e2e/service-policy.py --context $(KIND_CONTEXT) --reply-revocation
 
 .PHONY: kind-service-vip-reuse-test
@@ -307,7 +311,7 @@ kind-vcluster-scale-test: kind-cluster-check ## Run Service traffic and churn ac
 	PYTHONDONTWRITEBYTECODE=1 python3 hack/e2e/vcluster-scale.py --context "$(KIND_CONTEXT)" $(VCLUSTER_SCALE_FLAGS)
 
 .PHONY: kind-e2e-test
-kind-e2e-test: ## Recreate kind, deploy MisoKube, and run the legacy connectivity suite
+kind-e2e-test: ## Recreate kind, deploy MisoKube, and run the host-native connectivity suite
 	-$(MAKE) kind-cluster-delete
 	$(MAKE) kind-e2e
 	$(MAKE) kind-e2e-fixtures

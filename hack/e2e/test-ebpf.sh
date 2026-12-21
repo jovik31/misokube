@@ -22,7 +22,7 @@ docker run --rm --network none --read-only --cap-drop ALL \
         done
     ' | tee "$work/results"
 
-if grep -q '^--- SKIP:' "$work/results" || [[ $(grep -c '^--- PASS: TestIntegration' "$work/results") -lt 5 ]]; then
+if grep -q '^--- SKIP:' "$work/results" || [[ $(grep -c '^--- PASS: TestIntegration' "$work/results") -lt 6 ]]; then
     echo 'Expected all loader and manager integration tests to execute.' >&2
     exit 1
 fi

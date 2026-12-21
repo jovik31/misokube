@@ -50,6 +50,7 @@ kind: Namespace
 metadata:
   name: $probe
   labels:
+    misokube.com/managed: "true"
     misokube.com/tenant: $probe
     pod-security.kubernetes.io/enforce: baseline
 EOF
@@ -78,6 +79,18 @@ make_pod echo "${hostnames[0]}" sh -ec 'printf "ready\n" > /tmp/index.html; exec
 make_pod client "${hostnames[1]}" sleep 600
 k -n "$probe" create service clusterip echo --tcp=8080:8080
 k -n "$probe" wait --for=condition=Ready pod/echo pod/client --timeout=120s
+# Exercise UPDATE on a scheduled Pod as well as CREATE. Only a specific
+# webhook denial counts, so a connection failure cannot pass the check.
+k -n "$probe" annotate pod/client misokube.com/check=scheduled --dry-run=server
+for key in misokube.com/tenant misokube.io/tenant; do
+    for action in label annotate; do
+        if denial=$(k -n "$probe" "$action" pod/client "$key=$probe" --dry-run=server 2>&1) ||
+            [[ "$denial" != *"pods.misokube.com"*"denied the request"*"supplied tenant"* ]]; then
+            printf 'Expected admission to reject Pod %s %s. Received %s\n' "$action" "$key" "$denial" >&2
+            exit 1
+        fi
+    done
+done
 for name in echo client; do
     tenant=$(k -n "$probe" get pod "$name" -o "jsonpath={.spec.nodeSelector.misokube\\.com/tenant\\.$probe}")
     [[ "$tenant" == true ]]

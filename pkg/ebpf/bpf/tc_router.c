@@ -51,23 +51,6 @@ static __always_inline int redirect_offnode_neigh(struct __sk_buff *skb,
     return bpf_redirect_neigh(*vxlan_ifindex, NULL, 0, 0);
 }
 
-#ifndef MISOKUBE_SERVICE_REPLIES
-static __always_inline int is_default_tenant(char *name)
-{
-    if (!name)
-        return 0;
-    if (name[0] != 'd') return 0;
-    if (name[1] != 'e') return 0;
-    if (name[2] != 'f') return 0;
-    if (name[3] != 'a') return 0;
-    if (name[4] != 'u') return 0;
-    if (name[5] != 'l') return 0;
-    if (name[6] != 't') return 0;
-    if (name[7] != '\0') return 0;
-    return 1;
-}
-#endif
-
 static __always_inline int redirect_local_peer(struct __sk_buff *skb, __u32 dst_ifindex)
 {
     (void)skb;
@@ -182,16 +165,10 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
         if (!l4_valid)
             return TC_ACT_OK;
 #else
-        if (!is_default_tenant((char *)my_tenant) && !is_default_tenant(dst_info->tenant)) {
-            for (int i = 0; i < 64; i++) {
-                if (dst_info->tenant[i] != my_tenant[i]) {
-                    if (stats)
-                        stats->dropped++;
-                    return TC_ACT_SHOT;
-                }
-                if (dst_info->tenant[i] == '\0')
-                    break;
-            }
+        if (!tenant_allows_peer(my_tenant, dst_info->tenant)) {
+            if (stats)
+                stats->dropped++;
+            return TC_ACT_SHOT;
         }
 #endif
         if (dst_info->veth_ifindex == (__u32)-1) {

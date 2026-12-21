@@ -1,6 +1,7 @@
 package loader
 
 import (
+	"net"
 	"os"
 	"strings"
 	"testing"
@@ -8,6 +9,69 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/vishvananda/netlink"
 )
+
+// Exercise the plain VXLAN receiver with decapsulated packets and private
+// maps. Program.Test returns the TC decision without transmitting a packet.
+func TestIntegrationNodeRouterRemoteSources(t *testing.T) {
+	if os.Getenv("MISOKUBE_EBPF_INTEGRATION") != "1" {
+		t.Skip("set MISOKUBE_EBPF_INTEGRATION=1 to run privileged eBPF integration tests")
+	}
+
+	var router nodeRouterObjects
+	if err := loadPreparedNodeRouterObjects(&router, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	defer router.Close()
+
+	const remote = ^uint32(0)
+	endpoint := func(host byte, tenant string, ifindex uint32) net.IP {
+		t.Helper()
+		ip := net.IPv4(10, 244, 0, host).To4()
+		value := tcPodIDValue{VethIfindex: ifindex}
+		copy(value.Tenant[:], tenant)
+		if err := router.TcPodIDs.Put(ipToU32(ip), value); err != nil {
+			t.Fatal(err)
+		}
+		return ip
+	}
+	localA := endpoint(1, "tenant-a", 10)
+	localDefault := endpoint(2, defaultTenantName, 11)
+	remoteA := endpoint(3, "tenant-a", remote)
+	remoteB := endpoint(4, "tenant-b", remote)
+	remoteDefault := endpoint(5, defaultTenantName, remote)
+	unknown := net.IPv4(10, 244, 0, 6).To4()
+
+	for _, tt := range []struct {
+		name     string
+		src, dst net.IP
+		want     netlink.TcAct
+	}{
+		{"same tenant", remoteA, localA, netlink.TC_ACT_REDIRECT},
+		{"other tenant", remoteB, localA, netlink.TC_ACT_SHOT},
+		{"unknown source", unknown, localA, netlink.TC_ACT_SHOT},
+		{"local source on VXLAN", localA, localDefault, netlink.TC_ACT_SHOT},
+		{"infrastructure source", remoteDefault, localA, netlink.TC_ACT_REDIRECT},
+		{"infrastructure destination", remoteA, localDefault, netlink.TC_ACT_REDIRECT},
+		{"nonlocal destination", remoteA, remoteB, netlink.TC_ACT_OK},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// Ethernet, IPv4, and an empty UDP datagram.
+			packet := make([]byte, 14+20+8)
+			packet[12] = 0x08
+			packet[14], packet[17], packet[22], packet[23] = 0x45, 28, 64, 17
+			copy(packet[26:30], tt.src)
+			copy(packet[30:34], tt.dst)
+			packet[35], packet[37], packet[39] = 80, 81, 8
+			got, _, err := router.TcNodeIngress.Test(packet)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if netlink.TcAct(got) != tt.want {
+				t.Fatalf("ingress %s -> %s returned %s, want %s", tt.src, tt.dst, netlink.TcAct(got), tt.want)
+			}
+		})
+	}
+}
 
 // TestIntegrationTCProgramsShareTcPodIDs proves that a Pod TC program and the
 // node router are loaded against the same kernel tc_podIDs map.

@@ -1064,6 +1064,7 @@ def namespace_teardown():
     kube("host", "create", "-f", "-", data={
         "apiVersion": "v1", "kind": "Namespace",
         "metadata": {"name": namespace, "labels": {
+            "misokube.com/managed": "true",
             TENANT: TENANTS["blue"], "pod-security.kubernetes.io/enforce": "baseline",
         }, "annotations": {"misokube.com/vcluster": TENANTS["blue"]}},
     })
@@ -1280,7 +1281,8 @@ def registered_workers(tenants=COLORS, worker_count=2, *, existing_cluster=False
         namespace = json.loads(kube("host", "get", "namespace", host_ns(color), "-o", "json"))
         annotations = namespace["metadata"].get("annotations", {})
         tenant = namespace["metadata"].get("labels", {}).get(TENANT)
-        if not tenant or annotations.get("misokube.com/vcluster") != RELEASES[color]:
+        if (namespace["metadata"].get("labels", {}).get("misokube.com/managed") != "true" or
+                not tenant or tenant != RELEASES[color] or annotations.get("misokube.com/vcluster") != tenant):
             raise RuntimeError(f"{host_ns(color)} is missing the expected tenant and vCluster registration")
         TENANTS[color] = tenant
     if len(set(TENANTS.values())) != len(tenants):

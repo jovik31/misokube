@@ -25,6 +25,32 @@ struct veth_tenant {
     __u32 veth_ifindex; // This is the node side interface of the veth pair. If this pod is in a different node the index is -1
 };
 
+#ifndef MISOKUBE_SERVICE_REPLIES
+static __always_inline int tenant_is_default(const volatile char *tenant)
+{
+    return tenant[0] == 'd' && tenant[1] == 'e' &&
+           tenant[2] == 'f' && tenant[3] == 'a' &&
+           tenant[4] == 'u' && tenant[5] == 'l' &&
+           tenant[6] == 't' && tenant[7] == '\0';
+}
+
+// Without Service policy, the default tenant is shared infrastructure.
+// Other endpoints must carry the same tenant identifier.
+static __always_inline int tenant_allows_peer(const volatile char *src, const volatile char *dst)
+{
+    if (tenant_is_default(src) || tenant_is_default(dst))
+        return 1;
+
+    for (int i = 0; i < 64; i++) {
+        if (src[i] != dst[i])
+            return 0;
+        if (src[i] == '\0')
+            return 1;
+    }
+    return 0;
+}
+#endif
+
 // Per-interface firewall config
 struct iface_config {
     __u32 default_action;   // Default action when no rule matches

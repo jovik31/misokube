@@ -98,9 +98,7 @@ MISOKUBE_HELM_CHART="${charts[0]}" \
     make install-helm PRODUCTION_CONTEXT="$context"
 
 bash hack/e2e/kind-storage-api.sh "$context"
-k apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.8.0/components.yaml
-k -n kube-system patch deployment metrics-server --type=json -p '[{"op":"add","path":"/spec/template/spec/hostNetwork","value":true},{"op":"replace","path":"/spec/template/spec/containers/0/args","value":["--cert-dir=/tmp","--secure-port=4443","--kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname","--kubelet-use-node-status-port","--metric-resolution=15s","--kubelet-insecure-tls"]},{"op":"replace","path":"/spec/template/spec/containers/0/ports/0/containerPort","value":4443}]'
-k -n kube-system rollout status deployment/metrics-server --timeout=180s
+bash hack/e2e/kind-metrics.sh "$context"
 bash hack/install/verify-production.sh "$context"
 tenants=(release-a release-b)
 cases=(--cases S1 S2 S3 S5 S6 D1)

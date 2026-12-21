@@ -249,7 +249,7 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 		servicepolicy.SnapshotReader{
 			Kubernetes: kubeClient, Tenants: tenantAPIClient, NodeName: cfg.nodeName, NodeUID: node.UID, TrackAddresses: trackAddresses,
 			ReconcileAttachments: func(ctx context.Context, began time.Time, pods []*corev1.Pod, namespaces []*corev1.Namespace) error {
-				if err := revokeTerminatingNamespaces(ctx, ipam, podNetwork, pods, namespaces); err != nil {
+				if err := revokeInvalidBindings(ctx, ipam.List(), podNetwork.Revoke, pods, namespaces); err != nil {
 					return err
 				}
 				live := make(map[string]bool, len(pods))

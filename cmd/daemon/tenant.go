@@ -13,8 +13,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 )
 
-// Persist bound identities before reinstalling surviving Pod veth programs.
-// Old allocations for deleted Pods or unbound Namespaces retain their owner.
+// Check surviving Pod identities before reinstalling their veth programs.
 func reconcileAllocationTenants(ctx context.Context, client kubernetes.Interface, node string, ipam *nodeipam.Manager, network *podnetwork.Configurator) error {
 	allocations := ipam.List()
 	if len(allocations) == 0 {
@@ -26,72 +25,48 @@ func reconcileAllocationTenants(ctx context.Context, client kubernetes.Interface
 	if err != nil {
 		return err
 	}
-	byUID := make(map[string]*corev1.Pod, len(pods.Items))
-	for i := range pods.Items {
-		pod := &pods.Items[i]
-		if !pod.Spec.HostNetwork {
-			byUID[string(pod.UID)] = pod
-		}
-	}
 	namespaces, err := client.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return err
 	}
-	bindings := make(map[string]*corev1.Namespace, len(namespaces.Items))
+	local := make([]*corev1.Pod, 0, len(pods.Items))
+	for i := range pods.Items {
+		local = append(local, &pods.Items[i])
+	}
+	bindings := make([]*corev1.Namespace, 0, len(namespaces.Items))
 	for i := range namespaces.Items {
-		namespace := &namespaces.Items[i]
-		bindings[namespace.Name] = namespace
+		bindings = append(bindings, &namespaces.Items[i])
+	}
+	return revokeInvalidBindings(ctx, allocations, network.Revoke, local, bindings)
+}
+
+// Apply the same binding check at startup and on each policy refresh. Keep
+// addresses reserved for CNI DEL and never rebind an attachment in place.
+func revokeInvalidBindings(ctx context.Context, allocations []nodeipam.Allocation,
+	revoke func(context.Context, nodeipam.Allocation) error,
+	pods []*corev1.Pod, namespaces []*corev1.Namespace) error {
+	bindings := make(map[string]*corev1.Namespace, len(namespaces))
+	for _, ns := range namespaces {
+		bindings[ns.Name] = ns
+	}
+	byUID := make(map[string]*corev1.Pod, len(pods))
+	for _, pod := range pods {
+		byUID[string(pod.UID)] = pod
 	}
 	for _, allocation := range allocations {
 		pod := byUID[allocation.PodUID]
 		if pod == nil {
+			// A snapshot can predate a concurrent ADD. CNI DEL handles absent Pods.
 			continue
 		}
-		namespace := bindings[pod.Namespace]
-		if namespaceTerminating(namespace) {
-			if err := network.Revoke(ctx, allocation); err != nil {
-				return fmt.Errorf("revoke Pod %s/%s allocation: %w", pod.Namespace, pod.Name, err)
-			}
+		ns := bindings[pod.Namespace]
+		tenant, err := tenantmeta.TenantForPod(pod, ns)
+		if err == nil && tenant == allocation.TenantID && ns.DeletionTimestamp == nil &&
+			ns.Status.Phase != corev1.NamespaceTerminating && !pod.Spec.HostNetwork {
 			continue
 		}
-		if pod.DeletionTimestamp != nil {
-			continue
-		}
-		tenant, err := tenantmeta.BoundTenant(namespace)
-		if err != nil {
-			return err
-		}
-		if tenant != "" && tenant != allocation.TenantID {
-			if err := ipam.RebindTenant(ctx, allocation.Owner, allocation.PodUID, tenant); err != nil {
-				return fmt.Errorf("update Pod %s/%s allocation: %w", pod.Namespace, pod.Name, err)
-			}
-		}
-	}
-	return nil
-}
-
-func namespaceTerminating(namespace *corev1.Namespace) bool {
-	return namespace == nil || namespace.DeletionTimestamp != nil ||
-		namespace.Status.Phase == corev1.NamespaceTerminating
-}
-
-func revokeTerminatingNamespaces(ctx context.Context, ipam *nodeipam.Manager, network *podnetwork.Configurator,
-	pods []*corev1.Pod, namespaces []*corev1.Namespace) error {
-	bindings := make(map[string]*corev1.Namespace, len(namespaces))
-	for _, namespace := range namespaces {
-		bindings[namespace.Name] = namespace
-	}
-	terminating := make(map[string]*corev1.Pod)
-	for _, pod := range pods {
-		if namespaceTerminating(bindings[pod.Namespace]) {
-			terminating[string(pod.UID)] = pod
-		}
-	}
-	for _, allocation := range ipam.List() {
-		if pod := terminating[allocation.PodUID]; pod != nil {
-			if err := network.Revoke(ctx, allocation); err != nil {
-				return fmt.Errorf("revoke Pod %s/%s allocation: %w", pod.Namespace, pod.Name, err)
-			}
+		if err := revoke(ctx, allocation); err != nil {
+			return fmt.Errorf("revoke stale Pod %s/%s allocation: %w", pod.Namespace, pod.Name, err)
 		}
 	}
 	return nil

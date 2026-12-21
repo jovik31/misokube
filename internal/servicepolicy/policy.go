@@ -348,7 +348,8 @@ func liveNamespace(namespace *corev1.Namespace) bool {
 
 func usablePod(pod *corev1.Pod) bool {
 	return pod != nil && pod.Name != "" && !pod.Spec.HostNetwork && pod.DeletionTimestamp == nil &&
-		pod.Status.Phase != corev1.PodFailed && pod.Status.Phase != corev1.PodSucceeded
+		pod.Status.Phase != corev1.PodFailed && pod.Status.Phase != corev1.PodSucceeded &&
+		tenantmeta.ValidatePodMetadata(pod) == nil
 }
 
 func ipv4(value string) (netip.Addr, bool) {
