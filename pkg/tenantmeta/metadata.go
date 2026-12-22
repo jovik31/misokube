@@ -12,12 +12,18 @@ import (
 )
 
 const (
-	// DefaultTenant identifies system Pods and Pods without an explicit tenant.
+	// DefaultTenant is the identity assigned to the explicit infrastructure
+	// Namespace allowlist. Workload Pods may not select it through Pod metadata.
 	DefaultTenant = "default"
 
-	// PodTenantLabel identifies the tenant that owns a Pod.
-	PodTenantLabel         = "misokube.com/tenant"
-	NamespaceTenantLabel   = PodTenantLabel
+	NamespaceTenantLabel  = "misokube.com/tenant"
+	NamespaceManagedLabel = "misokube.com/managed"
+	// PodTenantLabel and PodTenantAnnotation are legacy workload-supplied
+	// identities. TenantForPod rejects them rather than trusting their values.
+	PodTenantLabel         = NamespaceTenantLabel
+	PodTenantAnnotation    = "misokube.com/tenant"
+	LegacyTenantLabel      = "misokube.io/tenant"
+	LegacyTenantAnnotation = "misokube.io/tenant"
 	VClusterAnnotation     = "misokube.com/vcluster"
 	AllowHostDNSAnnotation = "misokube.com/allow-host-dns"
 
@@ -61,57 +67,82 @@ type VTEP struct {
 	MAC net.HardwareAddr
 }
 
-// ResolvePodTenant returns the effective tenant identity for a Pod.
-//
-// Pods in kube-system always belong to the default tenant, even if they carry
-// an explicit tenant label. Pods outside kube-system use their tenant label
-// when present; unlabeled Pods belong to the default tenant.
-func ResolvePodTenant(namespace string, labels map[string]string) string {
-	if namespace == "kube-system" {
-		return DefaultTenant
-	}
-
-	if tenant := strings.TrimSpace(labels[PodTenantLabel]); tenant != "" {
-		return tenant
-	}
-
-	return DefaultTenant
-}
-
 // BoundTenant reads the administrator-owned Namespace binding. Only an
-// unregistered Namespace can fall back to the legacy Pod-label path.
+// explicit infrastructure allowlist may use the default tenant without a
+// binding; all other namespaces must be enrolled before they can host Pods.
 func BoundTenant(namespace *corev1.Namespace) (string, error) {
-	if namespace == nil || namespace.Name == CoreDNSNamespace {
-		return "", nil
+	if namespace == nil || namespace.Name == "" {
+		return "", fmt.Errorf("tenant metadata: Namespace is missing")
+	}
+	if infrastructureNamespace(namespace.Name) {
+		if tenant := namespace.Labels[NamespaceTenantLabel]; tenant != "" && tenant != DefaultTenant {
+			return "", fmt.Errorf("infrastructure Namespace %q cannot be bound to tenant %q", namespace.Name, tenant)
+		}
+		if namespace.Annotations[VClusterAnnotation] != "" {
+			return "", fmt.Errorf("infrastructure Namespace %q cannot carry a vCluster tenant registration", namespace.Name)
+		}
+		return DefaultTenant, nil
+	}
+	if namespace.Labels[NamespaceManagedLabel] != "true" {
+		return "", fmt.Errorf("namespace %q is not enrolled for MisoKube tenant networking", namespace.Name)
 	}
 	tenant, exists := namespace.Labels[NamespaceTenantLabel]
-	if release, registered := namespace.Annotations[VClusterAnnotation]; registered &&
-		(!exists || tenant == "" || tenant == DefaultTenant || release != tenant) {
+	if !exists || tenant == "" || tenant == DefaultTenant || tenant == "system" {
+		return "", fmt.Errorf("namespace %q has no valid named tenant binding", namespace.Name)
+	}
+	if release, registered := namespace.Annotations[VClusterAnnotation]; registered && release != tenant {
 		return "", fmt.Errorf("namespace %q has an inconsistent vCluster tenant binding", namespace.Name)
 	}
-	if !exists {
-		return "", nil
-	}
-	if len(tenant) > 63 || len(validation.IsDNS1123Subdomain(tenant)) != 0 {
-		return "", fmt.Errorf("invalid tenant binding on Namespace %q", namespace.Name)
+	if _, err := NodeTenantLabel(tenant); err != nil {
+		return "", fmt.Errorf("invalid tenant binding on Namespace %q: %w", namespace.Name, err)
 	}
 	return tenant, nil
 }
 
 func TenantForPod(pod *corev1.Pod, namespace *corev1.Namespace) (string, error) {
-	tenant, err := BoundTenant(namespace)
-	if err != nil || tenant != "" {
-		return tenant, err
+	if pod == nil || namespace == nil || pod.Namespace == "" || pod.Namespace != namespace.Name {
+		return "", fmt.Errorf("tenant metadata: Pod and Namespace identity do not match")
 	}
-	return ResolvePodTenant(pod.Namespace, pod.Labels), nil
+	if err := ValidatePodMetadata(pod); err != nil {
+		return "", err
+	}
+	return BoundTenant(namespace)
+}
+
+// ValidatePodMetadata also applies to previously admitted Pods observed by
+// the Service compiler. Neither clients nor backends may claim an identity.
+func ValidatePodMetadata(pod *corev1.Pod) error {
+	if pod == nil {
+		return fmt.Errorf("tenant metadata: Pod is missing")
+	}
+	for _, key := range []string{PodTenantLabel, LegacyTenantLabel} {
+		if _, exists := pod.Labels[key]; exists {
+			return fmt.Errorf("pod-supplied tenant label %q is not trusted. Bind the host Namespace instead", key)
+		}
+	}
+	for _, key := range []string{PodTenantAnnotation, LegacyTenantAnnotation} {
+		if _, exists := pod.Annotations[key]; exists {
+			return fmt.Errorf("pod-supplied tenant annotation %q is not trusted. Bind the host Namespace instead", key)
+		}
+	}
+	return nil
+}
+
+func infrastructureNamespace(name string) bool {
+	switch name {
+	case "default", "kube-system", "kube-public", "kube-node-lease", "misokube-system":
+		return true
+	default:
+		return false
+	}
 }
 
 // NodeTenantLabel returns the Node label key used to represent membership of
-// one tenant on a Node.
+// one tenant on a Node. A Tenant name is a DNS subdomain, and "tenant."
+// leaves 56 characters in the label's 63-character name component.
 func NodeTenantLabel(tenant string) (string, error) {
-	tenant = strings.TrimSpace(tenant)
-	if tenant == "" {
-		return "", fmt.Errorf("tenant metadata: tenant name is empty")
+	if errs := validation.IsDNS1123Subdomain(tenant); len(errs) != 0 {
+		return "", fmt.Errorf("tenant metadata: invalid tenant name %q: %s", tenant, strings.Join(errs, "; "))
 	}
 
 	key := NodeTenantLabelPrefix + tenant

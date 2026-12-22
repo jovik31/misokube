@@ -52,6 +52,12 @@ func (p *Publisher) Renew(ctx context.Context, began time.Time) error {
 	return p.write(ctx, &metav1.MicroTime{Time: began})
 }
 
+// Withdraw immediately clears readiness when the API is reachable. If the
+// write fails, the previous renewal still expires at its original deadline.
+func (p *Publisher) Withdraw(ctx context.Context) error {
+	return p.write(ctx, nil)
+}
+
 func (p *Publisher) write(ctx context.Context, renewed *metav1.MicroTime) error {
 	name := Name(p.owner.UID)
 	if p.last == nil {

@@ -47,3 +47,26 @@ func TestUnauthenticatedHealth(t *testing.T) {
 		t.Fatalf("health probe returned %d", w.Code)
 	}
 }
+
+func TestHelmNameLength(t *testing.T) {
+	router := SetupRouter("test-value")
+	for _, tc := range []struct {
+		size, code int
+		message    string
+	}{
+		{53, http.StatusConflict, "already being provisioned"},
+		{54, http.StatusBadRequest, "at most 53 characters"},
+	} {
+		// Stop at the next guard so a valid name never needs a live cluster.
+		name := strings.Repeat("a", tc.size)
+		provisioning.Store(name, struct{}{})
+		req := httptest.NewRequest(http.MethodPost, "/tenant", strings.NewReader(`{"name":"`+name+`","zones":1}`))
+		req.Header.Set("Authorization", "Bearer test-value")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		provisioning.Delete(name)
+		if w.Code != tc.code || !strings.Contains(w.Body.String(), tc.message) {
+			t.Errorf("length %d: unexpected response %d %s", tc.size, w.Code, w.Body)
+		}
+	}
+}

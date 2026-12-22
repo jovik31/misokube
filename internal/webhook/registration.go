@@ -5,13 +5,45 @@ import (
 	"errors"
 	"fmt"
 
-	"github/misokube/pkg/tenantmeta"
-
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 )
+
+// Only the trusted ReplicaSet controller can bootstrap a missing admission
+// endpoint. The scheduler binds via pods/binding and the kubelet reports
+// readiness via pods/status. Neither needs an exception for Pod UPDATE.
+//
+// The API server evaluates this condition even when no webhook is reachable.
+// The platform Namespace must reserve Deployment and ReplicaSet writes for
+// trusted operators and controllers. Pod metadata alone never proves ownership.
+const requirePodAdmission = `!(
+  request.namespace == 'misokube-system' &&
+  request.operation == 'CREATE' &&
+  request.userInfo.username in [
+    'system:serviceaccount:kube-system:replicaset-controller',
+    'system:kube-controller-manager'
+  ] &&
+  object.spec.serviceAccountName == 'orchestrator-service-account' &&
+  object.spec.?hostNetwork.orValue(false) &&
+  size(object.spec.containers) == 1 &&
+  object.spec.containers[0].name == 'orchestrator' &&
+  object.spec.containers[0].?command.orValue([]) == ['/orchestrator'] &&
+  !has(object.spec.initContainers) &&
+  has(object.metadata.labels) &&
+  object.metadata.labels[?'app'].orValue('') == 'orchestrator' &&
+  object.metadata.labels[?'pod-template-hash'].orValue('') != '' &&
+  has(object.metadata.ownerReferences) && size(object.metadata.ownerReferences) == 1 &&
+  object.metadata.ownerReferences.exists(o,
+    o.apiVersion == 'apps/v1' && o.kind == 'ReplicaSet' &&
+    o.?controller.orValue(false) && o.uid != '' &&
+    o.name == 'orchestrator-' + object.metadata.labels['pod-template-hash'] &&
+    object.metadata.?generateName.orValue('') == o.name + '-') &&
+  ['misokube.com/tenant', 'misokube.io/tenant'].all(k,
+    !(k in object.metadata.labels) &&
+    (!has(object.metadata.annotations) || !(k in object.metadata.annotations)))
+)`
 
 // EnsureMutatingWebhookConfiguration creates or updates Pod admission.
 func EnsureMutatingWebhookConfiguration(
@@ -70,6 +102,7 @@ func EnsureMutatingWebhookConfiguration(
 						{
 							Operations: []admissionregistrationv1.OperationType{
 								admissionregistrationv1.Create,
+								admissionregistrationv1.Update,
 							},
 							Rule: admissionregistrationv1.Rule{
 								APIGroups: []string{
@@ -93,28 +126,18 @@ func EnsureMutatingWebhookConfiguration(
 					AdmissionReviewVersions: []string{
 						"v1",
 					},
-
-					ObjectSelector: &metav1.LabelSelector{
-						MatchExpressions: []metav1.LabelSelectorRequirement{
-							{
-								Key:      tenantmeta.PodTenantLabel,
-								Operator: metav1.LabelSelectorOpExists,
-							},
-						},
-					},
-					NamespaceSelector: &metav1.LabelSelector{
-						MatchExpressions: []metav1.LabelSelectorRequirement{{
-							Key: tenantmeta.NamespaceTenantLabel, Operator: metav1.LabelSelectorOpDoesNotExist,
-						}},
-					},
 				},
 			},
 		}
-	boundPods := *desired.Webhooks[0].DeepCopy()
-	boundPods.Name = "tenant-namespace-pods.misokube.com"
-	boundPods.ObjectSelector = nil
-	boundPods.NamespaceSelector.MatchExpressions[0].Operator = metav1.LabelSelectorOpExists
-	desired.Webhooks = append(desired.Webhooks, boundPods)
+
+	// Legacy installs in default share a Namespace with ordinary workloads.
+	// Keep every request there on the original fail-closed path.
+	if namespace == "misokube-system" {
+		desired.Webhooks[0].MatchConditions = []admissionregistrationv1.MatchCondition{{
+			Name:       "require-pod-admission",
+			Expression: requirePodAdmission,
+		}}
+	}
 
 	client := kubeClient.
 		AdmissionregistrationV1().

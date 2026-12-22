@@ -1,0 +1,5 @@
+# Replace the example addresses. Use the same Pod CIDR as the host cluster.
+network:
+  podCIDR: "10.244.0.0/16"
+  hostAPIIPv4: "192.0.2.10"       # Host API reachable on TCP 6443 from syncers
+  vclusterExternalHost: "192.0.2.11"  # Node IP or DNS name for tenant API clients

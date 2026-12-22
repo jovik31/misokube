@@ -33,6 +33,7 @@ type policyGuard interface {
 type heartbeatPublisher interface {
 	Prepare(context.Context) error
 	Renew(context.Context, time.Time) error
+	Withdraw(context.Context) error
 }
 
 // Watcher batches informer notifications and publishes policy from current API
@@ -51,6 +52,7 @@ type Watcher struct {
 	fenced        bool
 	attachment    atomic.Pointer[attachmentWindow]
 	heartbeat     heartbeatPublisher
+	datapath      func() datapathEpoch
 	last          Policy
 	lastDNS       []netip.Addr
 	exhausted     map[string]struct{}
@@ -70,14 +72,19 @@ func NewWatcher(logger klog.Logger, serviceCIDR netip.Prefix, reader SnapshotRea
 	informers []cache.SharedIndexInformer, localPods func() []LocalPod, guard *Guard,
 	replaceDNS func([]netip.Addr) error, replaceDirect func(map[netip.Addr]string, uint64) error,
 	heartbeat *policyhealth.Publisher,
+	routingEpoch, endpointEpoch func() uint64,
 ) (*Watcher, error) {
-	if reader.NodeUID == "" || guard == nil || replaceDirect == nil || replaceDNS == nil || heartbeat == nil {
+	if reader.NodeUID == "" || guard == nil || replaceDirect == nil || replaceDNS == nil || heartbeat == nil ||
+		routingEpoch == nil || endpointEpoch == nil {
 		return nil, errors.New("incomplete worker policy publisher")
 	}
 	w, err := newWatcher(logger, serviceCIDR, reader.read, informers, localPods, guard, replaceDNS)
 	if err == nil {
 		w.replaceDirect = replaceDirect
 		w.heartbeat = heartbeat
+		w.datapath = func() datapathEpoch {
+			return datapathEpoch{routing: routingEpoch(), endpoints: endpointEpoch()}
+		}
 	}
 	return w, err
 }
@@ -90,6 +97,7 @@ func newWatcher(logger klog.Logger, serviceCIDR netip.Prefix, read func(context.
 		logger: logger.WithName("service-policy"), serviceCIDR: serviceCIDR,
 		read: read, localPods: localPods, guard: guard, replaceDNS: replaceDNS,
 		changed: make(chan struct{}, 1), ready: make(chan struct{}),
+		datapath: func() datapathEpoch { return datapathEpoch{routing: 1, endpoints: 1} },
 	}
 	notify := func() {
 		select {
@@ -114,60 +122,70 @@ func newWatcher(logger klog.Logger, serviceCIDR netip.Prefix, read func(context.
 func (w *Watcher) Ready() <-chan struct{} { return w.ready }
 
 func (w *Watcher) Run(ctx context.Context) error {
-	if err := w.reconcile(ctx); err != nil {
-		return fmt.Errorf("install initial Service policy: %w", err)
-	}
-	close(w.ready)
-	lastSuccess := time.Now()
+	defer w.attachment.Store(nil)
+	var lastSuccess time.Time
 	previousFailed := false
 	batch := time.NewTicker(refreshBatch)
 	defer batch.Stop()
 	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-batch.C:
-		}
 		due := time.Since(lastSuccess) >= refreshInterval || previousFailed
 		select {
 		case <-w.changed:
 			due = true
 		default:
 		}
-		if !due {
-			continue
-		}
-		if err := w.reconcile(ctx); err != nil {
-			if ctx.Err() == nil && !previousFailed {
-				w.logger.Error(err, "Service policy refresh failed", "kernelLease", policyLease)
+		if due || w.AttachmentEpoch() == 0 {
+			if err := w.reconcile(ctx); err != nil {
+				if ctx.Err() == nil && !previousFailed {
+					w.logger.Error(err, "Service policy refresh failed", "kernelLease", policyLease)
+				}
+				previousFailed = true
+			} else {
+				if lastSuccess.IsZero() {
+					close(w.ready)
+				} else if previousFailed {
+					w.logger.Info("Service policy refresh recovered", "sinceLastRefresh", time.Since(lastSuccess))
+				}
+				previousFailed = false
+				lastSuccess = time.Now()
 			}
-			previousFailed = true
-			continue
 		}
-		if previousFailed {
-			w.logger.Info("Service policy refresh recovered", "sinceLastRefresh", time.Since(lastSuccess))
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-batch.C:
 		}
-		previousFailed = false
-		lastSuccess = time.Now()
 	}
+}
+
+type datapathEpoch struct {
+	routing, endpoints uint64
 }
 
 // A continuous run of successful publications has one nonzero start time.
 // An ADD spanning even a brief fence must retry against fresh API state.
 type attachmentWindow struct {
 	since, until uint64
+	datapath     datapathEpoch
 }
 
 func (w *Watcher) AttachmentEpoch() uint64 {
-	var now unix.Timespec
-	if unix.ClockGettime(unix.CLOCK_BOOTTIME, &now) != nil {
+	window := w.attachment.Load()
+	if window == nil || window.datapath != w.datapath() {
 		return 0
 	}
-	window := w.attachment.Load()
-	if window == nil || uint64(now.Nano()) >= window.until {
+	// Local probes can block on a concurrent reconciliation. Allow a renewal
+	// of the same interval but never return a withdrawn or superseded one.
+	active := w.attachment.Load()
+	if active == nil || active.since != window.since || active.datapath != window.datapath || !active.current() {
 		return 0
 	}
 	return window.since
+}
+
+func (window *attachmentWindow) current() bool {
+	var now unix.Timespec
+	return unix.ClockGettime(unix.CLOCK_BOOTTIME, &now) == nil && uint64(now.Nano()) < window.until
 }
 
 func (w *Watcher) reconcile(ctx context.Context) error {
@@ -190,6 +208,9 @@ func (w *Watcher) reconcile(ctx context.Context) error {
 			w.recordDecisions(nil)
 		}
 		withdrawErr = errors.Join(withdrawErr, guardErr, w.replaceDNS(nil))
+		if w.heartbeat != nil {
+			withdrawErr = errors.Join(withdrawErr, w.heartbeat.Withdraw(closeCtx))
+		}
 		w.fenced = withdrawErr == nil
 		if withdrawErr != nil {
 			return errors.Join(err, fmt.Errorf("withdraw worker policy: %w", withdrawErr))
@@ -201,6 +222,16 @@ func (w *Watcher) reconcile(ctx context.Context) error {
 }
 
 func (w *Watcher) refresh(ctx context.Context) error {
+	epoch := w.datapath()
+	if epoch.routing == 0 || epoch.endpoints == 0 {
+		return errors.New("worker routing or endpoint state unavailable")
+	}
+	// Even a loss repaired between two polls requires withdrawal and a
+	// complete publication. A normal lease renewal cannot bridge it.
+	previous := w.attachment.Load()
+	if previous != nil && previous.datapath != epoch {
+		return errors.New("worker datapath replaced since policy publication")
+	}
 	readCtx, cancel := context.WithTimeout(ctx, refreshTimeout)
 	defer cancel()
 	began := time.Now()
@@ -220,6 +251,9 @@ func (w *Watcher) refresh(ctx context.Context) error {
 			return fmt.Errorf("prepare worker policy heartbeat: %w", err)
 		}
 	}
+	if w.datapath() != epoch {
+		return errors.New("worker datapath changed during policy read")
+	}
 	w.fenced = false
 	if err := w.apply(readCtx, input); err != nil {
 		return err
@@ -233,6 +267,9 @@ func (w *Watcher) refresh(ctx context.Context) error {
 	if err := readCtx.Err(); err != nil {
 		return err
 	}
+	if w.datapath() != epoch {
+		return errors.New("worker datapath changed during policy publication")
+	}
 	if w.heartbeat != nil {
 		if err := w.heartbeat.Renew(readCtx, began); err != nil {
 			return fmt.Errorf("publish worker policy heartbeat: %w", err)
@@ -241,11 +278,16 @@ func (w *Watcher) refresh(ctx context.Context) error {
 	if err := readCtx.Err(); err != nil {
 		return err
 	}
-	since := w.AttachmentEpoch()
-	if since == 0 {
-		since = uint64(started.Nano())
+	if w.datapath() != epoch {
+		return errors.New("worker datapath changed during heartbeat")
 	}
-	w.attachment.Store(&attachmentWindow{since: since, until: uint64(started.Nano()) + uint64(policyhealth.Duration)})
+	since := uint64(started.Nano())
+	// The datapath was checked just above and matched previous at entry.
+	// Only the deadline still needs checking to preserve continuity.
+	if previous != nil && previous.current() {
+		since = previous.since
+	}
+	w.attachment.Store(&attachmentWindow{since: since, until: uint64(started.Nano()) + uint64(policyhealth.Duration), datapath: epoch})
 	return nil
 }
 

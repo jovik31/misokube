@@ -74,6 +74,13 @@ func TestLeaseLifecycle(t *testing.T) {
 		t.Fatalf("normal refresh cleared heartbeat: %v", err)
 	}
 	publish(now.Add(time.Second))
+	if err := publisher.Withdraw(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	withdrawn, err := leases.Get(t.Context(), Name(node.UID), metav1.GetOptions{})
+	if err != nil || Fresh(withdrawn, node, now) || withdrawn.Spec.RenewTime != nil {
+		t.Fatalf("withdrawal left heartbeat fresh: %+v %v", withdrawn, err)
+	}
 	publisher = NewPublisher(leases, node)
 	lease = publish(now.Add(2 * time.Second))
 	lease.OwnerReferences[0].UID = "foreign"

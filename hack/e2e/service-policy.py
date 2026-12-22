@@ -155,7 +155,7 @@ def main():
                         help="two existing tenants assigned to the same test workers")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--reply-revocation", action="store_true",
-                       help="hold TCP and UDP replies across withdrawal of a test namespace grant")
+                       help="test binding immutability and held replies across Service grant withdrawal")
     modes.add_argument("--vip-reuse", action="store_true",
                        help="check old and new flows when test Services reuse a ClusterIP")
     parser.add_argument("--cilium-baseline", action="store_true",
@@ -175,7 +175,7 @@ def main():
     if tenant_a == tenant_b:
         parser.error("--tenants requires two distinct tenants")
     run_id = uuid.uuid4().hex[:10]
-    prefix = args.namespace_prefix + ("-revocation" if args.reply_revocation else "")
+    prefix = args.namespace_prefix + ("-binding" if args.reply_revocation else "")
     if args.vip_reuse:
         prefix = f"{prefix}-reuse-{run_id[:6]}"
     elif args.reply_revocation:
@@ -243,8 +243,9 @@ def main():
             raise RuntimeError(f"{backend} {protocol} {address}:{port} did not become {state}")
 
         probe(vip, 8080, True, time.monotonic() + 10)
-        for revoke in (False, True):
-            phase = "withdrawn" if revoke else "active"
+        for phase in ("active", "binding-preserved", "withdrawn"):
+            revoke = phase == "withdrawn"
+            extra_slice = f"{backend}-withdraw-{run_id}"
             token = f"hold:{run_id}-{backend}-{protocol}-{phase}"
             # Release well before the 20-second receive timeout and the kind UDP conntrack timeout.
             release_deadline = time.monotonic() + 15
@@ -254,8 +255,34 @@ def main():
             ) as client:
                 try:
                     wait_for_log(f"held {token}", time.monotonic() + 5)
+                    if phase == "binding-preserved":
+                        # The trusted Namespace binding is immutable. A workload
+                        # or operator action must not withdraw or reassign it
+                        # while this live namespace has tenant-owned traffic.
+                        try:
+                            kube("label", "namespace", same, f"{TENANT_LABEL}-", timeout=4)
+                        except RuntimeError as error:
+                            if "misokube-vcluster-namespace" not in str(error) or "denied request" not in str(error):
+                                raise
+                        else:
+                            raise RuntimeError("the host API allowed changing an enrolled tenant Namespace binding")
+                        current = get("namespace", same)["metadata"].get("labels", {}).get(TENANT_LABEL)
+                        if current != tenant_a:
+                            raise RuntimeError(f"tenant Namespace binding changed unexpectedly: {current!r}")
+                        probe(vip, 8080, True, release_deadline)
+                        print(f"{backend} {protocol} Namespace tenant binding remained immutable", flush=True)
                     if revoke:
-                        kube("label", "namespace", same, f"{TENANT_LABEL}-", timeout=4)
+                        # The original ready endpoint stays in kube-proxy. An
+                        # additional untrusted slice withdraws only the grant.
+                        extra = {
+                            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+                            "metadata": {"namespace": apps, "name": extra_slice, "labels": {
+                                "kubernetes.io/service-name": backend,
+                                "endpointslice.kubernetes.io/managed-by": "lab.misokube.com",
+                            }},
+                            "addressType": "IPv4", "endpoints": [],
+                        }
+                        kube("create", "-f", "-", input=json.dumps(extra), timeout=4)
                         probe(vip, 8080, False, release_deadline)
                         print(f"{backend} fresh {protocol} Service request denied after grant withdrawal", flush=True)
                     if time.monotonic() >= release_deadline or client.poll() is not None:
@@ -276,7 +303,7 @@ def main():
                     if client.poll() is None:
                         client.kill()
                     if revoke:
-                        kube("label", "namespace", same, f"{TENANT_LABEL}={tenant_a}", "--overwrite", timeout=4)
+                        kube("-n", apps, "delete", "endpointslice", extra_slice, "--ignore-not-found", timeout=5)
         probe(vip, 8080, True, time.monotonic() + 10)
 
     def check_vip_reuse(backend):
@@ -408,7 +435,8 @@ def main():
         for backend, node in zip(BACKENDS, workers):
             pods.append((backend, namespace, tenant, node, program))
     for name, tenant in namespaces:
-        labels = {TENANT_LABEL: tenant}
+        labels = {"misokube.com/managed": "true", TENANT_LABEL: tenant,
+                  "pod-security.kubernetes.io/enforce": "baseline"}
         if args.reply_revocation or args.vip_reuse:
             labels[E2E_RUN_LABEL] = run_id
         fixtures.append({"apiVersion": "v1", "kind": "Namespace",
@@ -417,7 +445,7 @@ def main():
         fixtures.append({
             "apiVersion": "v1", "kind": "Pod",
             "metadata": {"namespace": namespace, "name": name,
-                         "labels": {"app": name, TENANT_LABEL: tenant}},
+                         "labels": {"app": name}},
             "spec": {"nodeSelector": {"kubernetes.io/hostname": node}, "containers": [{
                 "name": "probe", "image": "python:3.12-alpine", "command": ["python", "-u", "-c", program],
             }]},
@@ -428,7 +456,7 @@ def main():
             fixtures.append({
                 "apiVersion": "v1", "kind": "Pod",
                 "metadata": {"namespace": namespace, "name": f"dns-client-{index}",
-                             "labels": {TENANT_LABEL: tenant}},
+                             "labels": {}},
                 "spec": {"nodeSelector": {"kubernetes.io/hostname": node}, "containers": [{
                     "name": "dnsutils", "image": "registry.k8s.io/e2e-test-images/agnhost:2.39",
                 }]},

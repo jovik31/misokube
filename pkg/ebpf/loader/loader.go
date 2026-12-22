@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"sync"
 
 	"github.com/cilium/ebpf"
@@ -52,8 +53,10 @@ type TCFirewall struct {
 type NodeRouter struct {
 	objs      nodeRouterObjects
 	peerVTEPs *ebpf.Map
+	peerWork  peerWorkspace
 
 	ingressFilter *netlink.BpfFilter
+	ingressID     ebpf.ProgramID
 
 	iface string
 
@@ -228,46 +231,64 @@ func openOrCreateSharedTcPodIDsMap() (*ebpf.Map, error) {
 	return m, nil
 }
 
-func openOrCreateSharedTcVXLANIfIndexMap() (*ebpf.Map, error) {
-	if err := ensureBPFFSMounted(BPFFSRoot); err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(tcPinRoot, 0755); err != nil {
-		return nil, fmt.Errorf("create TC pin directory %s: %w", tcPinRoot, err)
-	}
+// Pod TC programs retain a reference to their original redirect map even if
+// the pin is removed. Only startup recovery reloads all surviving programs,
+// so Pod attachment, tunnel repair and probes must agree on one kernel ID
+// for the lifetime of the daemon.
+var vxlanRedirect = vxlanMapPin{path: tcVXLANIfIndexMapPath}
 
-	m, err := ebpf.LoadPinnedMap(tcVXLANIfIndexMapPath, nil)
-	if err == nil {
-		if err := tcVXLANIfIndexMapSpec().Compatible(m); err != nil {
-			m.Close()
-			return nil, fmt.Errorf("pinned tc_vxlan_ifindex map %s is incompatible: %w", tcVXLANIfIndexMapPath, err)
+type vxlanMapPin struct {
+	mu   sync.Mutex
+	path string
+	id   ebpf.MapID
+}
+
+func (p *vxlanMapPin) open(bootstrap bool) (*ebpf.Map, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.id == 0 {
+		if !bootstrap {
+			return nil, errors.New("tc_vxlan_ifindex has not been initialized")
 		}
-		return m, nil
+		if err := ensureBPFFSMounted(BPFFSRoot); err != nil {
+			return nil, err
+		}
+		if err := os.MkdirAll(filepath.Dir(p.path), 0755); err != nil {
+			return nil, fmt.Errorf("create pin directory for %s: %w", p.path, err)
+		}
 	}
-	if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, unix.ENOENT) {
-		return nil, fmt.Errorf("open pinned tc_vxlan_ifindex map %s: %w", tcVXLANIfIndexMapPath, err)
+	m, err := ebpf.LoadPinnedMap(p.path, nil)
+	if p.id == 0 && errors.Is(err, os.ErrNotExist) {
+		m, err = ebpf.NewMap(tcVXLANIfIndexMapSpec())
+		if err != nil {
+			return nil, fmt.Errorf("create tc_vxlan_ifindex: %w", err)
+		}
+		if err = m.Pin(p.path); err != nil {
+			m.Close()
+			if !errors.Is(err, os.ErrExist) {
+				return nil, fmt.Errorf("pin tc_vxlan_ifindex: %w", err)
+			}
+			m, err = ebpf.LoadPinnedMap(p.path, nil)
+		}
 	}
-
-	m, err = ebpf.NewMap(tcVXLANIfIndexMapSpec())
 	if err != nil {
-		return nil, fmt.Errorf("create shared tc_vxlan_ifindex map: %w", err)
-	}
-	if err := m.Pin(tcVXLANIfIndexMapPath); err == nil {
-		return m, nil
-	} else if !errors.Is(err, os.ErrExist) && !errors.Is(err, unix.EEXIST) {
-		m.Close()
-		return nil, fmt.Errorf("pin shared tc_vxlan_ifindex map %s: %w", tcVXLANIfIndexMapPath, err)
-	}
-
-	m.Close()
-	m, err = ebpf.LoadPinnedMap(tcVXLANIfIndexMapPath, nil)
-	if err != nil {
-		return nil, fmt.Errorf("reopen shared tc_vxlan_ifindex map %s: %w", tcVXLANIfIndexMapPath, err)
+		return nil, fmt.Errorf("open tc_vxlan_ifindex (expected map ID %d): %w", p.id, err)
 	}
 	if err := tcVXLANIfIndexMapSpec().Compatible(m); err != nil {
 		m.Close()
-		return nil, fmt.Errorf("reopened tc_vxlan_ifindex map %s is incompatible: %w", tcVXLANIfIndexMapPath, err)
+		return nil, fmt.Errorf("incompatible tc_vxlan_ifindex: %w", err)
 	}
+	info, err := m.Info()
+	if err != nil {
+		m.Close()
+		return nil, fmt.Errorf("read tc_vxlan_ifindex info: %w", err)
+	}
+	id, ok := info.ID()
+	if !ok || id == 0 || (p.id != 0 && id != p.id) {
+		m.Close()
+		return nil, fmt.Errorf("tc_vxlan_ifindex identity lost (expected %d, got %d), restart daemon to reload Pod TC", p.id, id)
+	}
+	p.id = id
 	return m, nil
 }
 
@@ -278,7 +299,7 @@ func WriteVXLANIfIndex(ifIndex int) error {
 		return fmt.Errorf("invalid VXLAN ifindex %d", ifIndex)
 	}
 
-	m, err := openOrCreateSharedTcVXLANIfIndexMap()
+	m, err := vxlanRedirect.open(true)
 	if err != nil {
 		return err
 	}
@@ -288,6 +309,23 @@ func WriteVXLANIfIndex(ifIndex int) error {
 	value := uint32(ifIndex)
 	if err := m.Update(key, value, ebpf.UpdateAny); err != nil {
 		return fmt.Errorf("update tc_vxlan_ifindex to %d: %w", ifIndex, err)
+	}
+	return nil
+}
+
+// CheckVXLANIfIndex reads the live redirect target without recreating a lost pin.
+func CheckVXLANIfIndex(ifIndex int) error {
+	m, err := vxlanRedirect.open(false)
+	if err != nil {
+		return err
+	}
+	defer m.Close()
+	var got uint32
+	if err := m.Lookup(uint32(0), &got); err != nil {
+		return fmt.Errorf("read VXLAN ifindex: %w", err)
+	}
+	if int(got) != ifIndex || got == 0 {
+		return fmt.Errorf("VXLAN ifindex is %d, want %d", got, ifIndex)
 	}
 	return nil
 }
@@ -427,7 +465,7 @@ func newTCFirewall(ifaceName, tenant string, serviceReplies bool) (*TCFirewall, 
 	}
 	defer sharedPodIDs.Close()
 
-	sharedVXLANIfIndex, err := openOrCreateSharedTcVXLANIfIndexMap()
+	sharedVXLANIfIndex, err := vxlanRedirect.open(true)
 	if err != nil {
 		return nil, err
 	}
@@ -576,6 +614,19 @@ func newNodeRouter(ifaceName string, serviceReplies bool) (*NodeRouter, error) {
 		return nil, fmt.Errorf("load node router objects: %w", err)
 	}
 
+	// This open program's kernel ID is immutable. Keep the expected ID
+	// and query the live TC filter on every attachment check.
+	info, err := objs.TcNodeIngress.Info()
+	if err != nil {
+		objs.Close()
+		return nil, fmt.Errorf("read node program info: %w", err)
+	}
+	ingressID, ok := info.ID()
+	if !ok || ingressID == 0 {
+		objs.Close()
+		return nil, errors.New("kernel did not expose node program ID")
+	}
+
 	if err := verifySameKernelMap(
 		sharedPodIDs,
 		objs.TcPodIDs,
@@ -617,6 +668,7 @@ func newNodeRouter(ifaceName string, serviceReplies bool) (*NodeRouter, error) {
 		objs:          objs,
 		peerVTEPs:     peerVTEPs,
 		ingressFilter: ingressFilter,
+		ingressID:     ingressID,
 		iface:         ifaceName,
 	}, nil
 }
@@ -950,28 +1002,66 @@ func (fw *TCFirewall) Close() error {
 	return fw.closeErr
 }
 
+// CheckAttachment requires the kernel program behind this handle at the
+// expected ingress hook. Filter name and position can survive replacement.
+func (fw *NodeRouter) CheckAttachment(ifIndex int) error {
+	want := fw.ingressFilter
+	if want.LinkIndex != ifIndex {
+		return fmt.Errorf("node program loaded on %d, want %d", want.LinkIndex, ifIndex)
+	}
+	id := fw.ingressID
+	if id == 0 || fw.objs.TcNodeIngress.FD() < 0 {
+		return errors.New("node program handle unavailable")
+	}
+	link, err := netlink.LinkByName(fw.iface)
+	if err != nil {
+		return err
+	}
+	if link.Attrs().Index != ifIndex {
+		return fmt.Errorf("interface %s changed ifindex", fw.iface)
+	}
+	filters, err := netlink.FilterList(link, netlink.HANDLE_MIN_INGRESS)
+	if err != nil {
+		return fmt.Errorf("list node ingress filters: %w", err)
+	}
+	for _, filter := range filters {
+		got, ok := filter.(*netlink.BpfFilter)
+		if ok && got.Id == int(id) && got.DirectAction && got.LinkIndex == ifIndex &&
+			got.Parent == want.Parent && got.Handle == want.Handle && got.Priority == want.Priority &&
+			got.Protocol == want.Protocol && got.Name == want.Name {
+			return nil
+		}
+	}
+	return fmt.Errorf("node ingress program ID %d missing on %s (ifindex %d)", id, fw.iface, ifIndex)
+}
+
+// Release drops stale handles without touching a filter slot that might
+// already belong to a replacement program or a different interface.
+func (fw *NodeRouter) Release() error { return fw.close(false) }
+
 // Close detaches the node-router ingress filter owned by this object and
 // releases its BPF resources. The interface's clsact qdisc is intentionally
 // preserved.
 func (fw *NodeRouter) Close() error {
+	return fw.close(true)
+}
+
+func (fw *NodeRouter) close(detach bool) error {
 	if fw == nil {
 		return nil
 	}
 
 	fw.closeOnce.Do(func() {
-		var closePeers error
+		var closePeers, detachErr error
+		if detach {
+			detachErr = deleteTCFilter(fw.ingressFilter, netlink.FilterDel)
+		}
 		if fw.peerVTEPs != nil {
 			closePeers = fw.peerVTEPs.Close()
 		}
 		fw.closeErr = errors.Join(
 			wrapTCleanupError("close peer VTEPs map", closePeers),
-			wrapTCleanupError(
-				"delete node ingress filter",
-				deleteTCFilter(
-					fw.ingressFilter,
-					netlink.FilterDel,
-				),
-			),
+			wrapTCleanupError("delete node ingress filter", detachErr),
 			wrapTCleanupError(
 				"close node router objects",
 				fw.objs.Close(),

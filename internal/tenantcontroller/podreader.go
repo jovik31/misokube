@@ -49,7 +49,9 @@ func (r *kubePodReader) ActiveTenantPodNodes(ctx context.Context, tenant string)
 		}
 		owner, err := tenantmeta.TenantForPod(pod, byName[pod.Namespace])
 		if err != nil {
-			return nil, err
+			// Pods from an unenrolled or malformed Namespace are not trusted as
+			// tenant workloads and must not affect scheduler decisions.
+			continue
 		}
 		if owner != tenant {
 			continue

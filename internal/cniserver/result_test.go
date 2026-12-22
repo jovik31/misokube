@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"testing"
 
+	types040 "github.com/containernetworking/cni/pkg/types/040"
 	types100 "github.com/containernetworking/cni/pkg/types/100"
 
 	"github/misokube/internal/podnetwork"
@@ -87,6 +88,18 @@ func TestEncodeAddResultUsesDefaultVersion(t *testing.T) {
 	}
 	if result.CNIVersion != "1.1.0" {
 		t.Fatalf("got CNI version %q, want 1.1.0", result.CNIVersion)
+	}
+}
+
+func TestEncodeAddResultForInstalledConfig(t *testing.T) {
+	data, err := encodeAddResult("1.1.0", "0.4.0", &wire.Request{IfName: "eth0", NetNS: "/test"},
+		podnetwork.Result{IP: netip.MustParseAddr("10.244.0.10"), HostVethName: "veth"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result types040.Result
+	if err := json.Unmarshal(data, &result); err != nil || result.CNIVersion != "0.4.0" || len(result.IPs) != 1 || result.IPs[0].Version != "4" {
+		t.Fatalf("invalid 0.4.0 result %s: %v", data, err)
 	}
 }
 

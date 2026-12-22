@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	misokubev1 "github/misokube/pkg/api/misokube.com/v1"
+	"github/misokube/pkg/tenantmeta"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -25,6 +26,13 @@ func (ws *WebhookServer) validateTenant(
 			"decode Tenant: %w",
 			err,
 		)
+	}
+
+	if removesOnlyFinalizers(admissionRequest) {
+		return createAdmissionResponse(true, tenantIsValid), nil
+	}
+	if _, err := tenantmeta.NodeTenantLabel(tenant.Name); err != nil {
+		return createAdmissionResponse(false, err.Error()), nil
 	}
 
 	nodes, err := ws.kubernetesClientset.

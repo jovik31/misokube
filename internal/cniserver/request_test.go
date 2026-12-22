@@ -14,20 +14,18 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 
+	"github/misokube/internal/nodeipam"
 	"github/misokube/internal/podnetwork"
 	"github/misokube/pkg/tenantmeta"
 	"github/misokube/pkg/wire"
 )
 
-func TestHandleAddUsesPodMetadata(t *testing.T) {
-	pods := testPods(&corev1.Pod{
+func TestHandleAddUsesNamespaceBinding(t *testing.T) {
+	pods := testPods("tenant-a", &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: "default",
+			Namespace: "tenant-a-ns",
 			Name:      "pod-a",
 			UID:       "pod-uid-a",
-			Labels: map[string]string{
-				tenantmeta.PodTenantLabel: "tenant-a",
-			},
 		},
 	})
 
@@ -49,7 +47,7 @@ func TestHandleAddUsesPodMetadata(t *testing.T) {
 			ContainerID:  "container-a",
 			NetNS:        "/var/run/netns/pod-a",
 			IfName:       "eth0",
-			PodNamespace: "default",
+			PodNamespace: "tenant-a-ns",
 			PodName:      "pod-a",
 			PodUID:       "pod-uid-a",
 		},
@@ -91,7 +89,6 @@ func TestHandleAddRequiresRegisteredNamespaceOwner(t *testing.T) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "workloads", Name: "client", UID: "client-uid",
-			Labels: map[string]string{tenantmeta.PodTenantLabel: "red"},
 		},
 		Spec: corev1.PodSpec{NodeName: "node-a"},
 	}
@@ -104,20 +101,22 @@ func TestHandleAddRequiresRegisteredNamespaceOwner(t *testing.T) {
 		name        string
 		assignment  []string
 		binding     string
+		unmanaged   bool
 		terminating bool
 		allow       bool
 	}{
 		{name: "both tenants assigned", assignment: []string{"blue", "red"}, binding: "blue", allow: true},
-		{name: "only claimed tenant assigned", assignment: []string{"red"}, binding: "blue"},
+		{name: "only another tenant assigned", assignment: []string{"red"}, binding: "blue"},
 		{name: "registration disagrees", assignment: []string{"blue", "red"}, binding: "red"},
+		{name: "missing managed marker", assignment: []string{"blue"}, binding: "blue", unmanaged: true},
 		{name: "namespace terminating", assignment: []string{"blue", "red"}, binding: "blue", terminating: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-				Name:        pod.Namespace,
-				Labels:      map[string]string{tenantmeta.NamespaceTenantLabel: tc.binding},
-				Annotations: map[string]string{tenantmeta.VClusterAnnotation: "blue"},
-			}}
+			ns := boundNamespace(pod.Namespace, tc.binding)
+			ns.Annotations = map[string]string{tenantmeta.VClusterAnnotation: "blue"}
+			if tc.unmanaged {
+				delete(ns.Labels, tenantmeta.NamespaceManagedLabel)
+			}
 			if tc.terminating {
 				ns.Status.Phase = corev1.NamespaceTerminating
 			}
@@ -144,7 +143,7 @@ func TestHandleAddRequiresRegisteredNamespaceOwner(t *testing.T) {
 
 func TestFenceDuringAttachment(t *testing.T) {
 	req := &wire.Request{Cmd: wire.CmdADD, CNIVersion: "1.1.0", ContainerID: "box", NetNS: "/var/run/netns/box",
-		IfName: "eth0", PodNamespace: "default", PodName: "client", PodUID: "uid"}
+		IfName: "eth0", PodNamespace: "workloads", PodName: "client", PodUID: "uid"}
 	for _, tc := range []struct {
 		name   string
 		failAt int
@@ -161,9 +160,10 @@ func TestFenceDuringAttachment(t *testing.T) {
 		{"Pod deleting", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: req.PodNamespace, Name: req.PodName,
-				UID: "uid", Labels: map[string]string{tenantmeta.PodTenantLabel: "blue"}},
-				Spec: corev1.PodSpec{NodeName: "node-a"}}
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Namespace: req.PodNamespace, Name: req.PodName, UID: "uid"},
+				Spec:       corev1.PodSpec{NodeName: "node-a"},
+			}
 			node := nodeWithTenants(t, "node-a", "blue")
 			authority := testAuthority(node)
 			switch tc.name {
@@ -179,7 +179,7 @@ func TestFenceDuringAttachment(t *testing.T) {
 				now := metav1.Now()
 				pod.DeletionTimestamp = &now
 			}
-			client := fake.NewClientset(pod, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: req.PodNamespace}}, node)
+			client := fake.NewClientset(pod, boundNamespace(req.PodNamespace, "blue"), node)
 			if tc.name == "Namespace read failed" {
 				client.PrependReactor("get", "namespaces", func(clienttesting.Action) (bool, runtime.Object, error) {
 					return true, nil, errors.New("API unavailable")
@@ -234,14 +234,11 @@ func TestDeleteDoesNotRequirePolicyOrAPI(t *testing.T) {
 }
 
 func TestHandleAddRejectsPodUIDMismatch(t *testing.T) {
-	pods := testPods(&corev1.Pod{
+	pods := testPods(tenantmeta.DefaultTenant, &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "default",
 			Name:      "pod-a",
 			UID:       "current-uid",
-			Labels: map[string]string{
-				tenantmeta.PodTenantLabel: "tenant-a",
-			},
 		},
 	})
 
@@ -273,10 +270,31 @@ func TestHandleAddRejectsPodUIDMismatch(t *testing.T) {
 	}
 }
 
+func TestHandleAddRejectsPodSuppliedTenantLabel(t *testing.T) {
+	pods := testPods(tenantmeta.DefaultTenant, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "pod-a",
+			UID:       "pod-uid-a",
+			Labels:    map[string]string{tenantmeta.PodTenantLabel: "tenant-a"},
+		},
+	})
+	podNetwork := &fakePodNetwork{}
+	server := newTestServer(t, pods, podNetwork)
+	response := server.handleRequest(context.Background(), &wire.Request{
+		Cmd: wire.CmdADD, CNIVersion: "1.1.0", ContainerID: "container-a",
+		NetNS: "/var/run/netns/pod-a", IfName: "eth0", PodNamespace: "default",
+		PodName: "pod-a", PodUID: "pod-uid-a",
+	})
+	if response.OK || podNetwork.addCalls != 0 {
+		t.Fatalf("Pod-supplied tenant identity was accepted: response=%+v calls=%d", response, podNetwork.addCalls)
+	}
+}
+
 func TestHandleAddUsesDefaultTenantForUnlabeledPod(
 	t *testing.T,
 ) {
-	pods := testPods(&corev1.Pod{
+	pods := testPods(tenantmeta.DefaultTenant, &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "default",
 			Name:      "pod-a",
@@ -331,14 +349,11 @@ func TestHandleAddUsesDefaultTenantForUnlabeledPod(
 func TestHandleAddUsesDefaultTenantForKubeSystemPod(
 	t *testing.T,
 ) {
-	pods := testPods(&corev1.Pod{
+	pods := testPods(tenantmeta.DefaultTenant, &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "kube-system",
 			Name:      "coredns-a",
 			UID:       "coredns-uid-a",
-			Labels: map[string]string{
-				tenantmeta.PodTenantLabel: "tenant-a",
-			},
 		},
 	})
 
@@ -389,14 +404,11 @@ func TestHandleAddUsesDefaultTenantForKubeSystemPod(
 func TestHandleAddRejectsTenantNotAssignedToLocalNode(
 	t *testing.T,
 ) {
-	pods := testPods(&corev1.Pod{
+	pods := testPods("tenant-b", &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: "default",
+			Namespace: "tenant-b-ns",
 			Name:      "pod-a",
 			UID:       "pod-uid-a",
-			Labels: map[string]string{
-				tenantmeta.PodTenantLabel: "tenant-b",
-			},
 		},
 	})
 
@@ -412,7 +424,7 @@ func TestHandleAddRejectsTenantNotAssignedToLocalNode(
 			ContainerID:  "container-a",
 			NetNS:        "/var/run/netns/pod-a",
 			IfName:       "eth0",
-			PodNamespace: "default",
+			PodNamespace: "tenant-b-ns",
 			PodName:      "pod-a",
 			PodUID:       "pod-uid-a",
 		},
@@ -537,9 +549,18 @@ func newTestServer(t *testing.T, pods []runtime.Object, network podNetwork) *Ser
 	return server
 }
 
-func testPods(pod *corev1.Pod) []runtime.Object {
+func boundNamespace(name, tenant string) *corev1.Namespace {
+	labels := map[string]string{}
+	if tenant != tenantmeta.DefaultTenant {
+		labels[tenantmeta.NamespaceManagedLabel] = "true"
+		labels[tenantmeta.NamespaceTenantLabel] = tenant
+	}
+	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}}
+}
+
+func testPods(tenant string, pod *corev1.Pod) []runtime.Object {
 	pod.Spec.NodeName = "node-a"
-	return []runtime.Object{pod, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: pod.Namespace}}}
+	return []runtime.Object{pod, boundNamespace(pod.Namespace, tenant)}
 }
 
 func testAuthority(node *corev1.Node, objects ...runtime.Object) Authority {
@@ -579,6 +600,9 @@ func nodeWithTenants(
 }
 
 type fakePodNetwork struct {
+	allocations []nodeipam.Allocation
+	retire      func(nodeipam.Allocation, bool) error
+
 	addReq    podnetwork.Request
 	addResult podnetwork.Result
 	addErr    error
@@ -591,6 +615,14 @@ type fakePodNetwork struct {
 	checkReq   podnetwork.Request
 	checkErr   error
 	checkCalls int
+}
+
+func (f *fakePodNetwork) Allocations() []nodeipam.Allocation {
+	return f.allocations
+}
+
+func (f *fakePodNetwork) RetireOrphan(_ context.Context, a nodeipam.Allocation, sandboxGone bool) error {
+	return f.retire(a, sandboxGone)
 }
 
 func (f *fakePodNetwork) AddPod(

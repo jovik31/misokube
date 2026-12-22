@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"time"
 
 	"github/misokube/pkg/store"
 )
@@ -17,12 +18,13 @@ const (
 var allocationPrefix = []byte{allocationKeyPrefix}
 
 type allocationRecord struct {
-	Version     int    `json:"version"`
-	ContainerID string `json:"container_id"`
-	IfName      string `json:"if_name"`
-	PodUID      string `json:"pod_uid"`
-	TenantID    string `json:"tenant_id"`
-	Retired     bool   `json:"retired,omitempty"`
+	AllocatedAt time.Time `json:"allocated_at,omitzero"`
+	Version     int       `json:"version"`
+	ContainerID string    `json:"container_id"`
+	IfName      string    `json:"if_name"`
+	PodUID      string    `json:"pod_uid"`
+	TenantID    string    `json:"tenant_id"`
+	Retired     bool      `json:"retired,omitempty"`
 }
 
 type repository struct {
@@ -128,6 +130,7 @@ func encodeAllocation(allocation Allocation) ([]byte, error) {
 	}
 
 	record := allocationRecord{
+		AllocatedAt: allocation.AllocatedAt,
 		Version:     allocationRecordVersion,
 		ContainerID: allocation.Owner.ContainerID,
 		IfName:      allocation.Owner.IfName,
@@ -158,7 +161,8 @@ func decodeAllocation(addr netip.Addr, value []byte) (Allocation, error) {
 	}
 
 	allocation := Allocation{
-		IP: addr.Unmap(),
+		AllocatedAt: record.AllocatedAt,
+		IP:          addr.Unmap(),
 		Owner: Owner{
 			ContainerID: record.ContainerID,
 			IfName:      record.IfName,

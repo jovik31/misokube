@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 
+	misokubev1 "github/misokube/pkg/api/misokube.com/v1"
 	"github/misokube/pkg/tenantmeta"
 
 	corev1 "k8s.io/api/core/v1"
@@ -22,14 +24,9 @@ type assignmentResult struct {
 
 func (c *Controller) reconcileAssignments(
 	ctx context.Context,
-	tenant string,
-	zones int,
+	tenant *misokubev1.Tenant,
+	labelKey string,
 ) (assignmentResult, error) {
-	labelKey, err := tenantmeta.NodeTenantLabel(tenant)
-	if err != nil {
-		return assignmentResult{}, err
-	}
-
 	nodes, err := c.nodeLister.List(labels.Everything())
 	if err != nil {
 		return assignmentResult{}, fmt.Errorf(
@@ -38,15 +35,15 @@ func (c *Controller) reconcileAssignments(
 		)
 	}
 
-	assigned := assignedNodes(nodes, tenant)
-	desired := max(zones, 0)
+	assigned := assignedNodes(nodes, tenant.Name)
+	desired := max(tenant.Spec.Zones, 0)
 
 	if len(assigned) < desired {
 		need := desired - len(assigned)
 
 		candidates := scaleUpCandidates(
 			nodes,
-			tenant,
+			tenant.Name,
 		)
 
 		candidates, err = c.rankScaleUpCandidates(
@@ -62,19 +59,14 @@ func (c *Controller) reconcileAssignments(
 		}
 
 		for _, node := range candidates[:need] {
-			if err := c.patchNodeTenantLabel(
-				ctx,
-				node.Name,
-				labelKey,
-				true,
-			); err != nil {
+			if err := c.patchNodeTenantLabel(ctx, tenant, node, labelKey, true); err != nil {
 				return assignmentResult{}, err
 			}
 
 			c.logger.Info(
 				"assigned tenant to node",
 				"tenant",
-				tenant,
+				tenant.Name,
 				"node",
 				node.Name,
 			)
@@ -90,7 +82,7 @@ func (c *Controller) reconcileAssignments(
 		activePodNodes, err :=
 			c.pods.ActiveTenantPodNodes(
 				ctx,
-				tenant,
+				tenant.Name,
 			)
 		if err != nil {
 			return assignmentResult{}, err
@@ -114,19 +106,14 @@ func (c *Controller) reconcileAssignments(
 		)
 
 		for _, node := range removable[:removeCount] {
-			if err := c.patchNodeTenantLabel(
-				ctx,
-				node.Name,
-				labelKey,
-				false,
-			); err != nil {
+			if err := c.patchNodeTenantLabel(ctx, tenant, node, labelKey, false); err != nil {
 				return assignmentResult{}, err
 			}
 
 			c.logger.Info(
 				"removed tenant from node",
 				"tenant",
-				tenant,
+				tenant.Name,
 				"node",
 				node.Name,
 			)
@@ -310,49 +297,49 @@ func scaleDownCandidates(
 
 func (c *Controller) patchNodeTenantLabel(
 	ctx context.Context,
-	nodeName string,
+	tenant *misokubev1.Tenant,
+	node *corev1.Node,
 	labelKey string,
 	present bool,
 ) error {
-	var value any = "true"
-
-	if !present {
-		value = nil
-	}
-
-	payload := map[string]any{
-		"metadata": map[string]any{
-			"labels": map[string]any{
-				labelKey: value,
-			},
-		},
-	}
-
-	data, err := json.Marshal(payload)
+	nodes := c.kube.CoreV1().Nodes()
+	current, err := nodes.Get(ctx, node.Name, metav1.GetOptions{})
 	if err != nil {
-		return fmt.Errorf(
-			"marshal node label patch: %w",
-			err,
-		)
+		return fmt.Errorf("get node %s: %w", node.Name, err)
+	}
+	if nodeAssignmentStateChanged(node, current) {
+		return fmt.Errorf("node %s changed during tenant assignment", node.Name)
 	}
 
-	if _, err := c.kube.
-		CoreV1().
-		Nodes().
-		Patch(
-			ctx,
-			nodeName,
-			types.MergePatchType,
-			data,
-			metav1.PatchOptions{},
-		); err != nil {
-		return fmt.Errorf(
-			"patch tenant label on node %s: %w",
-			nodeName,
-			err,
-		)
+	// A Node patch cannot atomically test a second resource. Check the
+	// Tenant closest to the write, including during deletion cleanup.
+	live, err := c.misokube.MIsoKubeV1().Tenants().Get(ctx, tenant.Name, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("get tenant %s before Node patch: %w", tenant.Name, err)
+	}
+	if live.UID != tenant.UID || live.Generation != tenant.Generation ||
+		!slices.Contains(live.Finalizers, tenantFinalizer) ||
+		(live.DeletionTimestamp == nil) != (tenant.DeletionTimestamp == nil) ||
+		(present && live.DeletionTimestamp != nil) {
+		return fmt.Errorf("tenant %s changed during Node assignment", tenant.Name)
 	}
 
+	var value any
+	if present {
+		value = "true"
+	}
+	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
+		"uid": current.UID, "resourceVersion": current.ResourceVersion,
+		"labels": map[string]any{labelKey: value},
+	}})
+	if err != nil {
+		return fmt.Errorf("marshal node label patch: %w", err)
+	}
+	// On conflict requeue the whole decision. A new Node snapshot could
+	// change ranking, eligibility or the safety of a scale-down.
+	if _, err := nodes.Patch(ctx, node.Name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		return fmt.Errorf("patch tenant label on node %s: %w", node.Name, err)
+	}
 	return nil
 }
 

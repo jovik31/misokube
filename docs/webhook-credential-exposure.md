@@ -40,13 +40,32 @@ kubectl --context="${CONTEXT:?set the intended kubectl context}" \
 | `MATCH` (exit 1) | At least one bundle contained the key. Replace the affected trust as described below. Review any `UNKNOWN` entries from the same run as well. |
 | `UNKNOWN` (exit 2 when there is no match) | The check was incomplete. Investigate missing registrations, unreadable bundles or missing permissions. A webhook with an omitted CA bundle uses the API server's system roots, which require separate inspection. |
 
+Check the [registration](../internal/webhook/registration.go) separately.
+The trust checker only inspects the supplied bundles for the historical key.
+
+```bash
+kubectl --context "$CONTEXT" get mutatingwebhookconfiguration misokube-pod-admission -o yaml
+```
+
+Expect one `pods.misokube.com` webhook with `failurePolicy: Fail` for
+core `v1` Pod CREATE and UPDATE. No Namespace or object selector should
+limit the rule. In `misokube-system` compare the single
+`require-pod-admission` match condition with the [registration](../internal/webhook/registration.go)
+and verify the [platform policy and binding](../config/admission/platform.yaml).
+The condition allows the trusted controller to recreate the orchestrator
+during an outage. Verify the `misokube-webhook` Service, its Namespace and
+the issuer bundle against the intended deployment. Other Pod writes can
+still block cluster-wide. Follow the [recovery procedure](production-install.md#upgrade-and-recover)
+if the replicas are unavailable.
+
 ## Replace affected trust
 
 1. Identify the controller or deployment manifest that owns each matching registration. Check whether the same CA was installed in any other trust store. A change made only to a generated registration can be overwritten by its controller.
 2. Generate an independent CA **and** serving key. Use the CA rotation command to roll the MisoKube admission replicas. Keep three eligible nodes available so a new host-networked replica can start before either serving replica is removed. For a legacy webhook, update its TLS source and trust bundle together, retaining any unrelated required roots. [Deployment and Service](../config/cluster/local_daemon.yaml)
-3. Remove trust in the exposed public key wherever it was found. Issuing another certificate with that key preserves the exposure. Rerun the check and verify that an admission request matching the webhook's selector succeeds. A server-side dry run for a Pod labelled with an assigned tenant should return the node selector `misokube.com/tenant.<tenant>=true` without creating the Pod. [Pod admission behavior](../internal/webhook/pod_validation.go)
+3. Remove trust in the exposed public key wherever it was found. Issuing another certificate with that key preserves the exposure. Rerun the trust and registration checks.
+4. Verify [Pod admission](../internal/webhook/pod_validation.go) with server-side dry runs in an [enrolled host Namespace](production-install.md#enroll-and-migrate-tenant-namespaces) with an assigned tenant. A compliant Pod creation should return the selector `misokube.com/tenant.<tenant>=true`. An update adding a `misokube.com/tenant` label to an existing Pod should be denied by the webhook, even for the bound tenant. Confirm the denial reason. A timeout or TLS failure leaves admission unverified.
 
-In the disposable two-worker Service test cluster the inventory contained the MisoKube mutating webhook. Its explicit CA bundle returned `CLEAR`. A server-side dry run returned the expected tenant node selector. This result covers that test cluster's admission configuration.
+In the disposable two-worker Service test cluster the inventory contained the MisoKube mutating webhook. Its explicit CA bundle returned `CLEAR`. A server-side dry run for a Pod in a Namespace bound to the tenant returned the expected tenant node selector. This result covers that cluster's admission configuration at the time. The revised UPDATE check needs separate verification.
 
 ## Prevent another publication
 

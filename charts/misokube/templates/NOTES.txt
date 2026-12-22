@@ -1,7 +1,10 @@
-Check the MisoKube rollout in {{ .Release.Namespace }} and verify tenant connectivity
-from the matching source checkout with the same explicit host context.
+Set HOST to the host context used for this release.
 
-  make verify-production PRODUCTION_CONTEXT=<host-context>
+{{ if eq .Values.bootstrap "automatic" }}
+  helm --kube-context "$HOST" test {{ .Release.Name }} -n {{ .Release.Namespace }} --logs
+{{ end }}
+  kubectl --context "$HOST" -n {{ .Release.Namespace }} get ds,deploy,pods -o wide
+  kubectl --context "$HOST" get nodes -L misokube.com/vtep-ready,misokube.com/policy-ready
 
-The check needs working node metrics, CoreDNS and two eligible workers.
-Keep the Tenant CRD, default Tenant and credentials under operator management.
+Check node metrics and a default StorageClass before provisioning vClusters.
+Use the packaged guide for a cross-worker test. Keep the Tenant CRD and credentials during recovery.

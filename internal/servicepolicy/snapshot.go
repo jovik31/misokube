@@ -84,6 +84,10 @@ func (r SnapshotReader) read(ctx context.Context) (policyInputs, error) {
 	group.Go(func() error {
 		list, err := r.Kubernetes.CoreV1().Pods("").List(ctx, options)
 		if err == nil {
+			// A partial page cannot prove that a retired attachment lost its owner.
+			if list.Continue != "" || (list.RemainingItemCount != nil && *list.RemainingItemCount != 0) {
+				return fmt.Errorf("incomplete Pod list for Service policy")
+			}
 			out.pods = itemPointers(list.Items)
 		}
 		return listError("Pods", err)

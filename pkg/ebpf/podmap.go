@@ -16,7 +16,10 @@ const (
 	// UINT32_MAX, matching the sentinel used by tc_router.c and node_router.c.
 	RemotePodIfIndex = -1
 
-	maxPodMapTenantIDBytes = 63
+	// PodEndpointCapacity counts all endpoints in the shared map.
+	PodEndpointCapacity = loader.PodEndpointCapacity
+	// MaxPodMapTenantIDBytes leaves space for the trailing zero byte.
+	MaxPodMapTenantIDBytes = 63
 )
 
 // UpsertPodEndpoint creates or replaces the tc_podIDs entry for a Pod.
@@ -73,12 +76,12 @@ func upsertPodEndpoint(
 		return fmt.Errorf("ebpf: Pod tenant is empty")
 	}
 
-	if len(tenant) > maxPodMapTenantIDBytes {
+	if len(tenant) > MaxPodMapTenantIDBytes {
 		return fmt.Errorf(
 			"ebpf: Pod tenant %q is too long: got %d bytes, maximum is %d",
 			tenant,
 			len(tenant),
-			maxPodMapTenantIDBytes,
+			MaxPodMapTenantIDBytes,
 		)
 	}
 

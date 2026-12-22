@@ -147,6 +147,18 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
     if (!dst_info || dst_info->veth_ifindex == (__u32)-1)
         return TC_ACT_OK;
 
+#ifndef MISOKUBE_SERVICE_REPLIES
+    // The Service path above already checks remote identity and freshness.
+    // Plain VXLAN ingress must also verify the source before local delivery.
+    struct veth_tenant *src_endpoint = bpf_map_lookup_elem(&tc_podIDs, &iph->saddr);
+    if (!src_endpoint || src_endpoint->veth_ifindex != (__u32)-1 ||
+        !tenant_allows_peer(src_endpoint->tenant, dst_info->tenant)) {
+        if (stats)
+            stats->dropped++;
+        return TC_ACT_SHOT;
+    }
+#endif
+
     // Enter the veth peer's network namespace directly. A plain
     // bpf_redirect() targets host-veth egress and retains the VTEP MAC.
     return bpf_redirect_peer(dst_info->veth_ifindex, 0);
@@ -155,7 +167,14 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
 SEC("tc/ingress")
 int tc_node_ingress(struct __sk_buff *skb)
 {
-    return tc_firewall_core(skb, DIR_INGRESS);
+    int action = tc_firewall_core(skb, DIR_INGRESS);
+#ifdef MISOKUBE_SERVICE_REPLIES
+    // The local nftables prerouting hook rejects tunnel packets if this
+    // program disappears. Keep this in sync with vxlanIngressMark.
+    if (action == TC_ACT_OK)
+        skb->mark |= 1U << 28;
+#endif
+    return action;
 }
 
 SEC("tc/egress")

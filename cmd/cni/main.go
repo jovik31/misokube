@@ -9,6 +9,7 @@ package main
 */
 
 import (
+	"fmt"
 	"os"
 	"time"
 
@@ -28,6 +29,14 @@ func main() {
 	opts := cniplugin.Options{
 		SocketPath: "/var/run/misokube/misokube.sock",
 		Timeout:    15 * time.Second,
+	}
+
+	if os.Getenv("CNI_COMMAND") == "" && len(os.Args) > 1 {
+		if err := cniplugin.RecoveryCommand(os.Args[1:], os.Stdout, opts); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	skel.PluginMainFuncs(

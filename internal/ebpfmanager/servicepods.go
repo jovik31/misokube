@@ -14,6 +14,9 @@ func (m *Manager) LocalServicePods() []servicepolicy.LocalPod {
 
 	pods := make([]servicepolicy.LocalPod, 0, len(m.local))
 	for ip, state := range m.local {
+		if state.pendingEndpoint {
+			continue
+		}
 		pods = append(pods, servicepolicy.LocalPod{
 			IP:      ip,
 			IfIndex: state.pod.HostVethIfIndex,

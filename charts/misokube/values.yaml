@@ -4,6 +4,9 @@ images:
   cni: ""
   tenantAPI: ""
 
+# Use external only for operator-managed bootstrap, Secrets and certificate rotation.
+bootstrap: automatic
+
 # Existing registry Secret in the platform namespace. Leave empty for public images.
 imagePullSecret: ""
 

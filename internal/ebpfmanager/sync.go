@@ -78,10 +78,76 @@ func (m *Manager) ReconcileRemotePods(
 		}
 	}
 
-	// Publish the complete desired set first. If this pass fails, already
-	// successful entries are recorded in userspace and the next reconciliation
-	// can continue safely.
+	// Reclaim only obsolete remote slots from the complete snapshot before
+	// inserting replacements. A full table otherwise cannot make progress,
+	// even across restarts. Never delete on the strength of userspace alone.
+	localCount := 0
+	var stale []netip.Addr
+	for ip, endpoint := range actualByIP {
+		if endpoint.IfIndex != ebpf.RemotePodIfIndex {
+			localCount++
+			delete(m.remote, ip)
+			continue
+		}
+		if _, keep := desiredByIP[ip]; !keep {
+			if _, local := m.local[ip]; local {
+				return fmt.Errorf("%w: local owner and remote endpoint disagree for %s", ErrRemotePodConflict, ip)
+			}
+			stale = append(stale, ip)
+		}
+	}
+	// A crash can leave a local veth and durable IPAM ownership without
+	// a map entry. Include those reservations in the capacity check.
+	var pending []netip.Addr
+	for ip, state := range m.local {
+		if !state.pendingEndpoint {
+			continue
+		}
+		if endpoint, exists := actualByIP[ip]; !exists {
+			localCount++
+		} else if endpoint.IfIndex != state.pod.HostVethIfIndex || endpoint.TenantID != state.pod.TenantID {
+			return fmt.Errorf("%w: pending local owner conflicts with endpoint %s", ErrLocalPodConflict, ip)
+		}
+		pending = append(pending, ip)
+	}
+	for ip := range m.remote {
+		if _, exists := actualByIP[ip]; !exists {
+			delete(m.remote, ip)
+		}
+	}
+	sort.Slice(stale, func(i, j int) bool { return stale[i].Less(stale[j]) })
+	for _, ip := range stale {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := m.deps.deleteEndpoint(ip); err != nil {
+			return fmt.Errorf("delete stale remote Pod endpoint %s: %w", ip, err)
+		}
+		delete(m.remote, ip)
+	}
+	if localCount+len(desiredIPs) > ebpf.PodEndpointCapacity {
+		return fmt.Errorf("%w: %d local + %d remote exceed %d slots", ErrEndpointCapacity, localCount, len(desiredIPs), ebpf.PodEndpointCapacity)
+	}
+
+	// DEL uses the same lock, so it either canceled this reservation or
+	// will remove the newly published entry. No pending owner may survive
+	// a successful full sync and the resulting readiness transition.
+	for _, ip := range pending {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		state := m.local[ip]
+		if err := m.deps.upsertEndpoint(ip, state.pod.TenantID, state.pod.HostVethIfIndex); err != nil {
+			return fmt.Errorf("recover pending local endpoint %s: %w", ip, classifyEndpointError(err))
+		}
+		state.pendingEndpoint = false
+		m.local[ip] = state
+	}
+
 	for _, ip := range desiredIPs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		pod := desiredByIP[ip]
 
 		if err := m.deps.upsertEndpoint(
@@ -94,7 +160,7 @@ func (m *Manager) ReconcileRemotePods(
 				ip,
 				pod.PodUID,
 				pod.TenantID,
-				err,
+				classifyEndpointError(err),
 			)
 		}
 
@@ -102,53 +168,6 @@ func (m *Manager) ReconcileRemotePods(
 			PodUID:   pod.PodUID,
 			TenantID: pod.TenantID,
 		}
-	}
-
-	// Sweep only remote endpoints. This includes entries that exist solely in
-	// the pinned map after a restart and stale userspace records from an
-	// earlier full reconciliation.
-	stale := make(map[netip.Addr]struct{})
-
-	for ip, endpoint := range actualByIP {
-		if endpoint.IfIndex != ebpf.RemotePodIfIndex {
-			continue
-		}
-		if _, keep := desiredByIP[ip]; !keep {
-			stale[ip] = struct{}{}
-		}
-	}
-
-	for ip := range m.remote {
-		if _, keep := desiredByIP[ip]; !keep {
-			stale[ip] = struct{}{}
-		}
-	}
-
-	staleIPs := make([]netip.Addr, 0, len(stale))
-	for ip := range stale {
-		staleIPs = append(staleIPs, ip)
-	}
-	sort.Slice(staleIPs, func(i, j int) bool {
-		return staleIPs[i].Less(staleIPs[j])
-	})
-
-	for _, ip := range staleIPs {
-		// Never delete an endpoint that the actual BPF snapshot identifies as
-		// local, even if userspace somehow retained an obsolete remote record.
-		if endpoint, ok := actualByIP[ip]; ok &&
-			endpoint.IfIndex != ebpf.RemotePodIfIndex {
-			delete(m.remote, ip)
-			continue
-		}
-
-		if err := m.deps.deleteEndpoint(ip); err != nil {
-			return fmt.Errorf(
-				"delete stale remote Pod endpoint %s: %w",
-				ip,
-				err,
-			)
-		}
-		delete(m.remote, ip)
 	}
 
 	return nil

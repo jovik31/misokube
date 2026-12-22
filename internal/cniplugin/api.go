@@ -2,6 +2,7 @@ package cniplugin
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -56,8 +57,13 @@ func attachment(cmd wire.Command, args *skel.CmdArgs, out io.Writer, opt Options
 	return call(req, out, opt)
 }
 
-func GC(_ *skel.CmdArgs, out io.Writer, opt Options) error {
-	return call(wire.Request{Cmd: wire.CmdGC}, out, opt)
+func GC(args *skel.CmdArgs, _ io.Writer, opt Options) error {
+	if args == nil || !json.Valid(args.StdinData) {
+		return errors.New("invalid CNI GC configuration")
+	}
+	// Preserve duplicate keys and the distinction between absent, null and
+	// empty valid-attachment lists for strict validation at the daemon.
+	return call(wire.Request{Cmd: wire.CmdGC, GCInput: args.StdinData}, io.Discard, opt)
 }
 
 func Status(_ *skel.CmdArgs, out io.Writer, opt Options) error {
@@ -67,10 +73,12 @@ func Status(_ *skel.CmdArgs, out io.Writer, opt Options) error {
 func call(req wire.Request, out io.Writer, opt Options) error {
 	req.TimeoutSeconds = int(opt.Timeout.Seconds())
 	var resp wire.Response
+	start := time.Now()
 	if err := uds.NewClientJSON().Call(opt.SocketPath, opt.Timeout, &req, &resp); err != nil {
 		return fmt.Errorf("daemon %s: %w", req.Cmd, err)
 	}
-	log.Printf("CNI %s container=%q interface=%q ok=%t", req.Cmd, req.ContainerID, req.IfName, resp.OK)
+	log.Printf("CNI %s container=%q interface=%q ok=%t duration_us=%d",
+		req.Cmd, req.ContainerID, req.IfName, resp.OK, time.Since(start).Microseconds())
 	if !resp.OK {
 		if resp.Message == "" {
 			return fmt.Errorf("daemon rejected %s", req.Cmd)
@@ -79,6 +87,9 @@ func call(req wire.Request, out io.Writer, opt Options) error {
 	}
 	if req.Cmd == wire.CmdADD && (len(resp.Result) == 0 || bytes.Equal(resp.Result, []byte("null"))) {
 		return errors.New("daemon returned no CNI ADD result")
+	}
+	if req.Cmd == wire.CmdGC && resp.Code != wire.GCComplete {
+		return errors.New("daemon does not support CNI attachment recovery")
 	}
 	if len(resp.Result) > 0 {
 		_, err := out.Write(resp.Result)

@@ -22,6 +22,8 @@ type Neighbor struct {
 	IfIndex int
 	IP      netip.Addr
 	MAC     net.HardwareAddr
+	// Dynamic reports a non-permanent entry observed in a kernel dump.
+	Dynamic bool
 }
 
 // SetNeighbor creates or replaces a permanent neighbor entry.
@@ -80,6 +82,7 @@ func (n *Linux) ListNeighbors(ifIndex int) ([]Neighbor, error) {
 			IfIndex: neighbor.LinkIndex,
 			IP:      ip,
 			MAC:     append(net.HardwareAddr(nil), neighbor.HardwareAddr...),
+			Dynamic: neighbor.State&netlink.NUD_PERMANENT == 0,
 		})
 	}
 	return out, nil

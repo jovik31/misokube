@@ -50,7 +50,9 @@ func encodeAddResult(
 
 	podInterface := 1
 	current := &types100.Result{
-		CNIVersion: version,
+		// Start at the actual in-memory format. Labeling it 0.4.0 would
+		// skip libcni's conversion and omit each IP's version field.
+		CNIVersion: types100.ImplementedSpecVersion,
 		Interfaces: interfaces,
 		IPs: []*types100.IPConfig{
 			{

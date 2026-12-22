@@ -92,23 +92,27 @@ func (r *Routing) ensureLocalLocked(podCIDR netip.Prefix, underlayIP netip.Addr)
 		}
 	}
 
-	link, err := r.network.EnsureVXLAN(network.VXLANConfig{
+	r.peers = nil
+	config := network.VXLANConfig{
 		Name:       r.config.InterfaceName,
 		VNI:        r.config.VNI,
 		Port:       r.config.Port,
 		MTU:        r.config.MTU,
 		Address:    vtepPrefix,
 		UnderlayIP: underlayIP,
-	})
+	}
+	link, err := r.network.EnsureVXLAN(config)
 	if err != nil {
 		return LocalNode{}, fmt.Errorf("noderouting: ensure local VXLAN: %w", err)
 	}
 
-	if r.setVXLANIfIndex == nil {
-		return LocalNode{}, fmt.Errorf("noderouting: VXLAN ifindex publisher is nil")
-	}
-	if err := r.setVXLANIfIndex(link.IfIndex); err != nil {
-		return LocalNode{}, fmt.Errorf("noderouting: publish VXLAN ifindex %d: %w", link.IfIndex, err)
+	// Never delete a TC slot by stale index. It can already have been reused.
+	if r.program != nil && (r.link.IfIndex != link.IfIndex || r.program.CheckAttachment(link.IfIndex) != nil) {
+		old := r.program
+		r.program = nil
+		if err := old.Release(); err != nil {
+			return LocalNode{}, fmt.Errorf("noderouting: release obsolete node datapath: %w", err)
+		}
 	}
 
 	if r.program == nil {
@@ -118,7 +122,17 @@ func (r *Routing) ensureLocalLocked(podCIDR netip.Prefix, underlayIP netip.Addr)
 		}
 		r.program = program
 	}
+	if err := r.program.CheckAttachment(link.IfIndex); err != nil {
+		return LocalNode{}, fmt.Errorf("noderouting: verify node datapath: %w", err)
+	}
+	if err := r.network.CheckVXLAN(config, link); err != nil {
+		return LocalNode{}, fmt.Errorf("noderouting: verify VXLAN: %w", err)
+	}
+	if err := r.setVXLANIfIndex(link.IfIndex); err != nil {
+		return LocalNode{}, fmt.Errorf("noderouting: publish VXLAN ifindex %d: %w", link.IfIndex, err)
+	}
 
+	r.link, r.vxlan = link, config
 	local := LocalNode{
 		InterfaceName: link.Name,
 		IfIndex:       link.IfIndex,

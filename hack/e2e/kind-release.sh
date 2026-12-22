@@ -70,38 +70,33 @@ for image in daemon orchestrator cni tenant-api; do
     printf 'localhost:5005/misokube/%s@%s\n' "$image" "$digest" > "$artifacts/$image.ref"
 done
 
-k apply -f config/production/namespace.yaml
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc -days 2 -subj '/CN=MisoKube release rehearsal CA' \
-    -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
-    -keyout "$workspace/ca.key" -out "$workspace/ca.crt"
-for name in misokube-webhook tenant-api; do
-    dns="$name.$platform.svc"
-    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc -subj "/CN=$dns" \
-        -keyout "$workspace/$name.key" -out "$workspace/$name.csr"
-    printf 'subjectAltName=DNS:%s,DNS:%s.cluster.local\nextendedKeyUsage=serverAuth\n' "$dns" "$dns" > "$workspace/$name.ext"
-    openssl x509 -req -in "$workspace/$name.csr" -CA "$workspace/ca.crt" -CAkey "$workspace/ca.key" \
-        -days 1 -extfile "$workspace/$name.ext" -out "$workspace/$name.crt"
-done
-k -n "$platform" create secret generic misokube-webhook-tls --from-file=ca.crt="$workspace/ca.crt" \
-    --from-file=tls.crt="$workspace/misokube-webhook.crt" --from-file=tls.key="$workspace/misokube-webhook.key"
-k -n "$platform" create secret tls tenant-api-tls --cert="$workspace/tenant-api.crt" --key="$workspace/tenant-api.key"
-printf '%s' "$(openssl rand -hex 32)" > "$workspace/token"
-k -n "$platform" create secret generic tenant-api-auth --from-file=token="$workspace/token"
-
-bash hack/install/package-chart.sh "$artifacts"
+MISOKUBE_SOURCE_COMMIT="$source_commit" bash hack/install/package-chart.sh "$artifacts"
 charts=("$artifacts"/misokube-*.tgz)
 test "${#charts[@]}" -eq 1
-MISOKUBE_HELM_CHART="${charts[0]}" \
-    MISOKUBE_DAEMON_IMAGE="$(cat "$artifacts/daemon.ref")" MISOKUBE_ORCHESTRATOR_IMAGE="$(cat "$artifacts/orchestrator.ref")" \
-    MISOKUBE_CNI_IMAGE="$(cat "$artifacts/cni.ref")" MISOKUBE_TENANT_API_IMAGE="$(cat "$artifacts/tenant-api.ref")" \
-    VCLUSTER_HOST_API_IP="$api_ipv4" VCLUSTER_EXTERNAL_HOST="$external_ipv4" \
-    make install-helm PRODUCTION_CONTEXT="$context"
+# The rehearsal uses local image pins. The published OCI chart embeds its pins.
+cat > "$workspace/site.yaml" <<EOF
+network:
+  podCIDR: "$MISOKUBE_POD_CIDR"
+  hostAPIIPv4: "$api_ipv4"
+  vclusterExternalHost: "$external_ipv4"
+images:
+  daemon: "$(cat "$artifacts/daemon.ref")"
+  orchestrator: "$(cat "$artifacts/orchestrator.ref")"
+  cni: "$(cat "$artifacts/cni.ref")"
+  tenantAPI: "$(cat "$artifacts/tenant-api.ref")"
+EOF
+helm --kube-context "$context" install misokube "${charts[0]}" --namespace "$platform" \
+    --create-namespace -f "$workspace/site.yaml" --wait --timeout 5m
+helm --kube-context "$context" test misokube --namespace "$platform" --logs --timeout 3m
+k -n "$platform" get secret tenant-api-tls -o 'jsonpath={.data.ca\.crt}' | base64 -d > "$workspace/ca.crt"
+k -n "$platform" get secret tenant-api-auth -o 'jsonpath={.data.token}' | base64 -d > "$workspace/token"
+test -s "$workspace/ca.crt" && test -s "$workspace/token" || exit 1
 
 bash hack/e2e/kind-storage-api.sh "$context"
-k apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.8.0/components.yaml
-k -n kube-system patch deployment metrics-server --type=json -p '[{"op":"add","path":"/spec/template/spec/hostNetwork","value":true},{"op":"replace","path":"/spec/template/spec/containers/0/args","value":["--cert-dir=/tmp","--secure-port=4443","--kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname","--kubelet-use-node-status-port","--metric-resolution=15s","--kubelet-insecure-tls"]},{"op":"replace","path":"/spec/template/spec/containers/0/ports/0/containerPort","value":4443}]'
-k -n kube-system rollout status deployment/metrics-server --timeout=180s
-bash hack/install/verify-production.sh "$context"
+bash hack/e2e/kind-metrics.sh "$context"
+MISOKUBE_DAEMON_IMAGE="$(cat "$artifacts/daemon.ref")" MISOKUBE_ORCHESTRATOR_IMAGE="$(cat "$artifacts/orchestrator.ref")" \
+    MISOKUBE_CNI_IMAGE="$(cat "$artifacts/cni.ref")" MISOKUBE_TENANT_API_IMAGE="$(cat "$artifacts/tenant-api.ref")" \
+    bash hack/install/verify-production.sh "$context"
 tenants=(release-a release-b)
 cases=(--cases S1 S2 S3 S5 S6 D1)
 if ! "$smoke"; then

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 
 	misokubev1 "github/misokube/pkg/api/misokube.com/v1"
@@ -14,6 +16,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	kjson "k8s.io/apimachinery/pkg/util/json"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 const tenantAssignedCondition = "Assigned"
@@ -40,15 +45,24 @@ func (ws *WebhookServer) admitPod(
 		)
 	}
 
+	// A controller may need to finish an existing Pod after the Tenant,
+	// Namespace binding or assigned Node has already disappeared.
+	if removesOnlyFinalizers(admissionRequest) {
+		return createAdmissionResponse(true, podIsValid), nil
+	}
+
 	namespace, err := ws.kubernetesClientset.CoreV1().Namespaces().Get(ctx, admissionRequest.Namespace, metav1.GetOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("get Pod Namespace %q: %w", admissionRequest.Namespace, err)
+	}
+	if namespace.DeletionTimestamp != nil || namespace.Status.Phase == corev1.NamespaceTerminating {
+		return createAdmissionResponse(false, "cannot admit a Pod in a terminating Namespace"), nil
 	}
 	tenantName, err := tenantmeta.TenantForPod(&pod, namespace)
 	if err != nil {
 		return createAdmissionResponse(false, err.Error()), nil
 	}
-	if namespace.Labels[tenantmeta.NamespaceTenantLabel] != "" && tenantName != tenantmeta.DefaultTenant && pod.Spec.HostNetwork {
+	if tenantName != tenantmeta.DefaultTenant && pod.Spec.HostNetwork {
 		return createAdmissionResponse(false, "host-networked Pods are not permitted in tenant Namespaces"), nil
 	}
 
@@ -90,11 +104,23 @@ func (ws *WebhookServer) admitPod(
 		), nil
 	}
 
-	if pod.Spec.NodeName != "" {
+	if admissionRequest.Operation == admissionv1.Create && pod.Spec.NodeName != "" {
 		return createAdmissionResponse(
 			false,
 			podNodeNameNotAllowed,
 		), nil
+	}
+	if admissionRequest.Operation == admissionv1.Update && pod.Spec.NodeName != "" {
+		node, err := ws.kubernetesClientset.CoreV1().Nodes().Get(ctx, pod.Spec.NodeName, metav1.GetOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("get scheduled Node %q: %w", pod.Spec.NodeName, err)
+		}
+		if node.DeletionTimestamp != nil || !slices.Contains(tenant.Status.AssignedNodes, node.Name) ||
+			!tenantmeta.HasTenant(node.Labels, tenantName) {
+			return createAdmissionResponse(false, "scheduled Node is not assigned to the Pod's bound tenant"), nil
+		}
+		// Do not attempt to mutate nodeSelector on an already scheduled Pod.
+		return createAdmissionResponse(true, podIsValid), nil
 	}
 
 	tenantNodeLabel, err :=
@@ -173,10 +199,37 @@ func (ws *WebhookServer) admitPod(
 	return response, nil
 }
 
+// Compare the full wire objects so fields unknown to this webhook cannot
+// accompany cleanup. The API server may update managedFields on any write.
+func removesOnlyFinalizers(req *admissionv1.AdmissionRequest) bool {
+	if req.Operation != admissionv1.Update || len(req.OldObject.Raw) == 0 {
+		return false
+	}
+	var old, next unstructured.Unstructured
+	if kjson.Unmarshal(req.OldObject.Raw, &old.Object) != nil ||
+		old.GetUID() == "" || old.GetNamespace() != req.Namespace {
+		return false
+	}
+	before := old.GetFinalizers()
+	if len(before) == 0 || kjson.Unmarshal(req.Object.Raw, &next.Object) != nil {
+		return false
+	}
+	after := next.GetFinalizers()
+	remaining := sets.New(after...)
+	if len(after) >= len(before) || remaining.Len() != len(after) || !sets.New(before...).IsSuperset(remaining) {
+		return false
+	}
+	for _, obj := range []*unstructured.Unstructured{&old, &next} {
+		obj.SetFinalizers(nil)
+		obj.SetManagedFields(nil)
+	}
+	return reflect.DeepEqual(old.Object, next.Object)
+}
+
 func tenantIsAssigned(
 	tenant *misokubev1.Tenant,
 ) bool {
-	if tenant == nil {
+	if tenant == nil || tenant.DeletionTimestamp != nil || tenant.Generation <= 0 {
 		return false
 	}
 

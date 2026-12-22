@@ -1,6 +1,9 @@
 package loader
 
 import (
+	"errors"
+	"net"
+	"net/netip"
 	"os"
 	"strings"
 	"testing"
@@ -8,6 +11,195 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/vishvananda/netlink"
 )
+
+func TestIntegrationVXLANRedirectPinLoss(t *testing.T) {
+	if os.Getenv("MISOKUBE_EBPF_INTEGRATION") != "1" {
+		t.Skip("set MISOKUBE_EBPF_INTEGRATION=1 to run privileged eBPF integration tests")
+	}
+	if err := ensureBPFFSMounted(BPFFSRoot); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.MkdirTemp(BPFFSRoot, "vxlan_pin_")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(dir)
+	pin := vxlanMapPin{path: dir + "/redirect"}
+	// Keep the old reference open, like an already attached Pod TC program.
+	original, err := pin.open(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer original.Close()
+	defer os.Remove(pin.path)
+	if err := original.Put(uint32(0), uint32(17)); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := pin.open(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened.Close()
+	if err := original.Unpin(); err != nil {
+		t.Fatal(err)
+	}
+	assertFenced := func() {
+		t.Helper()
+		for _, bootstrap := range []bool{false, true} {
+			if m, err := pin.open(bootstrap); err == nil {
+				m.Close()
+				t.Fatalf("adopted a different redirect map (bootstrap %t)", bootstrap)
+			}
+		}
+	}
+	assertFenced()
+	if _, err := os.Stat(pin.path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("repair recreated an unlinked pin: %v", err)
+	}
+	// Simulate a fresh agent that reloads every Pod onto the new map.
+	restart := vxlanMapPin{path: pin.path}
+	next, err := restart.open(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
+	if err := next.Put(uint32(0), uint32(18)); err != nil {
+		t.Fatal(err)
+	}
+	assertFenced()
+	var got uint32
+	if err := original.Lookup(uint32(0), &got); err != nil || got != 17 {
+		t.Fatalf("old map no longer retained: %d, %v", got, err)
+	}
+}
+
+// A same-name filter at precisely the old hook is still a different program.
+// Retiring stale userspace handles must not tear down the new attachment.
+func TestIntegrationNodeRouterAttachment(t *testing.T) {
+	if os.Getenv("MISOKUBE_EBPF_INTEGRATION") != "1" {
+		t.Skip("set MISOKUBE_EBPF_INTEGRATION=1 to run privileged eBPF integration tests")
+	}
+	const name = "miso-tc-check"
+	link := addIntegrationDummy(t, name)
+	index := link.Attrs().Index
+	old, err := NewNodeRouter(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Release()
+	if err := old.CheckAttachment(index); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.CheckAttachment(index + 1); err == nil {
+		t.Fatal("accepted a different interface index")
+	}
+	next, err := NewNodeRouter(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Release()
+	if err := old.CheckAttachment(index); err == nil {
+		t.Fatal("accepted a different program in the same slot")
+	}
+	if err := old.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if err := next.CheckAttachment(index); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.FilterDel(next.ingressFilter); err != nil {
+		t.Fatal(err)
+	}
+	if err := next.CheckAttachment(index); err == nil {
+		t.Fatal("accepted missing TC filter")
+	}
+	peers, err := newPeerVTEPsMap()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peers.Close()
+	router := NodeRouter{peerVTEPs: peers}
+	ip := netip.MustParseAddr("10.244.2.1")
+	want := map[netip.Addr][6]byte{ip: {2, 0, 0, 0, 0, 1}}
+	if err := router.ReplacePeerVTEPs(want); err != nil {
+		t.Fatal(err)
+	}
+	if err := router.CheckPeerVTEPs(want); err != nil {
+		t.Fatal(err)
+	}
+	if err := router.CheckPeerVTEPs(nil); err == nil {
+		t.Fatal("accepted unexpected peer")
+	}
+	if err := peers.Delete(ip.As4()); err != nil {
+		t.Fatal(err)
+	}
+	if err := router.CheckPeerVTEPs(want); err == nil {
+		t.Fatal("accepted missing peer")
+	}
+}
+
+// Exercise the plain VXLAN receiver with decapsulated packets and private
+// maps. Program.Test returns the TC decision without transmitting a packet.
+func TestIntegrationNodeRouterRemoteSources(t *testing.T) {
+	if os.Getenv("MISOKUBE_EBPF_INTEGRATION") != "1" {
+		t.Skip("set MISOKUBE_EBPF_INTEGRATION=1 to run privileged eBPF integration tests")
+	}
+
+	var router nodeRouterObjects
+	if err := loadPreparedNodeRouterObjects(&router, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	defer router.Close()
+
+	const remote = ^uint32(0)
+	endpoint := func(host byte, tenant string, ifindex uint32) net.IP {
+		t.Helper()
+		ip := net.IPv4(10, 244, 0, host).To4()
+		value := tcPodIDValue{VethIfindex: ifindex}
+		copy(value.Tenant[:], tenant)
+		if err := router.TcPodIDs.Put(ipToU32(ip), value); err != nil {
+			t.Fatal(err)
+		}
+		return ip
+	}
+	localA := endpoint(1, "tenant-a", 10)
+	localDefault := endpoint(2, defaultTenantName, 11)
+	remoteA := endpoint(3, "tenant-a", remote)
+	remoteB := endpoint(4, "tenant-b", remote)
+	remoteDefault := endpoint(5, defaultTenantName, remote)
+	unknown := net.IPv4(10, 244, 0, 6).To4()
+
+	for _, tt := range []struct {
+		name     string
+		src, dst net.IP
+		want     netlink.TcAct
+	}{
+		{"same tenant", remoteA, localA, netlink.TC_ACT_REDIRECT},
+		{"other tenant", remoteB, localA, netlink.TC_ACT_SHOT},
+		{"unknown source", unknown, localA, netlink.TC_ACT_SHOT},
+		{"local source on VXLAN", localA, localDefault, netlink.TC_ACT_SHOT},
+		{"infrastructure source", remoteDefault, localA, netlink.TC_ACT_REDIRECT},
+		{"infrastructure destination", remoteA, localDefault, netlink.TC_ACT_REDIRECT},
+		{"nonlocal destination", remoteA, remoteB, netlink.TC_ACT_OK},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// Ethernet, IPv4, and an empty UDP datagram.
+			packet := make([]byte, 14+20+8)
+			packet[12] = 0x08
+			packet[14], packet[17], packet[22], packet[23] = 0x45, 28, 64, 17
+			copy(packet[26:30], tt.src)
+			copy(packet[30:34], tt.dst)
+			packet[35], packet[37], packet[39] = 80, 81, 8
+			got, _, err := router.TcNodeIngress.Test(packet)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if netlink.TcAct(got) != tt.want {
+				t.Fatalf("ingress %s -> %s returned %s, want %s", tt.src, tt.dst, netlink.TcAct(got), tt.want)
+			}
+		})
+	}
+}
 
 // TestIntegrationTCProgramsShareTcPodIDs proves that a Pod TC program and the
 // node router are loaded against the same kernel tc_podIDs map.
@@ -491,4 +683,61 @@ func requireMapID(
 	}
 
 	return id
+}
+
+// An unchanged pass must succeed even when a kernel map is frozen. A real
+// change on that same map must fail and must prevent a healthy readback.
+func TestIntegrationPeerVTEPDifferentialUpdates(t *testing.T) {
+	if os.Getenv("MISOKUBE_EBPF_INTEGRATION") != "1" {
+		t.Skip("set MISOKUBE_EBPF_INTEGRATION=1 to run privileged eBPF integration tests")
+	}
+	table, err := newPeerVTEPsMap()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer table.Close()
+	router := NodeRouter{peerVTEPs: table}
+	peers := make(map[netip.Addr][6]byte, peerVTEPsMaxEntries)
+	peer := func(i int) netip.Addr { return netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i), 1}) }
+	for i := range peerVTEPsMaxEntries {
+		peers[peer(i)] = [6]byte{2, 0, 0, byte(i >> 8), byte(i), 1}
+	}
+	reconcile := func() {
+		t.Helper()
+		if err := router.ReplacePeerVTEPs(peers); err != nil {
+			t.Fatal(err)
+		}
+		if err := router.CheckPeerVTEPs(peers); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcile()
+	// Fill the vacated slot and replace another MAC at full capacity.
+	delete(peers, peer(0))
+	peers[peer(peerVTEPsMaxEntries)] = [6]byte{2, 0, 0, 1, 0, 2}
+	peers[peer(1)] = [6]byte{2, 0, 0, 1, 0, 3}
+	reconcile()
+
+	// Reconcile kernel drift even if the caller's desired map didn't change.
+	if err := table.Delete(peer(2).As4()); err != nil {
+		t.Fatal(err)
+	}
+	if err := table.Put(peer(3).As4(), [6]byte{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := router.CheckPeerVTEPs(peers); err == nil {
+		t.Fatal("accepted missing or incorrect peer")
+	}
+	reconcile()
+	if err := table.Freeze(); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	delete(peers, peer(4))
+	if err := router.ReplacePeerVTEPs(peers); err == nil {
+		t.Fatal("ignored failed revocation on a frozen peer map")
+	}
+	if err := router.CheckPeerVTEPs(peers); err == nil {
+		t.Fatal("accepted stale grant after failed withdrawal")
+	}
 }

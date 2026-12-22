@@ -2,6 +2,7 @@ package podwatcher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 
@@ -13,6 +14,10 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/cache"
 )
+
+// Epoch changes only after service is interrupted. Zero means no complete
+// remote snapshot can currently be served.
+func (w *Watcher) Epoch() uint64 { return w.epoch.Load() }
 
 func (w *Watcher) reconcileAll(ctx context.Context) error {
 	localNode, err := w.nodeLister.Get(w.localNodeName)
@@ -83,12 +88,19 @@ func (w *Watcher) reconcileAll(ctx context.Context) error {
 	}
 
 	if err := w.datapath.ReconcileRemotePods(ctx, desired); err != nil {
+		// Even a non-capacity error can follow successful deletions or
+		// partial publication. Never advertise an incomplete snapshot.
+		w.epoch.Store(0)
 		return err
 	}
 
 	// Only replace watcher ownership after the full datapath reconciliation
 	// succeeds.
 	w.known = known
+	if w.Epoch() == 0 {
+		w.lastEpoch++
+		w.epoch.Store(w.lastEpoch)
+	}
 	return nil
 }
 
@@ -156,6 +168,13 @@ func (w *Watcher) reconcileKey(
 	old, hadOld := w.known[key]
 
 	if err := w.datapath.UpsertRemotePod(ctx, desired); err != nil {
+		if errors.Is(err, ebpfmanager.ErrEndpointCapacity) {
+			// A replacement may need the slot held by its own previous IP.
+			// Coalesce incremental failures. The full-sync key has its own
+			// retry schedule even if the original Pod has disappeared.
+			w.queue.Add(fullSyncKey)
+			return nil
+		}
 		return err
 	}
 
@@ -242,7 +261,9 @@ func remotePodFor(
 
 	tenant, err := tenantmeta.TenantForPod(pod, namespace)
 	if err != nil {
-		return ebpfmanager.RemotePod{}, false, err
+		// Invalid metadata is a policy decision. Reconcile the old endpoint
+		// away immediately, just as a full resync would.
+		return ebpfmanager.RemotePod{}, false, nil
 	}
 
 	// The local CoreDNS worker needs to validate and return queries from any

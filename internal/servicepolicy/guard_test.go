@@ -3,6 +3,7 @@ package servicepolicy
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"reflect"
 	"strings"
@@ -11,8 +12,59 @@ import (
 	"github/misokube/pkg/store"
 	filestore "github/misokube/pkg/store/file"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/knftables"
 )
+
+func TestDirectAuthorizationIndependentOfServiceGrants(t *testing.T) {
+	state, err := filestore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = state.Close() })
+	nft := knftables.NewFake(knftables.IPv4Family, guardTable)
+	g := &Guard{nft: nft, serviceCIDR: netip.MustParsePrefix("10.96.0.0/16"), podInterfaceGroup: 42,
+		vxlanInterface: "misokube-vxlan0", generations: state}
+	var policy Policy
+	for i := 1; i <= 128; i++ {
+		src := Source{IP: netip.AddrFrom4([4]byte{10, 244, 0, byte(i)}), IfIndex: 10 + i, IfName: fmt.Sprintf("veth%d", i)}
+		policy.Sources = append(policy.Sources, src)
+		policy.Services = append(policy.Services, TenantPolicy{Sources: []Source{src}, Backends: []Backend{{
+			VIP: netip.AddrFrom4([4]byte{10, 96, 0, byte(i)}), IP: src.IP, Protocol: corev1.ProtocolTCP,
+			Port: 80, TargetPort: 8080, allocation: allocationIdentity{ServiceUID: types.UID("service-" + src.IfName)},
+		}}})
+	}
+	policy.LegacyEgress = policy.Sources
+	var direct []string
+	for _, n := range []int{0, 1, 128, 0} {
+		snapshot := policy
+		snapshot.Services = policy.Services[:n]
+		if _, err := g.Replace(t.Context(), snapshot); err != nil {
+			t.Fatal(err)
+		}
+		var rules []string
+		for _, rule := range nft.Table.Chains[guardAuthorize].Rules {
+			rules = append(rules, rule.Rule)
+		}
+		if direct == nil {
+			direct = rules
+			// A translated request cannot fall through to direct or legacy egress.
+			if len(rules) < 6 || rules[0] != "ip saddr != @fresh_sources goto drop_source_lease" ||
+				rules[1] != "ct direction reply return" || rules[2] != "ct direction original ct status dnat goto "+guardDNAT ||
+				rules[3] != "ip daddr 10.96.0.0/16 goto "+classifyVIP ||
+				rules[4] != "ct direction original ct original ip daddr 10.96.0.0/16 goto "+classifyVIP ||
+				!strings.HasPrefix(rules[5], "ct state { new, established } meta mark & ") {
+				t.Fatalf("unsafe authorization order: %v", rules)
+			}
+		} else if !reflect.DeepEqual(direct, rules) {
+			t.Fatalf("direct rules changed with %d grants: %v", n, rules)
+		}
+		dnat := nft.Table.Chains[guardDNAT].Rules
+		if len(dnat) != n+1 || dnat[n].Rule != "goto "+classifyDNAT {
+			t.Fatalf("expected %d grant rules followed by terminal DNAT denial, got %v", n, dnat)
+		}
+	}
+}
 
 func TestGuardWithholdsOnlyTheExhaustedVIP(t *testing.T) {
 	ctx := context.Background()
@@ -134,6 +186,9 @@ func TestGuardInstallsTenantServicePolicy(t *testing.T) {
 		t.Fatalf("observed Blue VIPs = %v, %v", got, err)
 	}
 	for _, want := range []string{
+		"type filter hook prerouting priority -310",
+		`iifname "misokube-vxlan0" meta mark & 0x10000000 == 0 counter drop`,
+		`iifname "misokube-vxlan0" meta mark set meta mark & 0xefffffff`,
 		"type filter hook prerouting priority -90",
 		"ct direction reply ct status dnat ct mark & 0x40000000 != 0 jump authorize_reply",
 		"meta iifgroup 42 jump authorize",
@@ -146,7 +201,7 @@ func TestGuardInstallsTenantServicePolicy(t *testing.T) {
 		"ip saddr != @fresh_sources goto drop_source_lease",
 		"ct original ip saddr != @fresh_sources goto drop_source_lease",
 		"ct direction reply return",
-		"ct direction original ct status dnat meta l4proto { tcp, udp } iif . ip saddr @sources_0 ct original ip daddr . meta l4proto . ct original proto-dst . ip daddr . th dport @backends_0 goto authorize_service_request",
+		"authorize_dnat meta l4proto { tcp, udp } iif . ip saddr @sources_0 ct original ip daddr . meta l4proto . ct original proto-dst . ip daddr . th dport @backends_0 goto authorize_service_request",
 		"authorize_service_request jump authorize_generation",
 		"authorize_service_request counter return",
 		"meta l4proto { tcp, udp } ct original ip saddr @reply_sources_0 ct original ip daddr . meta l4proto . ct original proto-dst . ct reply ip saddr . ct reply proto-src @backends_0 goto authorize_generation",
@@ -158,7 +213,8 @@ func TestGuardInstallsTenantServicePolicy(t *testing.T) {
 		"generation_1 goto drop_stale_generation",
 		"ip daddr 10.96.0.0/16 goto classify_vip_drop",
 		"ct direction original ct original ip daddr 10.96.0.0/16 goto classify_vip_drop",
-		"ct direction original ct status dnat goto classify_dnat_drop",
+		"ct direction original ct status dnat goto authorize_dnat",
+		"authorize_dnat goto classify_dnat_drop",
 		"iif . ip saddr @sources_0 ct original ip daddr . meta l4proto . ct original proto-dst @frontends_0 goto drop_unapproved_backend",
 		"ct original ip daddr @tenant_service_vips iif . ip saddr vmap @source_tenant_checks",
 		"ct original ip daddr != @owned_vips_0 goto drop_tenant_mismatch",
@@ -184,6 +240,9 @@ func TestGuardInstallsTenantServicePolicy(t *testing.T) {
 	}
 	if !strings.Contains(nft.Dump(), "ip daddr 10.96.0.0/16 goto classify_vip_drop") {
 		t.Fatal("empty policy did not keep Service CIDR deny")
+	}
+	if !strings.Contains(nft.Dump(), `iifname "misokube-vxlan0" meta mark & 0x10000000 == 0 counter drop`) {
+		t.Fatal("empty policy lost tunnel ingress protection")
 	}
 	replyRules := nft.Table.Chains[guardReplies].Rules
 	if len(replyRules) != 3 || replyRules[2].Rule != "goto drop_reply_grant" {

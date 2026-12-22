@@ -88,7 +88,7 @@ MisoKube. [Threat modeling method](https://owasp.org/www-community/Threat_Modeli
 | **R26 · Reach a foreign Pod directly** · *Tenant Pod* · Red knows a Blue Pod IP and sends traffic without using a Service. | **Critical** · Blue receives Red’s application data on a shared or remote worker. | **Tested** · [Pod TC](../pkg/ebpf/bpf/tc_router.c) binds the source to its veth and checks both live tenant identities. [Remote TC](../pkg/ebpf/bpf/node_router.c) checks ordinary remote pairs again. | **P1 · Network** · D1 observed working owner requests and no foreign TCP or UDP payload at the backend in both placements. Repeat both ways with independent receivers. Check each hook separately for R07. |
 | **R27 · Call a foreign ClusterIP** · *Tenant Pod* · Red sends a request to a known Blue VIP and port. kube-proxy can select a real Blue backend. | **Critical** · A request reaches Blue through translation despite separate tenant identities. | **Tested** · The [nftables guard](../internal/servicepolicy/guard.go) checks the source, original VIP and port, protocol and actual translated backend against a grant. Unapproved translations drop. | **P1 · Network** · S1–S3 paired owner successes with foreign denials and backend observations. S4 covered an unallocated VIP. Check the actual proxy mode and guard order. Repeat on local and remote backends. |
 | **R07 · Impersonate another Pod or a node** · *Compromised Pod* · A workload able to choose packet headers claims another source address on its managed interface. | **Critical** · A forged source could be treated as a tenant member or a trusted host. | **Partial** · The [veth program](../pkg/ebpf/bpf/tc_router.c) requires the source IPv4 entry to match the ingress interface index. A trusted host path uses different checks. | **P0 · Network** · D1 used ordinary clients. Only code inspection supports this specific defence. Confirm actual capabilities and hook coverage. Require independent evidence of source rejection for each allowed runtime. |
-| **R05 · Claim another tenant’s identity** · *Virtual admin* · Red assigns Blue’s tenant label to its own workload or Service, or copies a Blue Service name. | **Critical** · The workload acquires a Blue attachment or a grant for Blue’s endpoints. | **Partial** · [Host binding](../pkg/tenantmeta/metadata.go) overrides labels in a registered Namespace. [Admission](../config/admission/vcluster-namespace.yaml), CNI and compilation check the binding. | **P0 · Platform** · S11–S12 covered Service names and labels. [Unit tests](../internal/cniserver/request_test.go) cover CNI ownership. Live Pod relabeling remains open. Prohibit untrusted writes in legacy Namespaces. Verify projected Pod updates and unchanged attachment identity. |
+| **R05 · Claim another tenant’s identity** · *Virtual admin* · Red assigns Blue’s tenant label to its own workload or Service, or copies a Blue Service name. | **Critical** · The workload acquires a Blue attachment or a grant for Blue’s endpoints. | **Partial** · [Tenant resolution](../pkg/tenantmeta/metadata.go) rejects Pod-supplied tenant identity. [Admission](../config/admission/vcluster-namespace.yaml), CNI and compilation use the host Namespace binding. Service labels cannot confer membership. | **P0 · Platform** · S11–S12 covered Service names and labels. [Unit tests](../internal/cniserver/request_test.go) cover CNI ownership. Live Pod relabeling remains open. Verify projected Pod updates and unchanged attachment identity. |
 | **R11 · Redirect a Service to a foreign Pod** · *Host slice writer* · A writer or faulty controller supplies an EndpointSlice pointing Blue’s VIP at a Red Pod. | **Critical** · Blue sends data to Red while believing it reached a Blue Service. | **Tested** · The [compiler](../internal/servicepolicy/policy.go) checks slice manager, Service UID, selector and live Pod UID, IP, readiness and ports. Inconsistent slices can withdraw the grant. | **P1 · Platform** · [S7](service-review-findings.md#automatic-withdrawal-and-recovery) used a privileged host fixture. Neither backend received data during withdrawal. Access recovered after removal. Restrict slice writers. Confirm the synced object set. A tenant’s host write rights require a separate check. |
 
 ### Reuse a withdrawn permission
@@ -373,20 +373,22 @@ service account, reading logs or connecting to a running container.
 | What the operator must establish | What to verify |
 | --- | --- |
 | Host authority stays with the platform | Tenants receive only their virtual kubeconfig. Keep the HTTPS Tenant API provisioning token and host credentials with operators. Check effective host RBAC, including impersonation, workload creation, EndpointSlices, Node metadata and admission configuration. The provisioner can manage sensitive objects inside enrolled Namespaces. |
-| Registration and workload restrictions are enforced | Use a dedicated host Namespace per vCluster. Verify the Namespace, Service, native API Pod and worker eligibility policies, their Deny bindings, the Pod CREATE webhook, its CA and effective host Pod Security Admission. Check exemptions for the syncer and target Namespace. Review existing Pods and tolerations before enrollment. |
+| Registration and workload restrictions are enforced | Use a dedicated host Namespace per vCluster. Verify the Namespace, Service, native API Pod and worker eligibility policies, their Deny bindings, the Pod CREATE and UPDATE webhook, its CA and effective host Pod Security Admission. Check exemptions for the syncer and target Namespace. Review existing Pods and tolerations before enrollment. |
 | Workers retain exclusive control of enforcement | Use the MisoKube CNI and Service-aware traffic control (TC) programs on every participating Linux worker, with iptables kube-proxy. Keep host networking, host mounts, BPF administration, the CNI socket and host network administration outside tenant control. Verify no competing rules overwrite reserved marks or detach hooks. |
 | Underlay and platform ingress are restricted | Allow VXLAN only between participating workers with source anti-spoofing enforced by infrastructure. Limit virtual API NodePorts to authorized client networks and enforce API authentication. Fence lost workers before deleting their Node records or reusing addresses. |
 
-**Legacy Namespaces matter to this claim.** In an unbound host Namespace,
-[tenant resolution](../pkg/tenantmeta/metadata.go) can fall back to a Pod
-label. Untrusted users must have no path to create workloads there. Confirm
-that the syncer can project workloads only into its authorized host scope.
+[Tenant resolution](../pkg/tenantmeta/metadata.go) requires the host Namespace
+labels `misokube.com/managed: "true"` and `misokube.com/tenant: NAME` for tenant
+workloads. A Pod carrying `misokube.com/tenant` or `misokube.io/tenant` as a
+label or annotation is rejected. Confirm that the syncer can project workloads
+only into its authorized host scope.
 
 | Deployment path | Identity and consequences |
 | --- | --- |
 | Registered vCluster | A valid, non-default Namespace binding and matching release registration select the tenant. Ordinary workload egress outside approved paths is denied on the managed path. Host DNS is opt-in. This is the target profile. |
 | Bound host Namespace without vCluster registration | The binding still determines ownership. The [legacy egress](../internal/servicepolicy/egress.go) and [host DNS](../internal/servicepolicy/dns.go) rules differ. A host-native test cannot establish virtual API or syncer isolation. |
-| Unbound host Namespace or host `kube-system` | Legacy Pod labels or the default identity apply. Host `kube-system` always resolves to default. Keep these paths under platform control. |
+| Unenrolled application Namespace | Pod admission and CNI ADD reject the missing binding. [Migrate existing workloads](production-install.md#enroll-and-migrate-tenant-namespaces) before upgrading. |
+| Infrastructure Namespace | Only `default`, `kube-system`, `kube-public`, `kube-node-lease` and `misokube-system` receive the default identity. Keep these Namespaces under platform control. |
 | Host process, `hostNetwork` Pod, unmanaged or secondary interface | A packet may never traverse the managed Pod hooks. Treat this as a separate path. Prohibit tenant access or document and validate independent isolation. |
 
 The [enrollment script](../hack/install/enroll-tenant.sh) defaults to
@@ -456,13 +458,16 @@ to a replacement allocation differs from a delayed reply on an old flow.
 
 ### How the checks compose
 
-1. **Establish authority (I1).** The host Namespace label
-   `misokube.com/tenant` and annotation `misokube.com/vcluster` must agree.
-   Admission prevents reassignment of a registered Namespace. The Pod
-   webhook runs on creation. Workload labels may change later. CNI ADD
+1. **Establish authority (I1).** A vCluster's `misokube.com/vcluster`
+   annotation must match the host Namespace's tenant label. Admission
+   freezes the tenant binding and prevents adding, changing or removing
+   the registration. A caller authorized to create Tenants and update the
+   Namespace may add a missing managed label during migration. The Pod
+   webhook checks tenant identity on CREATE and UPDATE. CNI ADD
    checks the Pod UID, binding and worker assignment, and the policy
-   compiler independently resolves ownership. On restart the NodeAgent
-   reconciles surviving allocations by Pod UID.
+   compiler independently resolves ownership. At startup and during
+   policy refresh, the NodeAgent checks surviving allocations by Pod UID
+   and revokes invalid attachments.
    [Namespace policy](../config/admission/vcluster-namespace.yaml) ·
    [Webhook](../internal/webhook/registration.go) ·
    [CNI ADD](../internal/cniserver/request.go) ·
@@ -515,8 +520,9 @@ to a replacement allocation differs from a delayed reply on an old flow.
    checks every two seconds and maintains `misokube.com/policy-ready` and
    the inverse `misokube.com/policy-unavailable=true:NoSchedule` taint.
    Admission keeps the stable tenant selector and rejects tenant tolerations
-   for that taint at creation and update, including wildcards. The host
-   checks the Namespace even when the Pod has no tenant label. ADD checks
+   for that taint at creation and update, including wildcards. For scheduled
+   Pod updates the webhook verifies the Node's tenant membership and the
+   Tenant's assigned workers. ADD checks
    live host objects and an independent 30-second local deadline. A fence
    during ADD invalidates that attempt even if recovery finishes before the
    last check. The agent attempts local rollback. DEL works without the API.
@@ -584,6 +590,14 @@ break connectivity. Verify peer cleanup, source validation and the
 receiver's independent decision separately. The default MTU of 1,450
 bytes must fit the effective underlay including encapsulation. A successful
 small request establishes little about larger frames, offloads or fragments.
+
+The NodeAgent audits the kernel peer identity map on routing events and
+on a two-second timer. Local attachment checks require a successful audit
+less than six seconds old. A change confined to the peer map can therefore
+affect traffic before detection. The freshness gate controls admission and
+policy publication. It cannot revoke packets already in flight or make a
+compromised worker trustworthy. See [routing verification](performance.md)
+for the fields checked, repair ordering and limits of this evidence.
 
 ### What a partition can and cannot guarantee
 
@@ -684,12 +698,21 @@ directories and all mount paths too. A filesystem check cannot authenticate
 a specific process running as root. [Permission tests](../pkg/transport/uds/permissions_test.go)
 
 The [daemon startup path](../cmd/daemon/run.go) opens durable state, installs
-a deny-only Service guard and waits for initial reconciliation before exposing
-the CNI service. Protect `/var/lib/cni/tenantcni/ipam` across restarts. It holds
+a deny-only Service guard and restores local owners. The socket accepts DEL
+while the first policy publication is pending. ADD and STATUS require a
+verified tunnel, a converged endpoint map and fresh policy. A change to
+either routing or endpoint readiness invalidates the previous attachment
+interval. The worker must publish again before allowing ADD.
+
+Protect `/var/lib/cni/tenantcni/ipam` across restarts. It holds
 allocation state, including Service generation records. Do not discard it to
 resolve a generation error while old conntrack state may still be active.
-Preserve packet-mark bit 29 and conntrack-mark bits 16–30. They live in
-different fields. Check for interactions with host firewalls, other network
+Reserve packet-mark bits 28 and 29 and conntrack-mark bits 16–30. The
+receiving worker sets bit 28 on the authorized VXLAN path into Linux.
+An nftables prerouting rule checks and clears it before conntrack, so
+removing the ingress filter alone cannot authorize an unmarked packet.
+This assumes a trusted worker, intact guard rules and exclusive mark use.
+Check for interactions with host firewalls, other network
 software and restored state.
 [Generation records](../internal/servicepolicy/generation.go) ·
 [Mark ownership](../internal/servicepolicy/guard.go)
@@ -741,7 +764,7 @@ kubectl --context "${HOST:?set the host context}" get namespace kube-system \
 kubectl --context "$HOST" get validatingadmissionpolicybindings \
   -o 'custom-columns=NAME:.metadata.name,POLICY:.spec.policyName,ACTIONS:.spec.validationActions'
 kubectl --context "$HOST" get mutatingwebhookconfiguration misokube-pod-admission \
-  -o 'custom-columns=HOOKS:.webhooks[*].name,FAILURE:.webhooks[*].failurePolicy'
+  -o 'custom-columns=HOOKS:.webhooks[*].name,FAILURE:.webhooks[*].failurePolicy,OPERATIONS:.webhooks[*].rules[*].operations'
 kubectl --context "$HOST" get nodes \
   -o 'custom-columns=NODE:.metadata.name,UID:.metadata.uid,TAINTS:.spec.taints'
 kubectl --context "$HOST" -n misokube-system get leases -l misokube.com/policy-heartbeat=true \
@@ -750,10 +773,19 @@ kubectl --context "$HOST" -n misokube-system get leases -l misokube.com/policy-h
 ```
 
 Expect Deny bindings for `misokube-vcluster-namespace`,
-`misokube-vcluster-services`, `misokube-vcluster-api-pods` and
-`misokube-worker-eligibility`. Both `pods.misokube.com` and
-`tenant-namespace-pods.misokube.com` must fail closed. Inspect their
-actual rules, selectors, service targets and CA as well as their names.
+`misokube-vcluster-services`, `misokube-vcluster-api-pods`,
+`misokube-platform-workloads` and
+`misokube-worker-eligibility`. Expect one `pods.misokube.com` webhook in
+`misokube-pod-admission`, with failure policy `Fail` for Pod CREATE and
+UPDATE. Check that no object or Namespace selector limits its coverage.
+In `misokube-system` compare the sole recovery condition against the
+[registered expression](../internal/webhook/registration.go). The exception
+depends on the trusted controller username, owner reference and Pod spec.
+The [platform policy](../config/admission/platform.yaml) reserves workload
+writes and forbids tenant identity on these Pods. Restrict impersonation,
+controller credentials, Secret access, exec, deletion and admission policy
+administration through RBAC. A disruption budget only limits evictions.
+Verify the Service target and CA against the expected configuration.
 An old webhook CA private key is recoverable from branch history. Treat
 that key as public. Run the [webhook trust check](webhook-credential-exposure.md#check-an-installation).
 A `MATCH` requires replacement. Resolve `UNKNOWN` before relying on
@@ -851,9 +883,9 @@ automatically to another revision or deployment.
 
 | Traffic or event | Enforcement and evidence | What remains open |
 | --- | --- | --- |
-| Pod identity and placement (I1, I6) | Unit tests check Namespace precedence at admission, CNI and recompilation, disallowed placement, `hostNetwork` and termination. Live S12 changes a **Service** label. | Live Pod metadata updates, attempted host rebinding, privilege restrictions and the resulting attachment seen by each worker. |
+| Pod identity and placement (I1, I6) | Unit tests check Namespace binding, rejection of Pod identity claims, disallowed placement, `hostNetwork` and termination. Live S12 changes a **Service** label. | Live Pod metadata updates, attempted host rebinding, privilege restrictions and the resulting attachment seen by each worker. |
 | Direct Pod IP and headless lookup (I2–I3) | TC and the Linux forward guard handle direct TCP/UDP. Live D1 checks both placements and D5 checks direct and translated flows together. A resolved headless backend IP takes the direct path. | Independent source validation at each hook, including abnormal source identities and a separate headless lookup case. |
-| Service VIP and replies (I4–I5) | Live S1–S4, S7–S11 and L1 cover ownership, translation, endpoint withdrawal and replacement. The [held-reply tests](service-review-findings.md#service-vip-reuse) cover revocation. S7 uses a privileged host fixture. | A Pod reaching itself through its own Service (hairpin), and delivery during concurrent replacement and delayed worker updates. |
+| Service VIP and replies (I4–I5) | Live S1–S4, S7–S11 and L1 cover ownership, translation, endpoint withdrawal and replacement. The [archived held-reply tests](service-review-findings.md#service-vip-reuse) cover revocation under the earlier rules. S7 uses a privileged host fixture. | Recheck the [revised fixture](../hack/e2e/service-policy.py) with immutable bindings and an extra EndpointSlice to trigger grant withdrawal. Check a Pod reaching itself through its own Service (hairpin), and delivery during concurrent replacement and delayed worker updates. |
 | Tenant DNS, host DNS, API and metrics (I7) | Live S5–S6 and D2–D4 check resolver answers and TCP reachability. Shared DNS is opt-in and may expose host records. Host Metrics Server and API access are denied to ordinary tenant Pods in D3. | Absence of backend delivery for client-only checks, DNS information flow, and authorization inside every shared application. |
 | Node addresses, external egress and exposure (I7) | Registered workload egress outside permitted paths is denied by the host guard. Admission limits tenant Services to ClusterIP and ExternalName and rejects external IPs. An ExternalName supplies a name only. The registered API NodePort is a platform exception. | Live exposure denials for tenant NodePort, LoadBalancer and host ports, and independent checks of node, external, and platform ingress restrictions. Host-originated traffic belongs to the trusted platform. |
 | VXLAN, neighbor state and packet size (I2–I3) | The [routing controller](../internal/noderouting/routing.go) installs forwarding database (FDB) entries, neighbors and routes in order, and cleans up in reverse. Live worker scenarios check routes and FDB. Default veth and tunnel MTU is 1,450 bytes. | Validate underlay admission, stale neighbors, path MTU limits, fragmentation and reassembly. Successful remote delivery alone cannot establish receiver rejection. |

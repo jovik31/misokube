@@ -15,6 +15,7 @@ import (
 // +kubebuilder:resource:shortName=tn
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster
+// +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 56 || (oldSelf.hasValue() && self.metadata.name == oldSelf.value().metadata.name)",optionalOldSelf=true,message="Tenant names must be at most 56 characters to fit the tenant Node label"
 // Tenant is a specification for a Tenant resource
 type Tenant struct {
 	metav1.TypeMeta   `json:",inline"`

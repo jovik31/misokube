@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 if [[ $# != 2 || -z "$1" || -z "$2" ]]; then
     printf '%s\n' 'Usage: preflight.sh CONTEXT IPV4_POD_CIDR' >&2
@@ -17,7 +18,7 @@ k -n default get service kubernetes -o json > "$workspace/api-service"
 k get servicecidr kubernetes -o json > "$workspace/service-cidr"
 k -n kube-system get configmap kube-proxy -o json > "$workspace/kube-proxy"
 k get namespaces -o json > "$workspace/namespaces"
-k get pods --all-namespaces -l app=vcluster -o json > "$workspace/api-pods"
+k get pods --all-namespaces -o json > "$workspace/pods"
 k get statefulsets,replicasets,deployments --all-namespaces -o json > "$workspace/controllers"
 k get endpointslices --all-namespaces -o json > "$workspace/endpoint-slices"
 
@@ -74,6 +75,37 @@ for node in nodes:
 def objects(name):
     return json.loads((root / name).read_text())["items"]
 
+# A rolling upgrade needs one extra hostname for the hostNetwork endpoint.
+# Estimate scheduling constraints, leaving capacity decisions to Kubernetes.
+def webhook_candidate(node):
+    spec = node["spec"]
+    if node["metadata"].get("deletionTimestamp") or spec.get("unschedulable"):
+        return False
+    if not any(c["type"] == "Ready" and c["status"] == "True" for c in node["status"].get("conditions", [])):
+        return False
+    for taint in spec.get("taints", []):
+        if taint["effect"] == "NoExecute" or (taint["effect"] == "NoSchedule" and
+                taint["key"] not in ("node-role.kubernetes.io/control-plane", "misokube.com/policy-unavailable")):
+            return False
+    return True
+
+pods = objects("pods")
+if any(c["metadata"]["namespace"] == "misokube-system" and c["metadata"]["name"] == "orchestrator"
+       and c["kind"] == "Deployment" for c in objects("controllers")):
+    occupied = {pod["spec"].get("nodeName") for pod in pods
+                if pod.get("status", {}).get("phase") not in ("Succeeded", "Failed") and
+                (any(p.get("hostPort") == 8443 and p.get("protocol", "TCP") == "TCP"
+                     for c in pod["spec"]["containers"] for p in c.get("ports", [])) or
+                 (pod["metadata"]["namespace"] == "misokube-system" and
+                  pod["metadata"].get("labels", {}).get("app") == "orchestrator"))}
+    hostnames = {node["metadata"]["labels"].get("kubernetes.io/hostname") for node in nodes
+                 if node["metadata"]["name"] in occupied}
+    eligible = {node["metadata"]["labels"].get("kubernetes.io/hostname") for node in nodes
+                if webhook_candidate(node)} - {None, ""}
+    if len(eligible) < 3 or not (eligible - hostnames):
+        print("Warning: insufficient eligible hostnames or no spare TCP 8443 for the webhook rollout. "
+              "Provide a third host before upgrading.", file=sys.stderr)
+
 def owner_of(obj):
     owners = [owner for owner in obj["metadata"].get("ownerReferences", []) if owner.get("controller")]
     return owners[0] if len(owners) == 1 else {}
@@ -87,8 +119,10 @@ controllers = {
     for obj in objects("controllers")
 }
 verified = {}
-for pod in objects("api-pods"):
+for pod in pods:
     metadata = pod["metadata"]
+    if metadata.get("labels", {}).get("app") != "vcluster":
+        continue
     namespace = metadata["namespace"]
     release = registered.get(namespace)
     if not release or metadata["labels"].get("release") != release:

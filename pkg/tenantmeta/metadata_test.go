@@ -4,95 +4,110 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-func TestRegisteredNamespaceRequiresConsistentTenantBinding(t *testing.T) {
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-		Namespace: "tenant-namespace", Labels: map[string]string{PodTenantLabel: "other"},
+func TestTenantForPodUsesOnlyTrustedNamespaceBinding(t *testing.T) {
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "tenant-namespace",
+		Labels: map[string]string{
+			NamespaceManagedLabel: "true",
+			NamespaceTenantLabel:  "tenant-a",
+		},
 	}}
-	for _, test := range []struct {
-		name   string
-		labels map[string]string
-	}{
-		{name: "missing"},
-		{name: "different live tenant", labels: map[string]string{NamespaceTenantLabel: "other"}},
-		{name: "default identity", labels: map[string]string{NamespaceTenantLabel: DefaultTenant}},
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: namespace.Name}}
+	if got, err := TenantForPod(pod, namespace); err != nil || got != "tenant-a" {
+		t.Fatalf("TenantForPod() = %q, %v; want tenant-a", got, err)
+	}
+
+	for name, mutate := range map[string]func(*corev1.Pod){
+		"forged label":      func(pod *corev1.Pod) { pod.Labels = map[string]string{PodTenantLabel: "tenant-b"} },
+		"legacy label":      func(pod *corev1.Pod) { pod.Labels = map[string]string{LegacyTenantLabel: "tenant-b"} },
+		"forged annotation": func(pod *corev1.Pod) { pod.Annotations = map[string]string{PodTenantAnnotation: "tenant-b"} },
+		"legacy annotation": func(pod *corev1.Pod) { pod.Annotations = map[string]string{LegacyTenantAnnotation: "tenant-b"} },
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-				Name: pod.Namespace, Labels: test.labels, Annotations: map[string]string{VClusterAnnotation: "registered"},
-			}}
-			if tenant, err := TenantForPod(pod, namespace); err == nil || tenant != "" {
-				t.Fatalf("got tenant %q, err %v; want an invalid registration error", tenant, err)
+		t.Run(name, func(t *testing.T) {
+			forged := pod.DeepCopy()
+			mutate(forged)
+			if got, err := TenantForPod(forged, namespace); err == nil || got != "" {
+				t.Fatalf("TenantForPod() = %q, %v; want forged identity rejected", got, err)
 			}
 		})
 	}
 }
 
-func TestResolvePodTenant(t *testing.T) {
+func TestBoundTenantRequiresManagedBindingExceptInfrastructure(t *testing.T) {
 	tests := []struct {
 		name      string
 		namespace string
 		labels    map[string]string
 		want      string
+		wantError bool
 	}{
-		{
-			name:      "explicit tenant",
-			namespace: "application",
-			labels: map[string]string{
-				PodTenantLabel: "tenant-a",
-			},
-			want: "tenant-a",
-		},
-		{
-			name:      "unlabeled pod uses default tenant",
-			namespace: "application",
-			labels:    nil,
-			want:      DefaultTenant,
-		},
-		{
-			name:      "empty tenant label uses default tenant",
-			namespace: "application",
-			labels: map[string]string{
-				PodTenantLabel: "",
-			},
-			want: DefaultTenant,
-		},
-		{
-			name:      "kube-system pod uses default tenant",
-			namespace: "kube-system",
-			labels:    nil,
-			want:      DefaultTenant,
-		},
-		{
-			name:      "kube-system overrides explicit tenant label",
-			namespace: "kube-system",
-			labels: map[string]string{
-				PodTenantLabel: "tenant-a",
-			},
-			want: DefaultTenant,
-		},
-		{
-			name:      "tenant label is trimmed",
-			namespace: "application",
-			labels: map[string]string{
-				PodTenantLabel: "  tenant-a  ",
-			},
-			want: "tenant-a",
-		},
+		{name: "unbound workload namespace", wantError: true},
+		{name: "tenant label without managed marker", labels: map[string]string{NamespaceTenantLabel: "tenant-a"}, wantError: true},
+		{name: "managed without tenant", labels: map[string]string{NamespaceManagedLabel: "true"}, wantError: true},
+		{name: "reserved system tenant", labels: map[string]string{NamespaceManagedLabel: "true", NamespaceTenantLabel: "system"}, wantError: true},
+		{name: "infrastructure name with workload binding", namespace: "default", labels: map[string]string{NamespaceManagedLabel: "true", NamespaceTenantLabel: "blue"}, wantError: true},
+		{name: "unmanaged storage addon", namespace: "local-path-storage", wantError: true},
+		{name: "default is explicit infrastructure allowlist", namespace: "default", want: DefaultTenant},
+		{name: "kube-system is explicit infrastructure allowlist", namespace: "kube-system", want: DefaultTenant},
+		{name: "enrolled tenant", labels: map[string]string{NamespaceManagedLabel: "true", NamespaceTenantLabel: "tenant-a"}, want: "tenant-a"},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := ResolvePodTenant(tt.namespace, tt.labels)
-			if got != tt.want {
-				t.Fatalf("got %q, want %q", got, tt.want)
+			namespaceName := tt.namespace
+			if namespaceName == "" {
+				namespaceName = "tenant-namespace"
+			}
+			namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespaceName, Labels: tt.labels}}
+			got, err := BoundTenant(namespace)
+			if (err != nil) != tt.wantError || got != tt.want {
+				t.Fatalf("BoundTenant() = %q, %v; want %q, error=%v", got, err, tt.want, tt.wantError)
 			}
 		})
+	}
+}
+
+func TestRegisteredNamespaceRequiresConsistentTenantBinding(t *testing.T) {
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "app", Labels: map[string]string{NamespaceManagedLabel: "true"},
+		Annotations: map[string]string{VClusterAnnotation: "registered"},
+	}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns.Name}}
+	for _, claimed := range []string{"", "other", DefaultTenant} {
+		ns.Labels[NamespaceTenantLabel] = claimed
+		if got, err := TenantForPod(pod, ns); err == nil || got != "" || RegisteredVCluster(ns) != "" {
+			t.Fatalf("mismatched registration accepted for %q: %q, %v", claimed, got, err)
+		}
+	}
+	ns.Labels[NamespaceTenantLabel] = "registered"
+	if got := RegisteredVCluster(ns); got != "registered" {
+		t.Fatalf("valid registration rejected: %q", got)
+	}
+	pod.Namespace = "different"
+	if _, err := TenantForPod(pod, ns); err == nil {
+		t.Fatal("Pod from a different Namespace accepted")
+	}
+}
+
+func TestPodsInDifferentNamespacesCanShareOneTrustedTenant(t *testing.T) {
+	for _, name := range []string{"app-a", "app-b"} {
+		namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name: name,
+			Labels: map[string]string{
+				NamespaceManagedLabel: "true",
+				NamespaceTenantLabel:  "tenant-blue",
+			},
+		}}
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: name}}
+		if got, err := TenantForPod(pod, namespace); err != nil || got != "tenant-blue" {
+			t.Fatalf("Namespace %q resolved to %q, %v; want tenant-blue", name, got, err)
+		}
 	}
 }
 
@@ -107,9 +122,33 @@ func TestNodeTenantLabel(t *testing.T) {
 	}
 }
 
-func TestNodeTenantLabelRejectsInvalidName(t *testing.T) {
-	if _, err := NodeTenantLabel(""); err == nil {
-		t.Fatal("expected error for empty tenant name")
+func TestNamespaceBindingFitsNodeLabel(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		valid bool
+	}{
+		{strings.Repeat("x", 56), true},
+		{strings.Repeat("x", 57), false},
+		{"app.team", true},
+		{" app.team ", false},
+		{"Uppercase", false},
+		{"app..team", false},
+		{"", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := NodeTenantLabel(tt.name)
+			if (err == nil) != tt.valid {
+				t.Fatalf("NodeTenantLabel(%q) error = %v", tt.name, err)
+			}
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+				Name: "workloads", Labels: map[string]string{
+					NamespaceManagedLabel: "true", NamespaceTenantLabel: tt.name,
+				},
+			}}
+			if got, err := BoundTenant(ns); (err == nil) != tt.valid || (tt.valid && got != tt.name) {
+				t.Fatalf("BoundTenant() = %q, %v", got, err)
+			}
+		})
 	}
 }
 

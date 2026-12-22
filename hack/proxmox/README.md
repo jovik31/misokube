@@ -2,7 +2,8 @@
 
 Start from the repository root or the extracted directory that contains
 `hack/`. The full lab ZIP includes the image build sources. With the operator
-ZIP and a trusted `images.json`, skip publishing and start at installation.
+ZIP, use the matching public release bundle or a trusted private `images.json`
+and start at installation.
 The [lab script](lab.py) uses Kubernetes APIs. It leaves the Proxmox VMs,
 Kubernetes control plane and worker membership in place. Use a dedicated lab.
 Review the [VM trust and credential requirements](../../docs/threat-model.md#existing-vm-lab-and-private-docker-hub)
@@ -52,18 +53,29 @@ API IPv4 reachable by the vCluster syncers on TCP 6443. `--external-host` is
 the node IP or DNS name reachable from the operator for the allocated HTTPS
 NodePorts. Restrict those ports to trusted clients and UDP 4789 to the workers.
 
-For a **public** release, place the verified `images.json` in the current
-directory and use the command below. For **private** images, replace
-`--public` with `--pull-user myreader`.
+Choose one image source. Start with a clean shell to avoid mixing previous
+image or chart overrides with the selected release.
+
+- **Public release.** [Verify the complete bundle](../../docs/production-install.md#install-a-published-build)
+  and keep all files together. Use an operator ZIP or checkout from the same
+  commit. Copy `MISOKUBE_RELEASE_SHA256` from the protected GitHub publish job
+  summary for that exact run attempt. Deriving it from the download would
+  defeat the independent check. Keep both exports below for repeat tests.
+- **Private build.** Use the digest file transferred by your publisher.
+  Replace the first two exports below with `export MISOKUBE_IMAGES_FILE="$PWD/images.json"`
+  and replace `--public` with `--pull-user myreader`. Leave
+  `MISOKUBE_RELEASE_SHA256` unset.
 
 ```bash
+export MISOKUBE_RELEASE_SHA256='<paste the 64 hex characters from the publish job>'
+export MISOKUBE_IMAGES_FILE=/secure/release/images.json
 export KUBECONFIG=/etc/kubernetes/admin.conf
 kubectl config get-contexts
 HOST=$(kubectl config current-context)
 kubectl --context "$HOST" get nodes -o wide
 
 python3 hack/proxmox/lab.py install \
-  --context "$HOST" --images images.json --public \
+  --context "$HOST" --images "$MISOKUBE_IMAGES_FILE" --public \
   --pod-cidr 10.244.0.0/16 --api-ip 192.0.2.10 --external-host 192.0.2.11 \
   --lab-addons
 ```
@@ -78,14 +90,19 @@ also need access to the public vCluster, DNS, storage, metrics and probe images.
 
 The command runs these steps in order.
 
-1. Check host networking, required APIs, node roles and image access.
+1. Validate the selected images and render the installation before writing
+   cluster resources. For official releases this verifies the pinned bundle,
+   installer and bootstrap manifests. Check host networking, required APIs,
+   node roles and image access.
 2. Generate lab TLS certificates for the webhook and Tenant API and a random
    operator bearer token. The serving certificates last 90 days. Protect and
    back up `~/.kube/misokube/.lab-<host-uid>/`, including the CA private key.
 3. Install the CRD, default Tenant, permissions, CNI, NodeAgents, orchestrator,
    admission controls and Tenant API. Wait for healthy workers and node metrics.
-4. Run the temporary cross-worker host test. Create `blue` and `red` on all
-   eligible workers. Each receives its own vCluster, retained PVC and kubeconfig.
+4. Verify all four running image digests, including the completed CNI
+   installers, then run the temporary cross-worker host test. Create `blue`
+   and `red` on all eligible workers. Each receives its own vCluster,
+   retained PVC and kubeconfig.
 5. Run the eight tenant checks. Create and probe a separate HTTP Service in
    each vCluster using Pod IP, ClusterIP and Service DNS.
 
@@ -99,7 +116,10 @@ For a disposable lab using self-signed kubelet certificates, explicitly add
 `--insecure-kubelet-tls` when installing the add-ons. This disables that
 verification for Metrics Server. Existing add-ons keep their settings.
 
-Use `--skip-demo` to stop after platform readiness. Use `--cleanup` to remove
+Use `--skip-demo` to stop after platform readiness. This also skips runtime
+digest verification. Run `bash hack/proxmox/test-services.sh host "$HOST"`
+with the same exports to perform that check separately.
+Use `--cleanup` to remove
 the two Service demo Namespaces after testing. The tenants and storage persist.
 The default keeps the Services and prints an inspection and cleanup command
 for each. A failed run exits nonzero and leaves installed resources available
@@ -108,6 +128,11 @@ for diagnosis.
 ## Run again or use an installed platform
 
 Use `demo` after a successful install or to resume after a failed test.
+Restore the original image exports first. Without them the host test checks
+consistency against the live controllers alone. Runtime `imageID` must include
+the pinned digest. Config IDs or a platform digest different from a pinned
+image index will fail [runtime verification](../../docs/production-install.md#verify-the-installation).
+
 The same operator can reuse kubeconfigs recorded for this host. Each run
 creates new Service demo Namespaces. For an independently installed platform,
 set `TENANT_API_CA` and `TENANT_API_TOKEN_FILE` as in step 2 below. Use new
@@ -119,7 +144,7 @@ python3 hack/proxmox/lab.py demo --context "$HOST" --cleanup
 ```
 
 If platform installation itself failed, correct the failing dependency and
-repeat `install` with the original release file, local state and settings.
+repeat `install` with the original release inputs, local state and settings.
 The installer checks the platform Namespace UID before resuming. It does
 not reset Kubernetes, remove another CNI or delete existing tenants.
 The following sections cover individual stages and troubleshooting.

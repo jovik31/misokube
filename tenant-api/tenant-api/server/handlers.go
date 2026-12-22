@@ -87,16 +87,25 @@ func CreateTenantHandler(c *gin.Context) {
 		})
 		return
 	}
-	if err := k8s.CheckNamespace(c.Request.Context(), client, namespace, req.Name); err != nil {
+	dynClient, err := k8s.NewDynamicClient()
+	if err != nil {
+		log.Println("Dynamic Client Error:", err)
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+
+	ctx := c.Request.Context()
+	target, err := k8s.NewProvisioning(ctx, client, dynClient, req.Name)
+	if err != nil {
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		return
 	}
 
-	if err := k8s.CheckVClusterStorage(c.Request.Context(), client, req.Name, namespace); err != nil {
+	if err := k8s.CheckVClusterStorage(ctx, client, req.Name, namespace); err != nil {
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		return
 	}
-	if err := k8s.CheckVClusterUpgrade(c.Request.Context(), req.Name, namespace); err != nil {
+	if err := k8s.CheckVClusterUpgrade(ctx, req.Name, namespace); err != nil {
 		if errors.Is(err, k8s.ErrVClusterUpgrade) {
 			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 			return
@@ -106,36 +115,33 @@ func CreateTenantHandler(c *gin.Context) {
 		return
 	}
 
-	dynClient, err := k8s.NewDynamicClient()
+	err = target.EnsureTenant(ctx, req.Zones)
 	if err != nil {
-		log.Println("Dynamic Client Error:", err)
-		c.JSON(500, gin.H{"error": err.Error()})
-		return
-	}
-
-	err = k8s.EnsureTenant(c.Request.Context(), dynClient, req.Name, req.Zones)
-	if err != nil {
-		log.Println("Create CRD Error:", err)
+		if errors.Is(err, k8s.ErrProvisioningChanged) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
+		log.Println("Ensure Tenant error:", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
-	if err := k8s.WaitTenantAssigned(c.Request.Context(), dynClient, req.Name, 3*time.Minute); err != nil {
+	if err := target.WaitTenantAssigned(ctx, 3*time.Minute); err != nil {
 		log.Println("Tenant assignment error:", err)
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		return
 	}
 
-	nodePort, err := k8s.VClusterNodePort(c.Request.Context(), client, req.Name, namespace)
+	nodePort, err := k8s.VClusterNodePort(ctx, client, req.Name, namespace)
 	if err != nil {
 		log.Println("NodePort allocation error:", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
-	err = k8s.InstallVCluster(c.Request.Context(), req.Name, namespace, externalHost, hostAPI, nodePort)
+	err = target.InstallVCluster(ctx, externalHost, hostAPI, nodePort)
 	if err != nil {
-		if errors.Is(err, k8s.ErrVClusterUpgrade) {
+		if errors.Is(err, k8s.ErrVClusterUpgrade) || errors.Is(err, k8s.ErrProvisioningChanged) {
 			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 			return
 		}
@@ -144,16 +150,24 @@ func CreateTenantHandler(c *gin.Context) {
 		return
 	}
 
-	nodePort, err = k8s.WaitVClusterReady(c.Request.Context(), client, req.Name, namespace, 5*time.Minute)
+	nodePort, err = target.WaitVClusterReady(ctx, 5*time.Minute)
 	if err != nil {
+		if errors.Is(err, k8s.ErrProvisioningChanged) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
 		log.Println("vCluster readiness error:", err)
 		c.JSON(http.StatusGatewayTimeout, gin.H{"error": err.Error()})
 		return
 	}
 
 	endpoint := "https://" + net.JoinHostPort(externalHost, strconv.Itoa(int(nodePort)))
-	kubeconfig, err := k8s.GetVClusterKubeconfig(c.Request.Context(), client, req.Name, namespace, endpoint)
+	kubeconfig, err := target.GetVClusterKubeconfig(ctx, endpoint)
 	if err != nil {
+		if errors.Is(err, k8s.ErrProvisioningChanged) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
 		log.Println("vCluster kubeconfig error:", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return

@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: misokube-tenant-a
+  labels:
+    misokube.com/managed: "true"
+    misokube.com/tenant: tenant-a
+    pod-security.kubernetes.io/enforce: baseline
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: misokube-tenant-b
+  labels:
+    misokube.com/managed: "true"
+    misokube.com/tenant: tenant-b
+    pod-security.kubernetes.io/enforce: baseline

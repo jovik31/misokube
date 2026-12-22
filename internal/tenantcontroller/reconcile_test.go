@@ -145,11 +145,14 @@ func containsString(values []string, want string) bool {
 
 func TestTenantDeletionWaitsForBoundNamespaceWithNoPods(t *testing.T) {
 	ctx := context.Background()
+	now := metav1.Now()
 	tenant := &misokubev1.Tenant{ObjectMeta: metav1.ObjectMeta{
-		Name: "tenant-a", Finalizers: []string{tenantFinalizer},
+		Name: "tenant-a", Finalizers: []string{tenantFinalizer}, DeletionTimestamp: &now,
 	}}
 	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-		Name: "misokube-tenant-a", Labels: map[string]string{tenantmeta.NamespaceTenantLabel: tenant.Name},
+		Name: "misokube-tenant-a", Labels: map[string]string{
+			tenantmeta.NamespaceManagedLabel: "true", tenantmeta.NamespaceTenantLabel: tenant.Name,
+		},
 	}}
 	kube := fake.NewClientset(namespace)
 	tenants := misokubefake.NewSimpleClientset(tenant)

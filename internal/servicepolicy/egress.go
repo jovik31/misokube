@@ -54,7 +54,8 @@ func indexVClusterWorkloads(input policyInputs) vclusterWorkloads {
 	return workloads
 }
 
-// compileEgress preserves direct egress in legacy namespaces. A registered
+// compileEgress preserves direct egress for infrastructure and enrolled
+// native workloads. A registered
 // vCluster only gets a direct host API route for its verified syncer Pod.
 func compileEgress(tenants []*misokubev1.Tenant, namespaces []*corev1.Namespace, pods []*corev1.Pod,
 	local []LocalPod, workloads vclusterWorkloads,
@@ -64,12 +65,13 @@ func compileEgress(tenants []*misokubev1.Tenant, namespaces []*corev1.Namespace,
 	var out Policy
 	for source, pod := range verifiedLocalPods(local, byUID, byIP) {
 		namespace := byNamespace[pod.Namespace]
-		if !liveNamespace(namespace) {
+		owner, err := tenantmeta.BoundTenant(namespace)
+		if !liveNamespace(namespace) || err != nil {
 			continue
 		}
 		_, registered := namespace.Annotations[tenantmeta.VClusterAnnotation]
 		if !registered {
-			if _, bound := namespace.Labels[namespaceTenantLabel]; !bound || tenantOf(namespace, byTenant) != "" {
+			if owner == tenantmeta.DefaultTenant || tenantOf(namespace, byTenant) != "" {
 				out.LegacyEgress = append(out.LegacyEgress, source)
 			}
 		} else if release := tenantmeta.RegisteredVCluster(namespace); release != "" && tenantOf(namespace, byTenant) == release {

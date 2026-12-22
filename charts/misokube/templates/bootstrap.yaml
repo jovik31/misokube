@@ -1,0 +1,196 @@
+{{- if eq .Values.bootstrap "automatic" }}
+{{- if or (ne .Values.secrets.webhookTLS "misokube-webhook-tls") (ne .Values.secrets.tenantAPITLS "tenant-api-tls") (ne .Values.secrets.tenantAPIAuth "tenant-api-auth") }}
+  {{- fail "Custom Secret names require bootstrap: external" }}
+{{- end }}
+{{- $tenant := fromYaml (.Files.Get "files/default-tenant.yaml") }}
+{{- $_ := set $tenant.metadata "annotations" (dict "helm.sh/resource-policy" "keep") }}
+---
+{{ toYaml $tenant }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: misokube-renew-serving
+  namespace: {{ .Release.Namespace }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["misokube-serving-ca"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["misokube-webhook-tls", "tenant-api-tls"]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: misokube-renew-serving
+  namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: misokube-renew-serving
+subjects:
+  - kind: ServiceAccount
+    namespace: {{ .Release.Namespace }}
+    name: orchestrator-service-account
+{{- range $action := list "setup" "test" }}
+{{- $test := eq $action "test" }}
+{{- $name := printf "misokube-helm-%s" $action }}
+{{- $hook := ternary "test" "pre-install,pre-upgrade" $test }}
+{{- $policy := "before-hook-creation,hook-succeeded,hook-failed" }}
+{{- $annotations := dict "helm.sh/hook" $hook "helm.sh/hook-weight" "-10" "helm.sh/hook-delete-policy" $policy }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  annotations: {{ $annotations | toJson }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}
+  annotations: {{ $annotations | toJson }}
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["list"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["servicecidrs"]
+    resourceNames: ["kubernetes"]
+    verbs: ["get"]
+  {{- if $test }}
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["mutatingwebhookconfigurations"]
+    resourceNames: ["misokube-pod-admission"]
+    verbs: ["get"]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}
+  annotations: {{ $annotations | toJson }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $.Release.Namespace }}
+{{- range $namespace := list "kube-system" $.Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  annotations: {{ $annotations | toJson }}
+rules:
+  {{- if eq $namespace "kube-system" }}
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["kube-proxy"]
+    verbs: ["get"]
+  {{- else if $test }}
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+  {{- else }}
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["tenant-api-auth", "misokube-serving-ca"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["misokube-webhook-tls", "tenant-api-tls"]
+    verbs: ["get", "update"]
+  {{- if $.Release.IsInstall }}
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  {{- end }}
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  annotations: {{ $annotations | toJson }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  annotations:
+    helm.sh/hook: {{ $hook | quote }}
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: "before-hook-creation,hook-succeeded"
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: 120
+  serviceAccountName: {{ $name }}
+  hostNetwork: true
+  dnsPolicy: Default
+  {{- with $.Values.imagePullSecret }}
+  imagePullSecrets:
+    - name: {{ . }}
+  {{- end }}
+  tolerations:
+    - {key: node-role.kubernetes.io/control-plane, operator: Exists}
+    - {key: node.kubernetes.io/not-ready, operator: Exists}
+    - {key: node.kubernetes.io/network-unavailable, operator: Exists}
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - {key: node-role.kubernetes.io/control-plane, operator: Exists}
+  containers:
+    - name: {{ $action }}
+      image: {{ $.Values.images.orchestrator | quote }}
+      command: ["/orchestrator"]
+      args: ["--chart-action={{ ternary "test" (ternary "install" "upgrade" $.Release.IsInstall) $test }}"]
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+        seccompProfile:
+          type: RuntimeDefault
+      env:
+        - name: KUBERNETES_SERVICE_HOST
+          value: {{ $.Values.network.hostAPIIPv4 | quote }}
+        - name: KUBERNETES_SERVICE_PORT
+          value: "6443"
+        - name: CLUSTER_POD_CIDR
+          value: {{ $.Values.network.podCIDR | quote }}
+        {{- if $test }}
+        - name: DAEMON_IMAGE
+          value: {{ $.Values.images.daemon | quote }}
+        - name: CNI_IMAGE
+          value: {{ $.Values.images.cni | quote }}
+        - name: TENANT_API_IMAGE
+          value: {{ $.Values.images.tenantAPI | quote }}
+        - name: ORCHESTRATOR_IMAGE
+          value: {{ $.Values.images.orchestrator | quote }}
+        {{- end }}
+{{- end }}
+{{- end }}

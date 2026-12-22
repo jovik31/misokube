@@ -265,3 +265,42 @@ func TestReplaceRouteWithOnLinkGateway(t *testing.T) {
 		t.Fatalf("route flags = %#x, want RTNH_F_ONLINK", got.Flags)
 	}
 }
+
+func TestVXLANTableSnapshots(t *testing.T) {
+	oldRoutes, oldNeighbors := routeListFiltered, neighborList
+	t.Cleanup(func() { routeListFiltered, neighborList = oldRoutes, oldNeighbors })
+	routeListFiltered = func(int, *netlink.Route, uint64) ([]netlink.Route, error) {
+		return []netlink.Route{{
+			LinkIndex: 17,
+			Dst:       &net.IPNet{IP: net.ParseIP("10.244.1.52"), Mask: net.CIDRMask(24, 32)},
+			MTU:       1280,
+			Gw:        net.ParseIP("10.244.1.1"),
+			Flags:     unix.RTNH_F_ONLINK,
+		}}, nil
+	}
+	neighborList = func(index, family int) ([]netlink.Neigh, error) {
+		v := netlink.Neigh{
+			LinkIndex: index, Family: family, State: netlink.NUD_PERMANENT,
+			HardwareAddr: net.HardwareAddr{2, 0, 0, 0, 1, 2}, IP: net.ParseIP("10.244.1.1"),
+		}
+		other := v
+		other.State = netlink.NUD_REACHABLE
+		other.VNI = 999
+		other.IP = net.ParseIP("10.244.2.1")
+		return []netlink.Neigh{v, other}, nil
+	}
+	n := NewLinux()
+	routes, err := n.ListRoutes(17)
+	want := Route{Prefix: netip.MustParsePrefix("10.244.1.0/24"), Gateway: netip.MustParseAddr("10.244.1.1"), IfIndex: 17, OnLink: true, HasOverride: true}
+	if err != nil || len(routes) != 1 || routes[0] != want {
+		t.Fatalf("routes = %v, error %v", routes, err)
+	}
+	neighbors, err := n.ListNeighbors(17)
+	if err != nil || len(neighbors) != 2 || neighbors[0].Dynamic || !neighbors[1].Dynamic {
+		t.Fatalf("neighbors = %v, error %v", neighbors, err)
+	}
+	fdb, err := n.ListFDB(17)
+	if err != nil || len(fdb) != 2 || fdb[0].Dynamic || !fdb[1].Dynamic || fdb[1].VNI != 999 {
+		t.Fatalf("FDB = %v, error %v", fdb, err)
+	}
+}

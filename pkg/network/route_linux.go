@@ -24,6 +24,8 @@ type Route struct {
 	IfIndex int
 	Gateway netip.Addr
 	OnLink  bool
+	// HasOverride records an observed preferred source or per-route MTU.
+	HasOverride bool
 }
 
 // ReplaceRoute creates or replaces a route.
@@ -76,19 +78,18 @@ func (n *Linux) ListRoutes(ifIndex int) ([]Route, error) {
 			continue
 		}
 
-		prefix, err := netip.ParsePrefix(route.Dst.String())
-		if err != nil {
+		ip, ok := netip.AddrFromSlice(route.Dst.IP)
+		ones, bits := route.Dst.Mask.Size()
+		if !ok || !ip.Unmap().Is4() || bits != 32 {
 			continue
 		}
-		prefix = prefix.Masked()
-		if !prefix.Addr().Is4() {
-			continue
-		}
+		prefix := netip.PrefixFrom(ip.Unmap(), ones).Masked()
 
 		result := Route{
-			Prefix:  prefix,
-			IfIndex: route.LinkIndex,
-			OnLink:  route.Flags&unix.RTNH_F_ONLINK != 0,
+			Prefix:      prefix,
+			IfIndex:     route.LinkIndex,
+			OnLink:      route.Flags&unix.RTNH_F_ONLINK != 0,
+			HasOverride: len(route.Src) != 0 || route.MTU != 0,
 		}
 		if route.Gw != nil {
 			if gateway, ok := netip.AddrFromSlice(route.Gw); ok {

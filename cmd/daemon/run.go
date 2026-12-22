@@ -179,6 +179,7 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 		"podCIDR", nodePodCIDR.String(),
 		"allocations", len(ipam.List()),
 		"recoveredDatapaths", recovery.Recovered,
+		"pendingLocalEndpoints", recovery.Pending,
 		"missingVeth", recovery.MissingVeth,
 	)
 
@@ -221,6 +222,7 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 	routingWatcher, err := nodewatcher.New(
 		logger,
 		cfg.nodeName,
+		node.UID,
 		nodePodCIDR,
 		nodeInformer.Informer(),
 		nodeInformer.Lister(),
@@ -249,7 +251,7 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 		servicepolicy.SnapshotReader{
 			Kubernetes: kubeClient, Tenants: tenantAPIClient, NodeName: cfg.nodeName, NodeUID: node.UID, TrackAddresses: trackAddresses,
 			ReconcileAttachments: func(ctx context.Context, began time.Time, pods []*corev1.Pod, namespaces []*corev1.Namespace) error {
-				if err := revokeTerminatingNamespaces(ctx, ipam, podNetwork, pods, namespaces); err != nil {
+				if err := revokeInvalidBindings(ctx, ipam.List(), podNetwork.Revoke, pods, namespaces); err != nil {
 					return err
 				}
 				live := make(map[string]bool, len(pods))
@@ -262,6 +264,7 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 			},
 		},
 		policyInformers, datapath.LocalServicePods, serviceGuard, loader.ReplaceDNSBackends, loader.ReplaceDirectIdentities, publisher,
+		routingWatcher.Epoch, remotePodWatcher.Epoch,
 	)
 	if err != nil {
 		return fmt.Errorf("create Service policy watcher: %w", err)
@@ -279,7 +282,8 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 	cniServer, err := cniserver.New(cfg.socketPath, cfg.nodeName, cniserver.Authority{
 		Core: attachmentCore, Tenants: attachmentTenants.MIsoKubeV1().Tenants(), NodeUID: node.UID,
 		AttachmentEpoch: func() uint64 {
-			if loader.CheckDirectIdentities() != nil {
+			if err := loader.CheckDirectIdentities(); err != nil {
+				logger.Error(err, "CNI readiness check failed for direct Pod policy")
 				return 0
 			}
 			return serviceWatcher.AttachmentEpoch()
@@ -308,6 +312,13 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 	serviceWatcherErr := make(chan error, 1)
 	// Never advertise a heartbeat before routing and identities are ready.
 	go func() {
+		// Invalidate the previous process's heartbeat even when a broken
+		// tunnel or a full endpoint map keeps startup pending indefinitely.
+		prepareCtx, stop := context.WithTimeout(runCtx, 5*time.Second)
+		if err := publisher.Prepare(prepareCtx); err != nil {
+			logger.Error(err, "could not clear previous policy heartbeat, will retry before publication")
+		}
+		stop()
 		for _, ready := range []<-chan struct{}{remotePodWatcher.Ready(), routingWatcher.Ready()} {
 			select {
 			case <-runCtx.Done():
@@ -318,7 +329,13 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 		serviceWatcherErr <- serviceWatcher.Run(runCtx)
 	}()
 
-	// Expose CNI after identity, routing and Service policy are reconciled.
+	// DEL must remain available during startup and repair. ADD and STATUS
+	// require a published policy matching both live datapath epochs.
+	cniErr := make(chan error, 1)
+	go func() {
+		cniErr <- cniServer.Run(runCtx)
+	}()
+
 	podReady := remotePodWatcher.Ready()
 	nodeReady := routingWatcher.Ready()
 	serviceReady := serviceWatcher.Ready()
@@ -350,16 +367,16 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 				return nil
 			}
 			return fmt.Errorf("service policy watcher stopped before readiness: %w", err)
+		case err := <-cniErr:
+			if runCtx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("CNI server stopped before readiness: %w", err)
 
 		case <-runCtx.Done():
 			return nil
 		}
 	}
-
-	cniErr := make(chan error, 1)
-	go func() {
-		cniErr <- cniServer.Run(runCtx)
-	}()
 
 	vtep, _ := noderouting.VTEPAddress(nodePodCIDR)
 	logger.Info(

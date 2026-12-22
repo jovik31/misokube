@@ -9,6 +9,7 @@ import (
 )
 
 var (
+	ErrEndpointCapacity  = errors.New("ebpfmanager: Pod endpoint map full")
 	ErrInvalidLocalPod   = errors.New("ebpfmanager: invalid local pod")
 	ErrLocalPodConflict  = errors.New("ebpfmanager: local pod conflict")
 	ErrInvalidRemotePod  = errors.New("ebpfmanager: invalid remote pod")
@@ -42,8 +43,9 @@ func NewWithServiceReplies() *Manager {
 }
 
 type localPodState struct {
-	pod     localPodRecord
-	program podProgram
+	pod             localPodRecord
+	program         podProgram
+	pendingEndpoint bool
 }
 
 type localPodRecord struct {

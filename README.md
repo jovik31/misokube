@@ -7,6 +7,12 @@ through its vCluster. MisoKube derives and enforces the tenant boundary as
 those resources change, without requiring per-tenant or per-application
 `NetworkPolicy` objects.
 
+The [host Namespace binding](tenant-api/README.md#host-enrollment-and-admission)
+determines tenant identity. Host admission rejects Pods in unenrolled
+application Namespaces and Pods that claim a tenant through labels or
+annotations. Before upgrading, [review existing bindings and workload
+templates](docs/production-install.md#enroll-and-migrate-tenant-namespaces).
+
 ## Architecture
 
 ```mermaid
@@ -52,6 +58,9 @@ and [incident response](docs/threat-model.md#incident-response).
 
 ## Validation
 
+These results apply to the builds named below. They predate the current
+Namespace enrollment rules and Pod update checks.
+
 The [two-worker host checks](docs/service-review-findings.md#host-network-checks-at-c3554aa)
 at `c3554aa` exercised the worker policy changes together with the UDP
 forwarding fix. The cluster passed cross-worker Pod IP, Service, DNS and
@@ -73,6 +82,12 @@ matched expectations through Service changes and worker joins and removals.
 
 ## Install and verify
 
+The [automatic Helm chart](charts/misokube/README.md#quick-start-for-the-automatic-chart)
+uses one [site file](charts/misokube/site.example.yaml) and includes four
+image digests when packaged for OCI. Installation, upgrade and certificate
+renewal have been exercised against a local registry. The Docker Hub chart
+is [pending qualification and publication](docs/installation-milestone.md).
+
 MisoKube supplies the primary CNI. Start with a Linux amd64 Kubernetes
 cluster prepared for IPv4, iptables kube-proxy and a first CNI installation.
 Provision storage and metrics for the vClusters. An existing primary CNI
@@ -84,15 +99,11 @@ image digests from `docker.io/jovik31/misokube`. Public images can be
 pulled without a Docker Hub account. If the revision has no public bundle,
 you can [build private images for your lab](hack/proxmox/README.md#publish-four-images-to-private-docker-hub).
 
-For a prepared host, follow the [Helm setup](docs/production-install.md#install-with-helm)
-to provision the three Secrets and set your image digests and network addresses.
-Review the offline render before selecting the host context.
-
-```bash
-make render-helm > misokube-helm.yaml
-make install-helm PRODUCTION_CONTEXT=my-host
-make verify-production PRODUCTION_CONTEXT=my-host
-```
+For an existing bundle, follow the [standalone guide](charts/misokube/README.md)
+for that version. Existing installations with operator-managed Secrets must
+retain `bootstrap: external` when upgrading to the new chart. The
+[source-based workflow](docs/production-install.md#install-with-helm)
+also uses that mode.
 
 The [CI workflow](.github/workflows/ci.yml) skips documentation-only pushes
 and pull requests. For other changes it runs lint, vet, credential scans
@@ -106,6 +117,7 @@ images and test them on three kind workers with real vClusters.
 - [Tenant API and vCluster provisioning](tenant-api/README.md)
 - [Service packet paths](docs/vcluster-service-specification.md#control-plane-and-packet-path)
 - [Acceptance tests](docs/vcluster-service-specification.md#acceptance-checks)
+- [Routing costs, CNI timing and performance checks](docs/performance.md)
 - [Service decisions and packet counters](docs/vcluster-service-specification.md#inspect-a-decision)
 
 NodeAgents write Service policy decisions and reconciliation summaries to their

@@ -11,6 +11,17 @@ import (
 	"k8s.io/utils/ptr"
 )
 
+func TestUnenrolledNamespaceDoesNotReceiveEgressOrSourceLease(t *testing.T) {
+	f := newPolicyFixture()
+	for _, labels := range []map[string]string{nil, {namespaceTenantLabel: "blue"}} {
+		f.namespaces[0].Labels = labels
+		got := compileEgress(f.tenants, f.namespaces, f.pods, f.locals[:1], vclusterWorkloads{})
+		if len(got.Sources)+len(got.LegacyEgress)+len(got.HostAPI) != 0 {
+			t.Fatalf("unmanaged client received egress or a source lease: %+v", got)
+		}
+	}
+}
+
 func TestVClusterHostAPIRequiresVerifiedSyncer(t *testing.T) {
 	f := newPolicyFixture()
 	namespace := f.namespaces[0]

@@ -82,13 +82,16 @@ func CompileDNS(
 		if !liveNamespace(ns) {
 			continue
 		}
-		_, bound := ns.Labels[namespaceTenantLabel]
+		owner, err := tenantmeta.BoundTenant(ns)
+		if err != nil {
+			continue
+		}
 		tenant := tenantOf(ns, byTenant)
 		_, registered := ns.Annotations[tenantmeta.VClusterAnnotation]
-		legacy := !registered && (!bound || tenant != "")
+		native := !registered && (owner == tenantmeta.DefaultTenant || tenant != "")
 		optedIn := registered && tenant != "" && tenantmeta.RegisteredVCluster(ns) == tenant &&
 			ns.Annotations[tenantmeta.AllowHostDNSAnnotation] == "true"
-		if legacy || optedIn {
+		if native || optedIn {
 			dnsGrant.Sources = append(dnsGrant.Sources, source)
 		}
 		if verifiedDNS[source.IP] == pod {

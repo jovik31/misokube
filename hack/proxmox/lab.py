@@ -161,8 +161,10 @@ def eligible(node):
 
 def install(args, state):
     release = json.loads(args.images.read_text())
-    os.environ.pop("MISOKUBE_IMAGES_FILE", None)
-    os.environ.update(dockerhub.release_images(release))
+    os.environ["MISOKUBE_IMAGES_FILE"] = str(args.images.resolve())
+    # Preserve the pin and manifest for the production gate before creating any resources.
+    for key, ref in dockerhub.release_images(release).items():
+        os.environ.setdefault(key, ref)
     os.environ.update(MISOKUBE_POD_CIDR=args.pod_cidr, VCLUSTER_HOST_API_IP=args.api_ip,
                       VCLUSTER_EXTERNAL_HOST=args.external_host,
                       MISOKUBE_IMAGE_PULL_SECRET="" if args.public else PULL_SECRET)

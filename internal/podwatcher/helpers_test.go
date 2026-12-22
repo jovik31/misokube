@@ -3,9 +3,11 @@ package podwatcher
 import (
 	"context"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"github/misokube/internal/ebpfmanager"
+	"github/misokube/pkg/tenantmeta"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -73,6 +75,7 @@ func testWatcher(
 			cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
 		},
 	)
+	namespaceIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	nodeIndexer := cache.NewIndexer(
 		cache.MetaNamespaceKeyFunc,
 		cache.Indexers{},
@@ -90,17 +93,27 @@ func testWatcher(
 		if err := podIndexer.Add(pod); err != nil {
 			t.Fatal(err)
 		}
+		tenant := tenantmeta.DefaultTenant
+		if strings.HasSuffix(pod.Namespace, "-tenant-a") {
+			tenant = "tenant-a"
+		} else if strings.HasSuffix(pod.Namespace, "-tenant-b") {
+			tenant = "tenant-b"
+		}
+		if err := namespaceIndexer.Add(boundTestNamespace(pod.Namespace, tenant)); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	fake := &fakeRemoteDatapath{}
 
 	w := &Watcher{
-		logger:        klog.Background(),
-		localNodeName: local.Name,
-		datapath:      fake,
-		podLister:     v1.NewPodLister(podIndexer),
-		nodeLister:    v1.NewNodeLister(nodeIndexer),
-		known:         make(map[string]ebpfmanager.RemotePod),
+		logger:          klog.Background(),
+		localNodeName:   local.Name,
+		datapath:        fake,
+		podLister:       v1.NewPodLister(podIndexer),
+		nodeLister:      v1.NewNodeLister(nodeIndexer),
+		namespaceLister: v1.NewNamespaceLister(namespaceIndexer),
+		known:           make(map[string]ebpfmanager.RemotePod),
 	}
 
 	// Sanity-check listers used by the test.

@@ -125,7 +125,7 @@ func TestUpsertPodEndpointRejectsInvalidInput(t *testing.T) {
 		{
 			name:    "tenant exceeds BPF capacity",
 			ip:      netip.MustParseAddr("10.244.1.10"),
-			tenant:  strings.Repeat("a", maxPodMapTenantIDBytes+1),
+			tenant:  strings.Repeat("a", MaxPodMapTenantIDBytes+1),
 			ifIndex: 42,
 		},
 		{

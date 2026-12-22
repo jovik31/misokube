@@ -28,6 +28,20 @@ k -n "$platform" rollout status deployment/orchestrator --timeout=120s
 k -n "$platform" rollout status deployment/tenant-api --timeout=120s
 k -n kube-system rollout status deployment/coredns --timeout=120s
 
+# Deployment rollout completion can precede deletion of the previous Pods.
+# Wait only for draining replicas. Never filter them out of the verified list.
+deadline=$((SECONDS+90))
+while true; do
+    k -n "$platform" get daemonsets,deployments,replicasets,pods -o json > "$workspace/rollout"
+    draining=$(python3 -c 'import json,sys
+print(sum(1 for obj in json.load(sys.stdin)["items"] if obj["kind"] == "Pod"
+          and obj["metadata"].get("deletionTimestamp")
+          and obj["metadata"].get("labels",{}).get("app") in ("daemon","orchestrator","tenant-api")))' < "$workspace/rollout")
+    if (( draining == 0 || SECONDS >= deadline )); then break; fi
+    sleep 2
+done
+python3 -B "$(dirname -- "$0")/verify_images.py" < "$workspace/rollout"
+
 k create -f - <<EOF
 apiVersion: misokube.com/v1
 kind: Tenant
@@ -50,6 +64,7 @@ kind: Namespace
 metadata:
   name: $probe
   labels:
+    misokube.com/managed: "true"
     misokube.com/tenant: $probe
     pod-security.kubernetes.io/enforce: baseline
 EOF
@@ -66,7 +81,7 @@ make_pod() {
     local name=$1 node=$2
     shift 2
     k -n "$probe" run "$name" --image="$image" --restart=Never --labels="app=$name" --command \
-        --overrides "$(printf '{"spec":{"automountServiceAccountToken":false,"nodeSelector":{"kubernetes.io/hostname":"%s"}}}' "$node")" -- "$@"
+        --overrides "$(printf '{"spec":{"automountServiceAccountToken":false,"terminationGracePeriodSeconds":1,"nodeSelector":{"kubernetes.io/hostname":"%s"}}}' "$node")" -- "$@"
 }
 for worker in "${workers[@]}"; do
     hostname=$(k get node "$worker" -o 'jsonpath={.metadata.labels.kubernetes\.io/hostname}')
@@ -78,6 +93,18 @@ make_pod echo "${hostnames[0]}" sh -ec 'printf "ready\n" > /tmp/index.html; exec
 make_pod client "${hostnames[1]}" sleep 600
 k -n "$probe" create service clusterip echo --tcp=8080:8080
 k -n "$probe" wait --for=condition=Ready pod/echo pod/client --timeout=120s
+# Exercise UPDATE on a scheduled Pod as well as CREATE. Only a specific
+# webhook denial counts, so a connection failure cannot pass the check.
+k -n "$probe" annotate pod/client misokube.com/check=scheduled --dry-run=server
+for key in misokube.com/tenant misokube.io/tenant; do
+    for action in label annotate; do
+        if denial=$(k -n "$probe" "$action" pod/client "$key=$probe" --dry-run=server 2>&1) ||
+            [[ "$denial" != *"pods.misokube.com"*"denied the request"*"supplied tenant"* ]]; then
+            printf 'Expected admission to reject Pod %s %s. Received %s\n' "$action" "$key" "$denial" >&2
+            exit 1
+        fi
+    done
+done
 for name in echo client; do
     tenant=$(k -n "$probe" get pod "$name" -o "jsonpath={.spec.nodeSelector.misokube\\.com/tenant\\.$probe}")
     [[ "$tenant" == true ]]
