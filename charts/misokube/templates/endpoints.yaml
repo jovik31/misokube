@@ -1,8 +1,9 @@
+{{- $network := include "misokube.network" . | fromYaml -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: tenant-api-endpoints
   namespace: {{ .Release.Namespace }}
 data:
-  VCLUSTER_EXTERNAL_HOST: {{ .Values.network.vclusterExternalHost | quote }}
-  VCLUSTER_HOST_API_IP: {{ .Values.network.hostAPIIPv4 | quote }}
+  VCLUSTER_EXTERNAL_HOST: {{ $network.tenantKubeconfigHost | quote }}
+  VCLUSTER_HOST_API_IP: {{ $network.kubernetesAPIIPv4 | quote }}

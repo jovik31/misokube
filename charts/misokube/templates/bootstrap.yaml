@@ -1,4 +1,5 @@
 {{- if eq .Values.bootstrap "automatic" }}
+{{- $network := include "misokube.network" . | fromYaml }}
 {{- if or (ne .Values.secrets.webhookTLS "misokube-webhook-tls") (ne .Values.secrets.tenantAPITLS "tenant-api-tls") (ne .Values.secrets.tenantAPIAuth "tenant-api-auth") }}
   {{- fail "Custom Secret names require bootstrap: external" }}
 {{- end }}
@@ -177,11 +178,11 @@ spec:
           type: RuntimeDefault
       env:
         - name: KUBERNETES_SERVICE_HOST
-          value: {{ $.Values.network.hostAPIIPv4 | quote }}
+          value: {{ $network.kubernetesAPIIPv4 | quote }}
         - name: KUBERNETES_SERVICE_PORT
           value: "6443"
         - name: CLUSTER_POD_CIDR
-          value: {{ $.Values.network.podCIDR | quote }}
+          value: {{ $network.clusterPodCIDR | quote }}
         {{- if $test }}
         - name: DAEMON_IMAGE
           value: {{ $.Values.images.daemon | quote }}

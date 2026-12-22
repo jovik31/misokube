@@ -1,4 +1,5 @@
 {{- /* The package script copies the canonical manifests into files/. */ -}}
+{{- $network := include "misokube.network" . | fromYaml -}}
 {{- if ne .Release.Namespace "misokube-system" -}}
   {{- fail "MisoKube requires --namespace misokube-system for its platform credentials and admission configuration" -}}
 {{- end -}}
@@ -36,7 +37,7 @@
             {{- $_ := set $container "image" $.Values.images.daemon -}}
             {{- range $env := $container.env -}}
               {{- if eq $env.name "CLUSTER_POD_CIDR" -}}
-                {{- $_ := set $env "value" $.Values.network.podCIDR -}}
+                {{- $_ := set $env "value" $network.clusterPodCIDR -}}
               {{- end -}}
             {{- end -}}
           {{- end -}}

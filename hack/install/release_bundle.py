@@ -32,7 +32,7 @@ MANIFESTS = {
     "files/tenant-api-service.yaml": "tenant-api/tenant-api/deploy/service.yaml",
 }
 CHART_FILES = {"templates/endpoints.yaml", "templates/platform.yaml", "templates/bootstrap.yaml", "templates/NOTES.txt",
-               "values.yaml", "values.schema.json", "README.md"}
+               "templates/_network.tpl", "values.yaml", "values.schema.json", "README.md"}
 METADATA = "files/release.json"
 COMPONENTS = {"daemon": "MISOKUBE_DAEMON_IMAGE", "orchestrator": "MISOKUBE_ORCHESTRATOR_IMAGE",
               "cni": "MISOKUBE_CNI_IMAGE", "tenantAPI": "MISOKUBE_TENANT_API_IMAGE"}

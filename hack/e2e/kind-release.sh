@@ -76,9 +76,9 @@ test "${#charts[@]}" -eq 1
 # The rehearsal uses local image pins. The published OCI chart embeds its pins.
 cat > "$workspace/site.yaml" <<EOF
 network:
-  podCIDR: "$MISOKUBE_POD_CIDR"
-  hostAPIIPv4: "$api_ipv4"
-  vclusterExternalHost: "$external_ipv4"
+  clusterPodCIDR: "$MISOKUBE_POD_CIDR"
+  kubernetesAPIIPv4: "$api_ipv4"
+  tenantKubeconfigHost: "$external_ipv4"
 images:
   daemon: "$(cat "$artifacts/daemon.ref")"
   orchestrator: "$(cat "$artifacts/orchestrator.ref")"

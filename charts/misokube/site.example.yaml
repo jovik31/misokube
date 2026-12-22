@@ -1,5 +1,11 @@
-# Replace the example addresses. Use the same Pod CIDR as the host cluster.
+# For charts listing clusterPodCIDR in helm show values.
+# For 0.2.0-rc.1 use the original keys shown in the installation guide.
+# Replace all three examples. Run kubectl against the host cluster.
 network:
-  podCIDR: "10.244.0.0/16"
-  hostAPIIPv4: "192.0.2.10"       # Host API reachable on TCP 6443 from syncers
-  vclusterExternalHost: "192.0.2.11"  # Node IP or DNS name for tenant API clients
+  # Read clusterCIDR from the kube-proxy ConfigMap in kube-system.
+  clusterPodCIDR: "10.244.0.0/16"
+  # Check the default/kubernetes EndpointSlices for the API on TCP 6443.
+  kubernetesAPIIPv4: "192.0.2.10"
+  # Choose a node IP or DNS name reachable from the tenant network.
+  # Kubernetes assigns each vCluster an HTTPS NodePort. Omit scheme and port.
+  tenantKubeconfigHost: "tenants.example.org"
