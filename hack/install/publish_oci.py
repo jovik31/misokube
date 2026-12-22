@@ -31,6 +31,19 @@ def isolated_env(directory):
     return dict(os.environ, DOCKER_CONFIG=directory, HELM_REGISTRY_CONFIG=str(Path(directory) / "registry.json"))
 
 
+def verify_pull(chart, digest):
+    with tempfile.TemporaryDirectory() as anonymous:
+        destination = Path(anonymous) / "download"
+        destination.mkdir()
+        helm(isolated_env(anonymous), "pull", f"{CHART}@{digest}", "--destination", str(destination))
+        # Helm can name the archive after the digest instead of the version.
+        archives = list(destination.glob("*.tgz"))
+        if len(archives) != 1 or archives[0].is_symlink() or not archives[0].is_file():
+            raise RuntimeError(f"Expected one regular .tgz archive from anonymous pull of {CHART}@{digest}")
+        if archives[0].read_bytes() != chart.read_bytes():
+            raise RuntimeError("Public OCI chart differs from the tested package")
+
+
 def publish(chart, version, token):
     if not token or any(char.isspace() for char in token):
         raise ValueError("Missing or invalid Docker Hub credential")
@@ -47,10 +60,7 @@ def publish(chart, version, token):
     if len(match) != 1 or resolve(version) != match[0]:
         raise RuntimeError("Published chart digest differs from the anonymous version lookup")
     digest = match[0]
-    with tempfile.TemporaryDirectory() as anonymous:
-        helm(isolated_env(anonymous), "pull", f"{CHART}@{digest}", "--destination", anonymous)
-        if (Path(anonymous) / chart.name).read_bytes() != chart.read_bytes():
-            raise RuntimeError("Public OCI chart differs from the tested package")
+    verify_pull(chart, digest)
     return digest
 
 
