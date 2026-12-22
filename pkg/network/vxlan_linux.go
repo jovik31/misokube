@@ -3,6 +3,8 @@
 package network
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -31,9 +33,71 @@ type VXLANConfig struct {
 
 // VXLANLink identifies an ensured VXLAN interface.
 type VXLANLink struct {
-	Name    string
-	IfIndex int
-	MAC     net.HardwareAddr
+	Name            string
+	IfIndex         int
+	MAC             net.HardwareAddr
+	UnderlayIfIndex int
+}
+
+// WatchLink signals changes to the managed device. A dropped subscription
+// must not disable the caller's periodic reconciliation.
+func WatchLink(ctx context.Context, name string, notify func()) error {
+	changes := make(chan netlink.LinkUpdate, 16)
+	if err := netlink.LinkSubscribe(changes, ctx.Done()); err != nil {
+		return err
+	}
+	for change := range changes {
+		if change.Link != nil && change.Attrs().Name == name {
+			notify()
+		}
+	}
+	if ctx.Err() == nil {
+		return errors.New("link subscription closed")
+	}
+	return nil
+}
+
+// CheckVXLAN only reads kernel state. Detect drift before a repair could
+// silently preserve an old readiness epoch.
+func (n *Linux) CheckVXLAN(config VXLANConfig, want VXLANLink) error {
+	link, err := linkByName(config.Name)
+	if err != nil {
+		return err
+	}
+	if err := validateVXLANLink(link, config, want.UnderlayIfIndex); err != nil {
+		return err
+	}
+	attrs := link.Attrs()
+	if attrs.Index != want.IfIndex || attrs.Flags&net.FlagUp == 0 || attrs.MTU != config.MTU ||
+		!bytes.Equal(attrs.HardwareAddr, want.MAC) {
+		return fmt.Errorf("VXLAN %q changed index, link state, MTU or MAC", config.Name)
+	}
+	underlay, err := linkByIndex(want.UnderlayIfIndex)
+	if err != nil {
+		return err
+	}
+	if underlay.Attrs().Flags&net.FlagUp == 0 {
+		return fmt.Errorf("VXLAN %q underlay is down", config.Name)
+	}
+	if err := checkIPv4Address(underlay, config.UnderlayIP, -1); err != nil {
+		return err
+	}
+	return checkIPv4Address(link, config.Address.Addr(), config.Address.Bits())
+}
+
+func checkIPv4Address(link netlink.Link, ip netip.Addr, bits int) error {
+	addresses, err := addrList(link, netlink.FAMILY_V4)
+	if err != nil {
+		return err
+	}
+	for _, address := range addresses {
+		if address.IPNet != nil && address.IP.Equal(addrToNetIP(ip)) {
+			if ones, _ := address.Mask.Size(); bits < 0 || ones == bits {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("link %q lost address %s", link.Attrs().Name, ip)
 }
 
 // EnsureVXLAN creates the VXLAN interface when it does not exist and ensures
@@ -80,44 +144,10 @@ func (n *Linux) EnsureVXLAN(config VXLANConfig) (VXLANLink, error) {
 		}
 	}
 
-	vxlan, ok := link.(*netlink.Vxlan)
-	if !ok {
-		return VXLANLink{}, fmt.Errorf("network: interface %q exists but is %T, not VXLAN", config.Name, link)
+	if err := validateVXLANLink(link, config, underlayIfIndex); err != nil {
+		return VXLANLink{}, err
 	}
-	if vxlan.VxlanId != config.VNI {
-		return VXLANLink{}, fmt.Errorf(
-			"network: VXLAN %q has VNI %d, want %d",
-			config.Name,
-			vxlan.VxlanId,
-			config.VNI,
-		)
-	}
-	if vxlan.Port != config.Port {
-		return VXLANLink{}, fmt.Errorf(
-			"network: VXLAN %q has UDP port %d, want %d",
-			config.Name,
-			vxlan.Port,
-			config.Port,
-		)
-	}
-
-	if vxlan.VtepDevIndex != underlayIfIndex {
-		return VXLANLink{}, fmt.Errorf(
-			"network: VXLAN %q uses underlay ifindex %d, want %d for %s",
-			config.Name,
-			vxlan.VtepDevIndex,
-			underlayIfIndex,
-			config.UnderlayIP,
-		)
-	}
-	if vxlan.SrcAddr == nil || !vxlan.SrcAddr.Equal(addrToNetIP(config.UnderlayIP)) {
-		return VXLANLink{}, fmt.Errorf(
-			"network: VXLAN %q source address %v, want %s",
-			config.Name,
-			vxlan.SrcAddr,
-			config.UnderlayIP,
-		)
-	}
+	index := link.Attrs().Index
 
 	if err := linkSetMTU(link, config.MTU); err != nil {
 		return VXLANLink{}, fmt.Errorf("set VXLAN %q MTU: %w", config.Name, err)
@@ -139,19 +169,39 @@ func (n *Linux) EnsureVXLAN(config VXLANConfig) (VXLANLink, error) {
 		return VXLANLink{}, fmt.Errorf("refresh VXLAN %q after bring-up: %w", config.Name, err)
 	}
 
-	attrs := link.Attrs()
-	if attrs == nil || attrs.Index <= 0 {
-		return VXLANLink{}, fmt.Errorf("network: VXLAN %q has invalid ifindex", config.Name)
+	if err := validateVXLANLink(link, config, underlayIfIndex); err != nil {
+		return VXLANLink{}, err
 	}
-	if len(attrs.HardwareAddr) == 0 {
-		return VXLANLink{}, fmt.Errorf("network: VXLAN %q has no MAC address", config.Name)
+	attrs := link.Attrs()
+	if attrs.Index <= 0 || attrs.Index != index {
+		return VXLANLink{}, fmt.Errorf("network: VXLAN %q has invalid or changed ifindex", config.Name)
+	}
+	if len(attrs.HardwareAddr) != 6 {
+		return VXLANLink{}, fmt.Errorf("network: VXLAN %q has invalid MAC address", config.Name)
 	}
 
 	return VXLANLink{
-		Name:    attrs.Name,
-		IfIndex: attrs.Index,
-		MAC:     append(net.HardwareAddr(nil), attrs.HardwareAddr...),
+		Name:            attrs.Name,
+		IfIndex:         attrs.Index,
+		MAC:             append(net.HardwareAddr(nil), attrs.HardwareAddr...),
+		UnderlayIfIndex: underlayIfIndex,
 	}, nil
+}
+
+func validateVXLANLink(link netlink.Link, config VXLANConfig, underlayIfIndex int) error {
+	vxlan, ok := link.(*netlink.Vxlan)
+	if !ok {
+		return fmt.Errorf("network: interface %q exists but is %T, not VXLAN", config.Name, link)
+	}
+	if vxlan.VxlanId != config.VNI || vxlan.Port != config.Port || vxlan.Learning || vxlan.GBP || vxlan.FlowBased {
+		return fmt.Errorf("network: VXLAN %q has unexpected VNI %d, port %d, learning %t, GBP %t or external control %t",
+			config.Name, vxlan.VxlanId, vxlan.Port, vxlan.Learning, vxlan.GBP, vxlan.FlowBased)
+	}
+	if vxlan.VtepDevIndex != underlayIfIndex || !vxlan.SrcAddr.Equal(addrToNetIP(config.UnderlayIP)) {
+		return fmt.Errorf("network: VXLAN %q uses underlay %d/%s, want %d/%s",
+			config.Name, vxlan.VtepDevIndex, vxlan.SrcAddr, underlayIfIndex, config.UnderlayIP)
+	}
+	return nil
 }
 
 func validateVXLANConfig(config VXLANConfig) error {

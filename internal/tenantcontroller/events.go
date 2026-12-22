@@ -36,7 +36,7 @@ func (c *Controller) onTenantUpdate(oldObj, newObj any) {
 		return
 	}
 
-	if oldTenant.Generation != newTenant.Generation ||
+	if oldTenant.UID != newTenant.UID || oldTenant.Generation != newTenant.Generation ||
 		!reflect.DeepEqual(oldTenant.DeletionTimestamp, newTenant.DeletionTimestamp) ||
 		!reflect.DeepEqual(oldTenant.Finalizers, newTenant.Finalizers) {
 		c.enqueueTenant(newTenant)
@@ -134,7 +134,7 @@ func nodeFromObject(obj any) (*corev1.Node, bool) {
 }
 
 func nodeAssignmentStateChanged(oldNode, newNode *corev1.Node) bool {
-	if oldNode.Spec.Unschedulable != newNode.Spec.Unschedulable {
+	if oldNode.UID != newNode.UID || oldNode.Spec.Unschedulable != newNode.Spec.Unschedulable {
 		return true
 	}
 

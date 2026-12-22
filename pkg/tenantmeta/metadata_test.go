@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -121,9 +122,33 @@ func TestNodeTenantLabel(t *testing.T) {
 	}
 }
 
-func TestNodeTenantLabelRejectsInvalidName(t *testing.T) {
-	if _, err := NodeTenantLabel(""); err == nil {
-		t.Fatal("expected error for empty tenant name")
+func TestNamespaceBindingFitsNodeLabel(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		valid bool
+	}{
+		{strings.Repeat("x", 56), true},
+		{strings.Repeat("x", 57), false},
+		{"app.team", true},
+		{" app.team ", false},
+		{"Uppercase", false},
+		{"app..team", false},
+		{"", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := NodeTenantLabel(tt.name)
+			if (err == nil) != tt.valid {
+				t.Fatalf("NodeTenantLabel(%q) error = %v", tt.name, err)
+			}
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+				Name: "workloads", Labels: map[string]string{
+					NamespaceManagedLabel: "true", NamespaceTenantLabel: tt.name,
+				},
+			}}
+			if got, err := BoundTenant(ns); (err == nil) != tt.valid || (tt.valid && got != tt.name) {
+				t.Fatalf("BoundTenant() = %q, %v", got, err)
+			}
+		})
 	}
 }
 

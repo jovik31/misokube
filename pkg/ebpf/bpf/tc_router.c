@@ -3,7 +3,7 @@
 #include "service_reply.h"
 #endif
 
-volatile const char my_tenant[64];
+volatile const char my_tenant[64] __attribute__((aligned(8)));
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);

@@ -98,4 +98,6 @@ unit:
 	$(GO) test -race -count=1 -skip '^TestIntegration' ./...
 	cd tenant-api/tenant-api && $(GO) test -race -count=1 -skip '^TestIntegration' ./...
 	python3 -B hack/install/test_public_release.py
+	python3 -B hack/install/test_verify_images.py
+	python3 -B hack/e2e/test_paper_performance.py
 	python3 -B hack/e2e/test_worker_join.py

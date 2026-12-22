@@ -67,11 +67,8 @@ func VClusterNodePort(ctx context.Context, client kubernetes.Interface, name, na
 	return 0, fmt.Errorf("vCluster Service %s/%s is missing the HTTPS port", namespace, name)
 }
 
-func InstallVCluster(
-	ctx context.Context,
-	name, namespace, externalHost, hostAPI string,
-	nodePort int32,
-) error {
+func (p *Provisioning) InstallVCluster(ctx context.Context, externalHost, hostAPI string, nodePort int32) error {
+	name, namespace := p.name, p.namespace
 	if err := CheckVClusterUpgrade(ctx, name, namespace); err != nil {
 		return err
 	}
@@ -125,16 +122,28 @@ func InstallVCluster(
 		"--values", valuesPath,
 	)
 
-	output, err := cmd.CombinedOutput()
-	if err != nil {
+	return p.runInstall(ctx, commandCtx, cmd.Run)
+}
+
+// Helm may write a partial release even on failure. Never roll back by name
+// after an identity change. A different owner may already hold that name.
+func (p *Provisioning) runInstall(ctx, commandCtx context.Context, run func() error) error {
+	if err := p.Verify(commandCtx); err != nil {
+		return err
+	}
+	runErr := run()
+	if err := p.Verify(ctx); err != nil {
+		log.Printf("cannot confirm ownership after Helm for %s/%s (namespace UID %s, tenant UID %s, generation %d), inspect the release before retrying",
+			p.namespace, p.name, p.namespaceUID, p.tenantUID, p.generation)
+		return fmt.Errorf("inspect the Helm release before retrying: %w", err)
+	}
+	if runErr != nil {
 		if commandCtx.Err() != nil {
 			return fmt.Errorf("vCluster installation stopped: %w", commandCtx.Err())
 		}
-		log.Printf("Helm provisioning failed for %s/%s: %v: %s", namespace, name, err, output)
-		return fmt.Errorf("install vCluster %s/%s: %w", namespace, name, err)
+		return fmt.Errorf("install vCluster %s/%s: %w", p.namespace, p.name, runErr)
 	}
-
-	log.Printf("installed vCluster %s/%s", namespace, name)
+	log.Printf("installed vCluster %s/%s", p.namespace, p.name)
 	return nil
 }
 
@@ -214,13 +223,8 @@ func CheckVClusterStorage(ctx context.Context, client kubernetes.Interface, name
 
 // WaitVClusterReady returns the HTTPS NodePort of the Service whose backends
 // were verified, so the caller uses the same Service snapshot for the URL.
-func WaitVClusterReady(
-	ctx context.Context,
-	client kubernetes.Interface,
-	name,
-	namespace string,
-	timeout time.Duration,
-) (int32, error) {
+func (p *Provisioning) WaitVClusterReady(ctx context.Context, timeout time.Duration) (int32, error) {
+	client, name, namespace := p.client, p.name, p.namespace
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	ticker := time.NewTicker(2 * time.Second)
@@ -228,6 +232,9 @@ func WaitVClusterReady(
 
 	lastState := "waiting for the StatefulSet"
 	for {
+		if err := p.Verify(waitCtx); err != nil {
+			return 0, err
+		}
 		port, state, err := vclusterReadiness(waitCtx, client, name, namespace)
 		if err == nil {
 			lastState = state
@@ -376,17 +383,15 @@ func isVClusterControlPlanePod(pod *corev1.Pod, statefulSet *appsv1.StatefulSet)
 
 // GetVClusterKubeconfig retrieves the generated kubeconfig and writes the
 // externally reachable endpoint into it while preserving its CA and credentials.
-func GetVClusterKubeconfig(
-	ctx context.Context,
-	client *kubernetes.Clientset,
-	name,
-	namespace,
-	endpoint string,
-) (string, error) {
+func (p *Provisioning) GetVClusterKubeconfig(ctx context.Context, endpoint string) (string, error) {
+	name, namespace, client := p.name, p.namespace, p.client
 	secretNames := []string{"vc-config-" + name, "vc-" + name}
 
 	var lastErr error
 	for i := 0; i < 60; i++ {
+		if err := p.Verify(ctx); err != nil {
+			return "", err
+		}
 		for _, secretName := range secretNames {
 			secret, err := client.CoreV1().Secrets(namespace).Get(ctx, secretName, metav1.GetOptions{})
 			if err != nil {
@@ -416,6 +421,10 @@ func GetVClusterKubeconfig(
 				return "", fmt.Errorf("serialize external vCluster kubeconfig: %w", err)
 			}
 
+			// A Secret read can race Namespace replacement or Tenant deletion.
+			if err := p.Verify(ctx); err != nil {
+				return "", err
+			}
 			log.Printf("found kubeconfig in secret %s/%s (%d bytes)", namespace, secretName, len(rewritten))
 			return string(rewritten), nil
 		}

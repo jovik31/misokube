@@ -119,6 +119,10 @@ func testFindPodVeth(t *testing.T, group, existingGroup uint32, groupErr error) 
 
 	network := NewLinux()
 	network.SetPodInterfaceGroup(group)
+	_, inspectErr := network.InspectPodVeth(podIP)
+	if groupSet || (inspectErr != nil) != (group != 0 && group != existingGroup) || errors.Is(inspectErr, ErrPodVethNotFound) {
+		t.Fatalf("cleanup inspection changed group or misidentified the link: groupSet=%t err=%v", groupSet, inspectErr)
+	}
 	got, err := network.FindPodVeth(podIP)
 	if group != 0 && group != existingGroup && !groupSet {
 		t.Fatal("recovered host veth was not marked")
@@ -211,6 +215,9 @@ func TestFindPodVethRejectsNonVethInterface(t *testing.T) {
 	if !errors.Is(err, ErrPodVethNotFound) {
 		t.Fatalf("error = %v, want ErrPodVethNotFound", err)
 	}
+	if _, err := NewLinux().InspectPodVeth(podIP); err == nil || errors.Is(err, ErrPodVethNotFound) {
+		t.Fatalf("cleanup treated a non-veth route as absent: %v", err)
+	}
 }
 
 func TestFindPodVethMissingInterface(t *testing.T) {
@@ -289,5 +296,51 @@ func TestFindPodVethWrapsRouteListError(t *testing.T) {
 	)
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("error = %v, want wrapped %v", err, wantErr)
+	}
+}
+
+func TestInspectPodVethRequiresUniqueHostRoutes(t *testing.T) {
+	oldRoutes, oldLinks := routeListFiltered, linkListAll
+	t.Cleanup(func() { routeListFiltered, linkListAll = oldRoutes, oldLinks })
+	n := NewLinux()
+	n.SetPodInterfaceGroup(100)
+	target := netip.MustParseAddr("10.244.1.10")
+	managed := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "veth-managed", Index: 42, Group: 100}}
+	unmanaged := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "eth0", Index: 2}}
+	other := netlink.Route{
+		LinkIndex: 42, Scope: netlink.SCOPE_LINK,
+		Dst: prefixToIPNet(netip.MustParsePrefix("10.244.1.11/32")),
+	}
+	second := other
+	second.Dst = prefixToIPNet(netip.PrefixFrom(target, 32))
+	remote := other
+	remote.Scope = netlink.SCOPE_UNIVERSE
+	remote.Gw = addrToNetIP(netip.MustParseAddr("192.0.2.2"))
+	duplicate := other
+	duplicate.LinkIndex = 43
+	for _, tc := range []struct {
+		name    string
+		links   []netlink.Link
+		routes  []netlink.Route
+		linkErr error
+		absent  bool
+	}{
+		{name: "lost route", links: []netlink.Link{managed}},
+		{name: "remote route", links: []netlink.Link{managed}, routes: []netlink.Route{remote}},
+		{name: "shared interface", links: []netlink.Link{managed}, routes: []netlink.Route{other, second}},
+		{name: "ambiguous other address", links: []netlink.Link{managed}, routes: []netlink.Route{other, duplicate}},
+		{name: "empty inventory"},
+		{name: "failed listing", linkErr: syscall.EIO},
+		{name: "unrelated veth", links: []netlink.Link{unmanaged}, absent: true},
+		{name: "other managed veth accounted for", links: []netlink.Link{managed, unmanaged}, routes: []netlink.Route{other}, absent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			routeListFiltered = func(int, *netlink.Route, uint64) ([]netlink.Route, error) { return tc.routes, nil }
+			linkListAll = func() ([]netlink.Link, error) { return tc.links, tc.linkErr }
+			_, err := n.InspectPodVeth(target)
+			if err == nil || errors.Is(err, ErrPodVethNotFound) != tc.absent {
+				t.Fatalf("want confirmed absence %t, got %v", tc.absent, err)
+			}
+		})
 	}
 }

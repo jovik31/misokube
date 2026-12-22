@@ -11,6 +11,59 @@ import (
 	"github.com/vishvananda/netlink"
 )
 
+func TestCheckVXLANRejectsLiveDrift(t *testing.T) {
+	oldName, oldIndex, oldList := linkByName, linkByIndex, addrList
+	t.Cleanup(func() { linkByName, linkByIndex, addrList = oldName, oldIndex, oldList })
+	cfg := VXLANConfig{
+		Name: "misokube-vxlan0", VNI: 100, Port: 4789, MTU: 1450, Address: netip.MustParsePrefix("10.244.1.1/32"),
+		UnderlayIP: netip.MustParseAddr("172.18.0.2"),
+	}
+	want := VXLANLink{Name: cfg.Name, IfIndex: 17, MAC: mustParseMACForNetworkTest(t, "02:00:00:00:01:01"), UnderlayIfIndex: 2}
+	tunnel := netlink.Vxlan{
+		LinkAttrs: netlink.LinkAttrs{Name: cfg.Name, MTU: cfg.MTU, Index: 17, Flags: net.FlagUp, HardwareAddr: want.MAC},
+		VxlanId:   cfg.VNI, Port: cfg.Port, VtepDevIndex: want.UnderlayIfIndex, SrcAddr: addrToNetIP(cfg.UnderlayIP),
+	}
+	underlay := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "eth0", Index: 2, Flags: net.FlagUp}}
+	linkByIndex = func(int) (netlink.Link, error) { return underlay, nil }
+	var missing int
+	addrList = func(link netlink.Link, _ int) ([]netlink.Addr, error) {
+		if link.Attrs().Index == missing {
+			return nil, nil
+		}
+		if link == underlay {
+			return []netlink.Addr{{IPNet: &net.IPNet{IP: addrToNetIP(cfg.UnderlayIP), Mask: net.CIDRMask(24, 32)}}}, nil
+		}
+		return []netlink.Addr{{IPNet: prefixToIPNet(cfg.Address)}}, nil
+	}
+	netops := NewLinux()
+	linkByName = func(string) (netlink.Link, error) { return &tunnel, nil }
+	if err := netops.CheckVXLAN(cfg, want); err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func(*netlink.Vxlan){
+		"index":            func(v *netlink.Vxlan) { v.Index++ },
+		"MAC":              func(v *netlink.Vxlan) { v.HardwareAddr = net.HardwareAddr{2, 0, 0, 0, 0, 1} },
+		"down":             func(v *netlink.Vxlan) { v.Flags = 0 },
+		"MTU":              func(v *netlink.Vxlan) { v.MTU-- },
+		"VNI":              func(v *netlink.Vxlan) { v.VxlanId++ },
+		"learning":         func(v *netlink.Vxlan) { v.Learning = true },
+		"GBP":              func(v *netlink.Vxlan) { v.GBP = true },
+		"source":           func(v *netlink.Vxlan) { v.SrcAddr = nil },
+		"underlay address": func(v *netlink.Vxlan) { missing = 2 },
+		"VTEP address":     func(v *netlink.Vxlan) { missing = 17 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			variant := tunnel
+			missing = 0
+			mutate(&variant)
+			linkByName = func(string) (netlink.Link, error) { return &variant, nil }
+			if err := netops.CheckVXLAN(cfg, want); err == nil {
+				t.Fatal("accepted tunnel drift")
+			}
+		})
+	}
+}
+
 func TestEnsureVXLANReusesMatchingLink(t *testing.T) {
 	oldLinkByName := linkByName
 	oldLinkListAll := linkListAll

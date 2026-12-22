@@ -15,6 +15,10 @@ import (
 // The TC program is attached before the Pod is published in tc_podIDs. If the
 // map update fails, the program attachment is rolled back.
 func (m *Manager) AddLocalPod(ctx context.Context, pod podnetwork.LocalPod) error {
+	return m.addLocalPod(ctx, pod, false)
+}
+
+func (m *Manager) addLocalPod(ctx context.Context, pod podnetwork.LocalPod, recovering bool) error {
 	pod.IP = pod.IP.Unmap()
 	if err := validateLocalPod(pod); err != nil {
 		return err
@@ -40,65 +44,51 @@ func (m *Manager) AddLocalPod(ctx context.Context, pod podnetwork.LocalPod) erro
 		)
 	}
 
-	if existing, ok := m.local[pod.IP]; ok {
-		if !sameLocalPod(existing.pod, pod) {
-			return fmt.Errorf(
-				"%w: IP %s is already owned by pod UID %q on %q",
-				ErrLocalPodConflict,
-				pod.IP,
-				existing.pod.PodUID,
-				existing.pod.HostVethName,
-			)
+	state, exists := m.local[pod.IP]
+	if exists {
+		if !sameLocalPod(state.pod, pod) {
+			return fmt.Errorf("%w: IP %s is already owned by pod UID %q on %q",
+				ErrLocalPodConflict, pod.IP, state.pod.PodUID, state.pod.HostVethName)
 		}
+	} else {
+		program, err := m.deps.attachPodProgram(pod.HostVethName, pod.TenantID)
+		if err != nil {
+			return fmt.Errorf("attach local Pod program ip=%s if=%q tenant=%q: %w",
+				pod.IP, pod.HostVethName, pod.TenantID, err)
+		}
+		state = localPodState{
+			pod: localPodRecord{
+				PodUID:          pod.PodUID,
+				TenantID:        pod.TenantID,
+				HostVethName:    pod.HostVethName,
+				HostVethIfIndex: pod.HostVethIfIndex,
+			},
+			program: program,
+		}
+	}
 
-		// Refreshing the same local endpoint repairs the shared map if its
-		// entry was removed.
-		if err := m.deps.upsertEndpoint(
-			pod.IP,
-			pod.TenantID,
-			pod.HostVethIfIndex,
-		); err != nil {
+	// Refreshing an existing endpoint also repairs a lost map entry.
+	if err := m.deps.upsertEndpoint(pod.IP, pod.TenantID, pod.HostVethIfIndex); err != nil {
+		err = classifyEndpointError(err)
+		if recovering && errors.Is(err, ErrEndpointCapacity) {
+			// This veth already exists. Keep its source check attached and
+			// reserve the owner, so neither remote updates nor a restart
+			// retry can take its address. DEL still owns teardown.
+			state.pendingEndpoint = true
+			m.local[pod.IP] = state
+			return fmt.Errorf("%w: %w", podnetwork.ErrLocalEndpointPending, err)
+		}
+		if exists {
 			return fmt.Errorf("refresh local Pod endpoint %s: %w", pod.IP, err)
 		}
-		return nil
-	}
-
-	program, err := m.deps.attachPodProgram(
-		pod.HostVethName,
-		pod.TenantID,
-	)
-	if err != nil {
-		return fmt.Errorf(
-			"attach local Pod program ip=%s if=%q tenant=%q: %w",
-			pod.IP,
-			pod.HostVethName,
-			pod.TenantID,
-			err,
-		)
-	}
-
-	if err := m.deps.upsertEndpoint(
-		pod.IP,
-		pod.TenantID,
-		pod.HostVethIfIndex,
-	); err != nil {
-		rollbackErr := program.Close()
+		rollbackErr := state.program.Close()
 		return errors.Join(
 			fmt.Errorf("publish local Pod endpoint %s: %w", pod.IP, err),
 			wrapRollbackError("detach local Pod program", rollbackErr),
 		)
 	}
-
-	m.local[pod.IP] = localPodState{
-		pod: localPodRecord{
-			PodUID:          pod.PodUID,
-			TenantID:        pod.TenantID,
-			HostVethName:    pod.HostVethName,
-			HostVethIfIndex: pod.HostVethIfIndex,
-		},
-		program: program,
-	}
-
+	state.pendingEndpoint = false
+	m.local[pod.IP] = state
 	return nil
 }
 

@@ -8,9 +8,14 @@ import (
 	"github/misokube/pkg/network"
 )
 
+// ErrLocalEndpointPending means TC is attached and the local owner is
+// reserved for publication by the first full endpoint reconciliation.
+var ErrLocalEndpointPending = errors.New("local Pod endpoint pending capacity")
+
 // RecoveryStats summarizes local Pod datapath recovery during daemon startup.
 type RecoveryStats struct {
 	Recovered   int
+	Pending     int
 	MissingVeth int
 }
 
@@ -57,6 +62,10 @@ func (c *Configurator) Recover(ctx context.Context) (RecoveryStats, error) {
 		}
 
 		if err := c.datapath.RecoverLocalPod(ctx, pod); err != nil {
+			if errors.Is(err, ErrLocalEndpointPending) {
+				stats.Pending++
+				continue
+			}
 			return stats, fmt.Errorf(
 				"recover local Pod IP %s UID %q: %w",
 				allocation.IP,

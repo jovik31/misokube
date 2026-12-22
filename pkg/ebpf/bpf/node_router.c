@@ -167,7 +167,14 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
 SEC("tc/ingress")
 int tc_node_ingress(struct __sk_buff *skb)
 {
-    return tc_firewall_core(skb, DIR_INGRESS);
+    int action = tc_firewall_core(skb, DIR_INGRESS);
+#ifdef MISOKUBE_SERVICE_REPLIES
+    // The local nftables prerouting hook rejects tunnel packets if this
+    // program disappears. Keep this in sync with vxlanIngressMark.
+    if (action == TC_ACT_OK)
+        skb->mark |= 1U << 28;
+#endif
+    return action;
 }
 
 SEC("tc/egress")

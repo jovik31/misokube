@@ -38,23 +38,33 @@ static __always_inline int is_service_default_tenant(const volatile char *tenant
            tenant[6] == 't' && tenant[7] == '\0';
 }
 
-static __always_inline int same_service_tenant(const volatile char *a,
-                                                const volatile char *b)
-{
-    for (int i = 0; i < 64; i++) {
-        char c = a[i];
-        if (c != b[i])
-            return 0;
-        if (!c)
-            return 1;
-    }
-    return 1;
-}
-
 struct direct_identity {
     char tenant[64];
     __u64 expires;
 };
+
+// The loader zero-pads every name to 64 bytes. Compare the entire identity,
+// including padding, on every packet. Both map fields start at offset zero
+// in aligned BPF map values. my_tenant is aligned explicitly in tc_router.
+typedef __u64 tenant_word __attribute__((may_alias));
+_Static_assert(__builtin_offsetof(struct veth_tenant, tenant) == 0 &&
+               __builtin_offsetof(struct direct_identity, tenant) == 0 &&
+               sizeof(((struct veth_tenant *)0)->tenant) == 64 &&
+               sizeof(((struct direct_identity *)0)->tenant) == 64,
+               "tenant identity layout changed");
+
+static __always_inline int same_service_tenant(const volatile char *a,
+                                               const volatile char *b)
+{
+    const volatile tenant_word *left = (const volatile tenant_word *)a;
+    const volatile tenant_word *right = (const volatile tenant_word *)b;
+#pragma unroll
+    for (int i = 0; i < 64 / sizeof(tenant_word); i++) {
+        if (left[i] != right[i])
+            return 0;
+    }
+    return 1;
+}
 
 struct direct_identities {
     __uint(type, BPF_MAP_TYPE_HASH);

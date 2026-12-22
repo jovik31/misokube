@@ -171,11 +171,127 @@ func TestWatcherReplacesIdenticalTupleAfterAllocationChanges(t *testing.T) {
 }
 
 type testHeartbeat struct {
-	prepare func() error
-	renew   func(time.Time) error
+	prepare  func() error
+	renew    func(time.Time) error
+	withdraw func()
 }
 
-func (p testHeartbeat) Prepare(context.Context) error                  { return p.prepare() }
+func (p testHeartbeat) Prepare(context.Context) error { return p.prepare() }
+func (p testHeartbeat) Withdraw(context.Context) error {
+	if p.withdraw != nil {
+		p.withdraw()
+	}
+	return nil
+}
+
+func TestAttachmentEpochRechecksWindowAfterLocalProbe(t *testing.T) {
+	const alive = ^uint64(0)
+	state := datapathEpoch{routing: 1, endpoints: 1}
+	for _, test := range []struct {
+		name string
+		next *attachmentWindow
+		want uint64
+	}{
+		{"renewed", &attachmentWindow{since: 5, until: alive, datapath: state}, 5},
+		{"withdrawn", nil, 0},
+		{"restarted", &attachmentWindow{since: 6, until: alive, datapath: state}, 0},
+		{"expired", &attachmentWindow{since: 5, until: 1, datapath: state}, 0},
+		{"changed routing", &attachmentWindow{since: 5, until: alive, datapath: datapathEpoch{routing: 2, endpoints: 1}}, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			w := &Watcher{}
+			w.attachment.Store(&attachmentWindow{since: 5, until: alive, datapath: state})
+			w.datapath = func() datapathEpoch {
+				w.attachment.Store(test.next)
+				return state
+			}
+			if got := w.AttachmentEpoch(); got != test.want {
+				t.Fatalf("epoch %d, want %d", got, test.want)
+			}
+		})
+	}
+}
+
+func TestWorkerRequiresUninterruptedDatapath(t *testing.T) {
+	for _, step := range []string{"lost", "replaced", "endpoints", "read", "publication", "heartbeat"} {
+		t.Run(step, func(t *testing.T) {
+			state := datapathEpoch{routing: 1, endpoints: 1}
+			var fault, direct, fresh bool
+			var publications int
+			read := func(context.Context) (policyInputs, error) {
+				if fault && step == "read" {
+					state.routing++
+				}
+				return policyInputs{}, nil
+			}
+			guard := &testPolicyGuard{replace: func(context.Context, Policy) error { return nil }}
+			w, err := newWatcher(klog.Background(), netip.MustParsePrefix("10.96.0.0/12"), read, nil,
+				func() []LocalPod { return nil }, guard, func([]netip.Addr) error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.datapath = func() datapathEpoch { return state }
+			w.replaceDirect = func(_ map[netip.Addr]string, deadline uint64) error {
+				direct = deadline != 0
+				if direct && fault && step == "publication" {
+					state.routing++
+				}
+				return nil
+			}
+			w.heartbeat = testHeartbeat{
+				prepare: func() error { return nil },
+				renew: func(time.Time) error {
+					if !direct || !w.installed || state.routing == 0 || state.endpoints == 0 {
+						t.Fatal("renewal without verified policy")
+					}
+					publications++
+					fresh = true
+					if fault && step == "heartbeat" {
+						state.routing++
+					}
+					return nil
+				},
+				withdraw: func() { fresh = false },
+			}
+			ctx := t.Context()
+			if err := w.reconcile(ctx); err != nil {
+				t.Fatal(err)
+			}
+			before := w.AttachmentEpoch()
+			if before == 0 || !fresh {
+				t.Fatal("initial policy unavailable")
+			}
+			fault = true
+			switch step {
+			case "lost":
+				state.routing = 0
+			case "replaced":
+				state.routing++
+			case "endpoints":
+				state.endpoints++
+			}
+			if state != (datapathEpoch{1, 1}) && w.AttachmentEpoch() != 0 {
+				t.Fatal("attachment epoch survived datapath loss")
+			}
+			if err := w.reconcile(ctx); err == nil || w.AttachmentEpoch() != 0 || w.installed || fresh || direct {
+				t.Fatalf("worker failed to fence after %s: %v", step, err)
+			}
+			if step != "heartbeat" && publications != 1 {
+				t.Fatal("renewal after earlier datapath loss")
+			}
+			fault = false
+			if state.routing == 0 {
+				state.routing = 2
+			}
+			if w.AttachmentEpoch() != 0 {
+				t.Fatal("old policy revived before publication")
+			}
+			if err := w.reconcile(ctx); err != nil || !fresh || !direct || w.AttachmentEpoch() == 0 || w.AttachmentEpoch() == before {
+				t.Fatalf("worker did not rebuild after %s: %v", step, err)
+			}
+		})
+	}
+}
 func (p testHeartbeat) Renew(_ context.Context, began time.Time) error { return p.renew(began) }
 
 func TestWorkerFencesAndRebuildsAfterFailure(t *testing.T) {
@@ -304,7 +420,7 @@ func TestWithdrawalRetriesEveryFailedCleanup(t *testing.T) {
 		}
 		return nil
 	}
-	w.attachment.Store(&attachmentWindow{since: 1, until: 1})
+	w.attachment.Store(&attachmentWindow{since: 1, until: 1, datapath: w.datapath()})
 	if w.AttachmentEpoch() != 0 {
 		t.Fatal("stale policy allowed attachment")
 	}

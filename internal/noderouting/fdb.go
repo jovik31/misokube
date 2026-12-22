@@ -9,7 +9,3 @@ func fdbFor(ifIndex int, node RemoteNode) network.FDBEntry {
 		MAC:      node.VTEPMAC,
 	}
 }
-
-func fdbKey(entry network.FDBEntry) string {
-	return entry.MAC.String() + "@" + entry.RemoteIP.Unmap().String()
-}

@@ -14,6 +14,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 
+	"github/misokube/internal/nodeipam"
 	"github/misokube/internal/podnetwork"
 	"github/misokube/pkg/tenantmeta"
 	"github/misokube/pkg/wire"
@@ -599,6 +600,9 @@ func nodeWithTenants(
 }
 
 type fakePodNetwork struct {
+	allocations []nodeipam.Allocation
+	retire      func(nodeipam.Allocation, bool) error
+
 	addReq    podnetwork.Request
 	addResult podnetwork.Result
 	addErr    error
@@ -611,6 +615,14 @@ type fakePodNetwork struct {
 	checkReq   podnetwork.Request
 	checkErr   error
 	checkCalls int
+}
+
+func (f *fakePodNetwork) Allocations() []nodeipam.Allocation {
+	return f.allocations
+}
+
+func (f *fakePodNetwork) RetireOrphan(_ context.Context, a nodeipam.Allocation, sandboxGone bool) error {
+	return f.retire(a, sandboxGone)
 }
 
 func (f *fakePodNetwork) AddPod(

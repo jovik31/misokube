@@ -25,12 +25,12 @@ func TestCheckNamespaceRequiresOperatorRegistration(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			client := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-				Name: namespace, Labels: map[string]string{
+				Name: namespace, UID: "namespace-id", Labels: map[string]string{
 					namespaceTenantLabel: test.label, namespaceManaged: boolLabel(test.managed), podSecurityEnforce: test.level,
 				},
 				Annotations: map[string]string{vclusterAnnotation: test.registration},
 			}})
-			err := CheckNamespace(context.Background(), client, namespace, tenant)
+			_, err := registeredNamespace(context.Background(), client, namespace, tenant)
 			if (err != nil) != test.wantError {
 				t.Fatalf("got error %v, want error %t", err, test.wantError)
 			}
@@ -39,7 +39,7 @@ func TestCheckNamespaceRequiresOperatorRegistration(t *testing.T) {
 			}
 		})
 	}
-	if err := CheckNamespace(context.Background(), fake.NewSimpleClientset(), namespace, tenant); err == nil {
+	if _, err := registeredNamespace(context.Background(), fake.NewSimpleClientset(), namespace, tenant); err == nil {
 		t.Fatal("an absent namespace was accepted")
 	}
 }

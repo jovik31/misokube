@@ -591,6 +591,14 @@ receiver's independent decision separately. The default MTU of 1,450
 bytes must fit the effective underlay including encapsulation. A successful
 small request establishes little about larger frames, offloads or fragments.
 
+The NodeAgent audits the kernel peer identity map on routing events and
+on a two-second timer. Local attachment checks require a successful audit
+less than six seconds old. A change confined to the peer map can therefore
+affect traffic before detection. The freshness gate controls admission and
+policy publication. It cannot revoke packets already in flight or make a
+compromised worker trustworthy. See [routing verification](performance.md)
+for the fields checked, repair ordering and limits of this evidence.
+
 ### What a partition can and cannot guarantee
 
 A scheduler can bind a Pod before it sees the new taint. Even then,
@@ -690,12 +698,21 @@ directories and all mount paths too. A filesystem check cannot authenticate
 a specific process running as root. [Permission tests](../pkg/transport/uds/permissions_test.go)
 
 The [daemon startup path](../cmd/daemon/run.go) opens durable state, installs
-a deny-only Service guard and waits for initial reconciliation before exposing
-the CNI service. Protect `/var/lib/cni/tenantcni/ipam` across restarts. It holds
+a deny-only Service guard and restores local owners. The socket accepts DEL
+while the first policy publication is pending. ADD and STATUS require a
+verified tunnel, a converged endpoint map and fresh policy. A change to
+either routing or endpoint readiness invalidates the previous attachment
+interval. The worker must publish again before allowing ADD.
+
+Protect `/var/lib/cni/tenantcni/ipam` across restarts. It holds
 allocation state, including Service generation records. Do not discard it to
 resolve a generation error while old conntrack state may still be active.
-Preserve packet-mark bit 29 and conntrack-mark bits 16–30. They live in
-different fields. Check for interactions with host firewalls, other network
+Reserve packet-mark bits 28 and 29 and conntrack-mark bits 16–30. The
+receiving worker sets bit 28 on the authorized VXLAN path into Linux.
+An nftables prerouting rule checks and clears it before conntrack, so
+removing the ingress filter alone cannot authorize an unmarked packet.
+This assumes a trusted worker, intact guard rules and exclusive mark use.
+Check for interactions with host firewalls, other network
 software and restored state.
 [Generation records](../internal/servicepolicy/generation.go) ·
 [Mark ownership](../internal/servicepolicy/guard.go)
@@ -756,10 +773,18 @@ kubectl --context "$HOST" -n misokube-system get leases -l misokube.com/policy-h
 ```
 
 Expect Deny bindings for `misokube-vcluster-namespace`,
-`misokube-vcluster-services`, `misokube-vcluster-api-pods` and
+`misokube-vcluster-services`, `misokube-vcluster-api-pods`,
+`misokube-platform-workloads` and
 `misokube-worker-eligibility`. Expect one `pods.misokube.com` webhook in
 `misokube-pod-admission`, with failure policy `Fail` for Pod CREATE and
 UPDATE. Check that no object or Namespace selector limits its coverage.
+In `misokube-system` compare the sole recovery condition against the
+[registered expression](../internal/webhook/registration.go). The exception
+depends on the trusted controller username, owner reference and Pod spec.
+The [platform policy](../config/admission/platform.yaml) reserves workload
+writes and forbids tenant identity on these Pods. Restrict impersonation,
+controller credentials, Secret access, exec, deletion and admission policy
+administration through RBAC. A disruption budget only limits evictions.
 Verify the Service target and CA against the expected configuration.
 An old webhook CA private key is recoverable from branch history. Treat
 that key as public. Run the [webhook trust check](webhook-credential-exposure.md#check-an-installation).

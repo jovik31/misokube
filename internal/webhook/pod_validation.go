@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -15,6 +16,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	kjson "k8s.io/apimachinery/pkg/util/json"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 const tenantAssignedCondition = "Assigned"
@@ -41,9 +45,18 @@ func (ws *WebhookServer) admitPod(
 		)
 	}
 
+	// A controller may need to finish an existing Pod after the Tenant,
+	// Namespace binding or assigned Node has already disappeared.
+	if removesOnlyFinalizers(admissionRequest) {
+		return createAdmissionResponse(true, podIsValid), nil
+	}
+
 	namespace, err := ws.kubernetesClientset.CoreV1().Namespaces().Get(ctx, admissionRequest.Namespace, metav1.GetOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("get Pod Namespace %q: %w", admissionRequest.Namespace, err)
+	}
+	if namespace.DeletionTimestamp != nil || namespace.Status.Phase == corev1.NamespaceTerminating {
+		return createAdmissionResponse(false, "cannot admit a Pod in a terminating Namespace"), nil
 	}
 	tenantName, err := tenantmeta.TenantForPod(&pod, namespace)
 	if err != nil {
@@ -186,10 +199,37 @@ func (ws *WebhookServer) admitPod(
 	return response, nil
 }
 
+// Compare the full wire objects so fields unknown to this webhook cannot
+// accompany cleanup. The API server may update managedFields on any write.
+func removesOnlyFinalizers(req *admissionv1.AdmissionRequest) bool {
+	if req.Operation != admissionv1.Update || len(req.OldObject.Raw) == 0 {
+		return false
+	}
+	var old, next unstructured.Unstructured
+	if kjson.Unmarshal(req.OldObject.Raw, &old.Object) != nil ||
+		old.GetUID() == "" || old.GetNamespace() != req.Namespace {
+		return false
+	}
+	before := old.GetFinalizers()
+	if len(before) == 0 || kjson.Unmarshal(req.Object.Raw, &next.Object) != nil {
+		return false
+	}
+	after := next.GetFinalizers()
+	remaining := sets.New(after...)
+	if len(after) >= len(before) || remaining.Len() != len(after) || !sets.New(before...).IsSuperset(remaining) {
+		return false
+	}
+	for _, obj := range []*unstructured.Unstructured{&old, &next} {
+		obj.SetFinalizers(nil)
+		obj.SetManagedFields(nil)
+	}
+	return reflect.DeepEqual(old.Object, next.Object)
+}
+
 func tenantIsAssigned(
 	tenant *misokubev1.Tenant,
 ) bool {
-	if tenant == nil {
+	if tenant == nil || tenant.DeletionTimestamp != nil || tenant.Generation <= 0 {
 		return false
 	}
 

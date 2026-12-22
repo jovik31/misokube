@@ -7,7 +7,7 @@ $(LOCALBIN):
 
 # Tools + versions
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
-CONTROLLER_TOOLS_VERSION ?= v0.16.4
+CONTROLLER_TOOLS_VERSION ?= v0.21.0
 
 ENVTEST ?= $(LOCALBIN)/setup-envtest
 ENVTEST_VERSION ?= release-0.19
@@ -35,7 +35,8 @@ endef
 
 .PHONY: controller-gen
 controller-gen: $(CONTROLLER_GEN) ## Ensure controller-gen installed
-$(CONTROLLER_GEN): $(LOCALBIN)
+# Refresh a cached symlink when this file changes the pinned version.
+$(CONTROLLER_GEN): $(LOCALBIN) make/gen.mk
 	$(call go-install-tool,$(CONTROLLER_GEN),sigs.k8s.io/controller-tools/cmd/controller-gen,$(CONTROLLER_TOOLS_VERSION))
 
 .PHONY: envtest

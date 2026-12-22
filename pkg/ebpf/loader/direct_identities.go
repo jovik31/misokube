@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"sync"
 
 	"github.com/cilium/ebpf"
 	"golang.org/x/sys/unix"
@@ -14,6 +15,14 @@ const (
 	directIdentitiesName = "tc_direct_ids"
 	directIdentitiesPath = tcPinRoot + "/" + directIdentitiesName
 )
+
+// PodEndpointCapacity is the number of local and remote slots shared by tc_podIDs.
+const PodEndpointCapacity = int(tcPodIDsMaxEntries)
+
+// A userspace map-in-map lookup reads an ID and then opens a descriptor
+// for it. Serializing that lookup with publication prevents a valid ID
+// from disappearing between the two syscalls. Packet lookups stay in TC.
+var directPublication sync.RWMutex
 
 type directIdentity struct {
 	Tenant  [64]byte
@@ -99,6 +108,8 @@ func ReplaceDirectIdentities(identities map[netip.Addr]string, expires uint64) e
 		return err
 	}
 	defer outer.Close()
+	directPublication.Lock()
+	defer directPublication.Unlock()
 	return outer.Put(uint32(0), inner)
 }
 
@@ -106,17 +117,19 @@ func ReplaceDirectIdentities(identities map[netip.Addr]string, expires uint64) e
 func CheckDirectIdentities() error {
 	outer, err := ebpf.LoadPinnedMap(directIdentitiesPath, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("open pinned direct policy: %w", err)
 	}
 	defer outer.Close()
+	directPublication.RLock()
+	defer directPublication.RUnlock()
 	var inner *ebpf.Map
 	if err := outer.Lookup(uint32(0), &inner); err != nil {
-		return err
+		return fmt.Errorf("open active direct policy: %w", err)
 	}
 	defer inner.Close()
 	var state directIdentity
 	if err := inner.Lookup(uint32(0), &state); err != nil {
-		return err
+		return fmt.Errorf("read direct policy deadline: %w", err)
 	}
 	var now unix.Timespec
 	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &now); err != nil {

@@ -98,7 +98,8 @@ func TestVClusterReadinessRequiresHTTPSBackend(t *testing.T) {
 		}},
 	}
 	client := fake.NewSimpleClientset(statefulSet, service, pod, slice)
-	port, err := WaitVClusterReady(context.Background(), client, name, namespace, time.Second)
+	target := testProvisioning(t, client)
+	port, err := target.WaitVClusterReady(context.Background(), time.Second)
 	if err != nil || port != 31202 {
 		t.Fatalf("verified backend: port=%d, error=%v", port, err)
 	}

@@ -47,6 +47,20 @@ func (p *NodeProgram) ReplacePeerVTEPs(peers map[netip.Addr][6]byte) error {
 	return p.handle.ReplacePeerVTEPs(peers)
 }
 
+func (p *NodeProgram) CheckPeerVTEPs(peers map[netip.Addr][6]byte) error {
+	return p.handle.CheckPeerVTEPs(peers)
+}
+
+func (p *NodeProgram) CheckAttachment(ifIndex int) error {
+	return p.handle.CheckAttachment(ifIndex)
+}
+
+// Release drops obsolete file descriptors without deleting a replacement.
+func (p *NodeProgram) Release() error {
+	p.closeOnce.Do(func() { p.closeErr = p.handle.Release() })
+	return p.closeErr
+}
+
 // Close detaches the node TC program and releases its eBPF resources.
 //
 // It is safe to call Close more than once.
@@ -66,6 +80,9 @@ func (p *NodeProgram) Close() error {
 
 type nodeProgramHandle interface {
 	Close() error
+	Release() error
+	CheckAttachment(int) error
+	CheckPeerVTEPs(map[netip.Addr][6]byte) error
 	ReplacePeerVTEPs(map[netip.Addr][6]byte) error
 }
 

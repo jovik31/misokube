@@ -18,6 +18,7 @@ const (
 	guardPreroute   = "prerouting"
 	guardForward    = "forward"
 	guardAuthorize  = "authorize"
+	guardDNAT       = "authorize_dnat"
 	guardReplies    = "authorize_reply"
 	localReplyCheck = "local_reply_check"
 	localBackends   = "local_backends"
@@ -32,6 +33,8 @@ const (
 	serviceGenerationMask = serviceConntrackMark | maxGeneration<<generationShift
 	// TC sets this packet mark after authorizing a managed Pod pair.
 	podForwardMark uint32 = 1 << 29
+	// Local to the receiver, from tc_node_ingress to prerouting only.
+	vxlanIngressMark uint32 = 1 << 28
 )
 
 // Guard checks Service grants after kube-proxy selects a backend and verifies
@@ -123,6 +126,17 @@ func (g *Guard) Replace(ctx context.Context, policy Policy) (map[string]struct{}
 	tx.Add(&knftables.Table{})
 	tx.Delete(&knftables.Table{})
 	tx.Add(&knftables.Table{})
+	// Fail closed even before userspace notices TC or link replacement.
+	// Check before conntrack, including packets from established flows.
+	const tunnel = "vxlan_ingress"
+	tx.Add(&knftables.Chain{
+		Name: tunnel, Type: knftables.PtrTo(knftables.FilterType),
+		Hook: knftables.PtrTo(knftables.PreroutingHook), Priority: knftables.PtrTo(knftables.BaseChainPriority("-310")),
+	})
+	tx.Add(&knftables.Rule{Chain: tunnel, Rule: fmt.Sprintf(
+		"iifname %q meta mark & %#x == 0 counter drop", g.vxlanInterface, vxlanIngressMark)})
+	tx.Add(&knftables.Rule{Chain: tunnel, Rule: fmt.Sprintf(
+		"iifname %q meta mark set meta mark & %#x", g.vxlanInterface, ^vxlanIngressMark)})
 	tx.Add(&knftables.Chain{
 		Name:     guardPreroute,
 		Type:     knftables.PtrTo(knftables.FilterType),
@@ -130,6 +144,7 @@ func (g *Guard) Replace(ctx context.Context, policy Policy) (map[string]struct{}
 		Priority: knftables.PtrTo(knftables.BaseChainPriority("-90")),
 	})
 	tx.Add(&knftables.Chain{Name: guardAuthorize})
+	tx.Add(&knftables.Chain{Name: guardDNAT})
 	tx.Add(&knftables.Chain{Name: guardReplies})
 	addDecisionChains(tx)
 	tx.Add(&knftables.Set{Name: sourceLeaseSet, Type: "ipv4_addr", Timeout: knftables.PtrTo(policyLease)})
@@ -151,6 +166,10 @@ func (g *Guard) Replace(ctx context.Context, policy Policy) (map[string]struct{}
 		Rule:  fmt.Sprintf("meta iifgroup %d jump %s", g.podInterfaceGroup, guardAuthorize),
 	})
 	tx.Add(&knftables.Rule{Chain: guardAuthorize, Rule: "ct direction reply return"})
+	// Classify translated requests once. Direct Pod traffic must still pass
+	// both VIP checks, conntrack and the live output-interface guard, but
+	// its cost should not include one rule per tenant with Service grants.
+	tx.Add(&knftables.Rule{Chain: guardAuthorize, Rule: "ct direction original ct status dnat goto " + guardDNAT})
 	for i, policy := range policy.Services {
 		if len(policy.Sources) == 0 || len(policy.Backends) == 0 {
 			continue
@@ -158,10 +177,9 @@ func (g *Guard) Replace(ctx context.Context, policy Policy) (map[string]struct{}
 		g.addTenantPolicy(tx, i, policy)
 	}
 	g.addDropAttribution(tx, policy.observed)
-	tx.Add(&knftables.Rule{
-		Chain: guardAuthorize,
-		Rule:  "ct direction original ct status dnat goto " + classifyDNAT,
-	})
+	// Use goto throughout. An unmatched DNAT must reach a terminal denial
+	// even when the grant list is empty or the source allows legacy egress.
+	tx.Add(&knftables.Rule{Chain: guardDNAT, Rule: "goto " + classifyDNAT})
 	tx.Add(&knftables.Rule{
 		Chain: guardAuthorize,
 		Rule:  fmt.Sprintf("ip daddr %s goto %s", g.serviceCIDR, classifyVIP),
@@ -352,8 +370,8 @@ func (g *Guard) addTenantPolicy(tx *knftables.Transaction, index int, policy Ten
 		tx.Add(&knftables.Element{Set: backends, Key: append(frontend[:], backend.IP.String(), strconv.Itoa(int(backend.TargetPort)))})
 	}
 	tx.Add(&knftables.Rule{
-		Chain: guardAuthorize,
-		Rule: fmt.Sprintf("ct direction original ct status dnat meta l4proto { tcp, udp } "+
+		Chain: guardDNAT,
+		Rule: fmt.Sprintf("meta l4proto { tcp, udp } "+
 			"iif . ip saddr @%s ct original ip daddr . meta l4proto . ct original proto-dst . ip daddr . th dport @%s "+
 			"goto %s", sources, backends, authorizeRequest),
 	})

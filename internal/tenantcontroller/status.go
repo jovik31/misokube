@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 
 	misokubev1 "github/misokube/pkg/api/misokube.com/v1"
@@ -30,10 +31,11 @@ func (c *Controller) updateTenantStatus(
 			return fmt.Errorf("get current tenant %s: %w", tenant.Name, err)
 		}
 
-		// The desired state changed while this reconciliation was running.
-		// Do not write status calculated from the old generation. The informer
-		// will enqueue the new generation for a fresh reconciliation.
-		if current.Generation != tenant.Generation {
+		// UpdateStatus carries this read's UID and resourceVersion. Recheck
+		// the original work item on every conflict, including recreation at
+		// the same generation. The informer enqueues the new state.
+		if current.UID != tenant.UID || current.Generation != tenant.Generation ||
+			current.DeletionTimestamp != nil || !slices.Contains(current.Finalizers, tenantFinalizer) {
 			return nil
 		}
 

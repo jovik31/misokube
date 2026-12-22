@@ -7,9 +7,11 @@ import (
 	"io"
 	"log"
 	"net"
+	"sync"
 	"syscall"
 	"time"
 
+	"github/misokube/internal/nodeipam"
 	"github/misokube/internal/podnetwork"
 	"github/misokube/pkg/transport/uds"
 	"github/misokube/pkg/wire"
@@ -29,9 +31,12 @@ type podNetwork interface {
 	AddPod(context.Context, podnetwork.Request) (podnetwork.Result, error)
 	DelPod(context.Context, podnetwork.Request) error
 	CheckPod(context.Context, podnetwork.Request) error
+	Allocations() []nodeipam.Allocation
+	RetireOrphan(context.Context, nodeipam.Allocation, bool) error
 }
 
-// Authority supplies live API reads for ADD. Cleanup must work without it.
+// Authority supplies live API reads for ADD and orphan recovery. DEL must
+// work without it.
 type Authority struct {
 	Core    coreclient.CoreV1Interface
 	Tenants tenantclient.TenantInterface
@@ -42,6 +47,9 @@ type Authority struct {
 
 // Server receives CNI requests through a Unix domain socket.
 type Server struct {
+	// GC must not overlap any part of ADD (including live authorization
+	// or rollback) or DEL. Leave normal concurrent CNI requests unchanged.
+	attachments       sync.RWMutex
 	socketPath        string
 	nodeName          string
 	authority         Authority

@@ -25,10 +25,13 @@ const (
 type Cmd byte
 
 const (
-	HeaderCmdADD    Cmd = 1
-	HeaderCmdDEL    Cmd = 2
-	HeaderCmdCHECK  Cmd = 3
-	HeaderCmdSTATUS Cmd = 4
+	HeaderCmdADD           Cmd = 1
+	HeaderCmdDEL           Cmd = 2
+	HeaderCmdCHECK         Cmd = 3
+	HeaderCmdSTATUS        Cmd = 4
+	HeaderCmdGC            Cmd = 5
+	HeaderCmdListOrphans   Cmd = 6
+	HeaderCmdRecoverOrphan Cmd = 7
 )
 
 type Flags byte
@@ -90,6 +93,12 @@ func CommandToHeader(cmd Command) Cmd {
 		return HeaderCmdCHECK
 	case CmdSTATUS:
 		return HeaderCmdSTATUS
+	case CmdGC:
+		return HeaderCmdGC
+	case CmdListOrphans:
+		return HeaderCmdListOrphans
+	case CmdRecoverOrphan:
+		return HeaderCmdRecoverOrphan
 	default:
 		return 0
 	}

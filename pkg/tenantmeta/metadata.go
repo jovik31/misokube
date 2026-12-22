@@ -93,8 +93,8 @@ func BoundTenant(namespace *corev1.Namespace) (string, error) {
 	if release, registered := namespace.Annotations[VClusterAnnotation]; registered && release != tenant {
 		return "", fmt.Errorf("namespace %q has an inconsistent vCluster tenant binding", namespace.Name)
 	}
-	if len(tenant) > 63 || len(validation.IsDNS1123Subdomain(tenant)) != 0 {
-		return "", fmt.Errorf("invalid tenant binding on Namespace %q", namespace.Name)
+	if _, err := NodeTenantLabel(tenant); err != nil {
+		return "", fmt.Errorf("invalid tenant binding on Namespace %q: %w", namespace.Name, err)
 	}
 	return tenant, nil
 }
@@ -138,11 +138,11 @@ func infrastructureNamespace(name string) bool {
 }
 
 // NodeTenantLabel returns the Node label key used to represent membership of
-// one tenant on a Node.
+// one tenant on a Node. A Tenant name is a DNS subdomain, and "tenant."
+// leaves 56 characters in the label's 63-character name component.
 func NodeTenantLabel(tenant string) (string, error) {
-	tenant = strings.TrimSpace(tenant)
-	if tenant == "" {
-		return "", fmt.Errorf("tenant metadata: tenant name is empty")
+	if errs := validation.IsDNS1123Subdomain(tenant); len(errs) != 0 {
+		return "", fmt.Errorf("tenant metadata: invalid tenant name %q: %s", tenant, strings.Join(errs, "; "))
 	}
 
 	key := NodeTenantLabelPrefix + tenant

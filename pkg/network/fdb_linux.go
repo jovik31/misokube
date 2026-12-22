@@ -17,6 +17,10 @@ type FDBEntry struct {
 	IfIndex  int
 	RemoteIP netip.Addr
 	MAC      net.HardwareAddr
+	// VNI is zero when the destination inherits the interface VNI.
+	VNI int
+	// Dynamic reports a non-permanent entry observed in a kernel dump.
+	Dynamic bool
 }
 
 // SetFDB creates or replaces a static FDB entry.
@@ -47,7 +51,7 @@ func (n *Linux) DeleteFDB(entry FDBEntry) error {
 // ListFDB returns remote VXLAN FDB entries on IfIndex.
 //
 // Kernel-owned local/self entries without a remote destination IP are ignored;
-// this leaves only entries of the same shape MIsoKube programs with SetFDB.
+// this leaves only entries of the same shape MisoKube programs with SetFDB.
 func (n *Linux) ListFDB(ifIndex int) ([]FDBEntry, error) {
 	if ifIndex <= 0 {
 		return nil, fmt.Errorf("network: invalid FDB ifindex %d", ifIndex)
@@ -75,7 +79,9 @@ func (n *Linux) ListFDB(ifIndex int) ([]FDBEntry, error) {
 		out = append(out, FDBEntry{
 			IfIndex:  entry.LinkIndex,
 			RemoteIP: remoteIP,
+			VNI:      entry.VNI,
 			MAC:      append(net.HardwareAddr(nil), entry.HardwareAddr...),
+			Dynamic:  entry.State&netlink.NUD_PERMANENT == 0,
 		})
 	}
 	return out, nil
@@ -84,6 +90,9 @@ func (n *Linux) ListFDB(ifIndex int) ([]FDBEntry, error) {
 func validateFDB(entry FDBEntry) error {
 	if entry.IfIndex <= 0 {
 		return fmt.Errorf("network: invalid FDB ifindex %d", entry.IfIndex)
+	}
+	if entry.VNI < 0 || entry.VNI > maxVXLANVNI {
+		return fmt.Errorf("network: invalid FDB VNI %d", entry.VNI)
 	}
 
 	address := entry.RemoteIP.Unmap()
@@ -104,6 +113,7 @@ func buildFDB(entry FDBEntry) *netlink.Neigh {
 		Family:       syscall.AF_BRIDGE,
 		State:        netlink.NUD_PERMANENT,
 		Flags:        netlink.NTF_SELF,
+		VNI:          entry.VNI,
 		IP:           addrToNetIP(entry.RemoteIP),
 		HardwareAddr: append(net.HardwareAddr(nil), entry.MAC...),
 	}

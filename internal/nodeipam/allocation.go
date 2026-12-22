@@ -3,6 +3,7 @@ package nodeipam
 import (
 	"fmt"
 	"net/netip"
+	"time"
 )
 
 // Owner identifies one CNI network attachment.
@@ -24,11 +25,13 @@ type Request struct {
 
 // Allocation is one live node-local IP allocation.
 type Allocation struct {
-	retired  bool
-	IP       netip.Addr
-	Owner    Owner
-	PodUID   string
-	TenantID string
+	retired bool
+	// AllocatedAt is zero for records from before age reporting.
+	AllocatedAt time.Time
+	IP          netip.Addr
+	Owner       Owner
+	PodUID      string
+	TenantID    string
 }
 
 func (o Owner) validate() error {

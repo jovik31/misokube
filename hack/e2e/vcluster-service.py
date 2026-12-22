@@ -49,6 +49,50 @@ with socketserver.ThreadingUDPServer(("0.0.0.0", 18080), Datagram) as udp:
     with socketserver.ThreadingTCPServer(("0.0.0.0", 18080), Stream) as tcp:
         tcp.serve_forever()
 """
+# Connect both sockets before either can finish. One request addresses the
+# Pod, the other its ClusterIP. After DNAT both reach the same server port.
+PAIRED_CLIENT = """
+import socket
+import sys
+from contextlib import ExitStack
+
+client, protocol, pod, vip, first, token = sys.argv[1:]
+targets = {"direct": (pod, 18080), "service": (vip, 8080)}
+order = (first, "service" if first == "direct" else "direct")
+kind = socket.SOCK_STREAM if protocol == "tcp" else socket.SOCK_DGRAM
+with ExitStack() as stack:
+    source_port = 0
+    pending = []
+    for path in order:
+        sock = stack.enter_context(socket.socket(socket.AF_INET, kind))
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.settimeout(3)
+        sock.bind((client, source_port))
+        source_port = sock.getsockname()[1]
+        sock.connect(targets[path])
+        payload = (token + "-" + path).encode()
+        pending.append((sock, path, payload))
+    for sock, path, payload in pending:
+        if sock.getsockname() != (client, source_port):
+            raise SystemExit("source port changed")
+        sock.sendall(payload)
+    for sock, path, payload in pending:
+        if protocol == "tcp":
+            peer = sock.getpeername()
+            with sock.makefile("rb") as stream:
+                reply = stream.read(len(payload))
+        else:
+            try:
+                reply, peer = sock.recvfrom(256)
+            except TimeoutError:
+                reason = f"UDP {path} timed out on client port {source_port}, {first} first"
+                if path == "direct" and first == "service":
+                    reason += ". Check worker kernel support for Linux NAT fix 50d9ce9679dd"
+                raise SystemExit(reason)
+        if peer != targets[path] or reply != payload:
+            raise SystemExit(f"{path} reply mismatch from {peer}: {reply!r}")
+    print(source_port)
+"""
 KEEP_TCP = """
 import socket
 import sys
@@ -818,6 +862,19 @@ def verify_pod_admission(namespace, name, node):
     expect_denial("create", "-f", "-", data=obj, policy="misokube-vcluster-api-pods")
 
 
+def worker_policy_entries(node):
+    # kubectl exec can block on kubelet authentication during the very
+    # partition we are timing. Read one local snapshot through kind instead.
+    raw = command(("docker", "exec", node, "nft", "-j", "list", "table", "ip", "misokube_service"), timeout=4)
+    objects = {(kind, obj["name"]): obj.get("elem", []) for item in json.loads(raw)["nftables"]
+               for kind, obj in item.items() if kind in ("map", "set")}
+    # Missing objects or unreadable data must never count as a withdrawal.
+    services = {entry[0] for entry in objects["map", "service_generations"]}
+    sources = {entry if isinstance(entry, str) else entry["elem"]["val"]
+               for entry in objects["set", "fresh_sources"]}
+    return services, sources
+
+
 def api_watch_outage():
     probe_name = f"{NS}-fencing"
     try:
@@ -900,8 +957,9 @@ def check_worker_fencing(probe_name):
         backend_uid = find_host("blue", "pods", "local")["metadata"]["uid"]
         client_ip = find_host("blue", "pods", "client")["status"]["podIP"]
         service_vip = vip("blue", "local")
-        if not has_grant(node, service_vip):
-            raise RuntimeError("Missing unchanged Service grant before partition")
+        grants, sources = worker_policy_entries(node)
+        if not {service_vip, address} <= grants or client_ip not in sources:
+            raise RuntimeError("Missing Service grants or source lease before partition")
         comment = ("-m", "comment", "--comment", NS)
         # Match both the endpoint and the Service VIP form of host-local API traffic.
         # Keeping the rules on INPUT and OUTPUT preserves forwarded Pod connections.
@@ -920,9 +978,8 @@ def check_worker_fencing(probe_name):
         lost = time.monotonic()
         kube("host", "-n", host_namespace, "delete", "service", name, "--wait=false")
         # A kernel timeout alone cannot remove the unchanged VIP from the map.
-        wait_for("actively withdraw the isolated worker's policy", lambda: (
-            not has_grant(node, service_vip) and not has_grant(node, address) and client_ip not in daemon_kube(
-                node, "exec", "--", "nft", "list", "set", "ip", "misokube_service", "fresh_sources")), timeout=28)
+        wait_for("actively withdraw the isolated worker's policy",
+                 lambda: worker_policy_entries(node) == (set(), set()), timeout=28)
         withdrawal = time.monotonic() - lost
         if withdrawal >= 30:
             raise RuntimeError(f"Active withdrawal took {withdrawal:.1f}s")
@@ -1188,24 +1245,43 @@ def direct_isolation():
     return check_isolation("D1", lambda color, backend: state[color]["pods"][backend]["spec"]["podIP"], 18080)
 
 
+def check_shared_client_port(state, color, backend, protocol, first):
+    client = state[color]["pods"]["client"]["spec"]["podIP"]
+    pod_ip = state[color]["pods"][backend]["spec"]["podIP"]
+    service_ip = state[color][backend]["service"]["spec"]["clusterIP"]
+    token = f"{RUN}-D5-{color}-{backend}-{protocol}-{first}-{time.time_ns()}"
+    source_port = exec_probe(color, PAIRED_CLIENT, client, protocol, pod_ip, service_ip, first, token)
+    if not source_port.isdecimal() or not 0 < int(source_port) <= 65535:
+        raise RuntimeError(f"invalid client port {source_port!r}")
+    reply_ports = set()
+    for path, address, port, mark in (("direct", pod_ip, 18080, "0/0x40000000"),
+                                      ("service", service_ip, 8080, "0x40000000/0x40000000")):
+        if not received(color, backend, f"{token}-{path}"):
+            raise RuntimeError(f"{token} missing {path} backend delivery")
+        entries = command(("docker", "exec", WORKERS[0], "conntrack", "-L", "-f", "ipv4",
+                           "-p", protocol, "--orig-src", client, "--orig-dst", address,
+                           "--orig-port-src", source_port, "--orig-port-dst", str(port),
+                           "--reply-src", pod_ip, "--reply-port-src", "18080",
+                           "--reply-dst", client, "--mark", mark))
+        ports = re.findall(r"\bdport=(\d+)", entries)
+        if len(ports) != 2 or ports[0] != str(port):
+            raise RuntimeError(f"{token} expected one {path} conntrack entry, got {entries!r}")
+        reply_ports.add(ports[1])
+    if len(reply_ports) != 2:
+        raise RuntimeError(f"{token} both paths used the same reply tuple")
+    return (f"{color}/{backend} {protocol}, {first} first, client port {source_port}, "
+            f"distinct reply ports {sorted(reply_ports)}")
+
+
 def direct_and_service_conntrack():
     state = snapshot()
-    details = []
-    for color in COLORS:
-        client = state[color]["pods"]["client"]["spec"]["podIP"]
-        for backend in ("local", "remote"):
-            pod_ip = state[color]["pods"][backend]["spec"]["podIP"]
-            service_ip = state[color][backend]["service"]["spec"]["clusterIP"]
-            for address, port, mark in ((pod_ip, 18080, "0/0x40000000"),
-                                        (service_ip, 8080, "0x40000000/0x40000000")):
-                details.extend(check_app(color, color, backend, address, "D5", True, port))
-                for protocol in ("tcp", "udp"):
-                    entries = command(("docker", "exec", WORKERS[0], "conntrack", "-L", "-f", "ipv4",
-                                       "-p", protocol, "--orig-src", client, "--orig-dst", address,
-                                       "--orig-port-dst", str(port), "--reply-src", pod_ip,
-                                       "--reply-dst", client, "--mark", mark))
-                    if not entries:
-                        raise RuntimeError(f"missing {protocol} conntrack entry from {client} to {address}:{port}")
+    details = [
+        check_shared_client_port(state, color, backend, protocol, first)
+        for color in COLORS
+        for backend in ("local", "remote")
+        for protocol in ("tcp", "udp")
+        for first in ("direct", "service")
+    ]
     details.append("The client worker tracked direct and Service flows separately for TCP and UDP and preserved client Pod IPs.")
     return details
 

@@ -104,10 +104,11 @@ func (m *Manager) Allocate(ctx context.Context, req Request) (Allocation, error)
 	addr = addr.Unmap()
 
 	allocation := Allocation{
-		IP:       addr,
-		Owner:    req.Owner,
-		PodUID:   req.PodUID,
-		TenantID: req.TenantID,
+		AllocatedAt: time.Now().UTC(),
+		IP:          addr,
+		Owner:       req.Owner,
+		PodUID:      req.PodUID,
+		TenantID:    req.TenantID,
 	}
 
 	if err := m.repo.put(ctx, allocation); err != nil {

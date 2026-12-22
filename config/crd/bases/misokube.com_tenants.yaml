@@ -3,7 +3,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.16.4
+    controller-gen.kubebuilder.io/version: v0.21.0
   name: tenants.misokube.com
 spec:
   group: misokube.com
@@ -112,6 +112,12 @@ spec:
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: Tenant names must be at most 56 characters to fit the tenant Node
+            label
+          optionalOldSelf: true
+          rule: size(self.metadata.name) <= 56 || (oldSelf.hasValue() && self.metadata.name
+            == oldSelf.value().metadata.name)
     served: true
     storage: true
     subresources:

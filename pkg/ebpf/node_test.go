@@ -189,3 +189,6 @@ func (f *fakeNodeProgramHandle) Close() error {
 }
 
 func (*fakeNodeProgramHandle) ReplacePeerVTEPs(map[netip.Addr][6]byte) error { return nil }
+func (*fakeNodeProgramHandle) Release() error                                { return nil }
+func (*fakeNodeProgramHandle) CheckAttachment(int) error                     { return nil }
+func (*fakeNodeProgramHandle) CheckPeerVTEPs(map[netip.Addr][6]byte) error   { return nil }

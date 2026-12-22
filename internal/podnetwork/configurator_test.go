@@ -378,6 +378,7 @@ type fakeNodeIPAM struct {
 
 	allocateErr error
 	releaseErr  error
+	retireErr   error
 
 	allocateCalls int
 	releaseCalls  int
@@ -406,6 +407,9 @@ func (f *fakeNodeIPAM) Release(_ context.Context, _ nodeipam.Owner) error {
 }
 
 func (f *fakeNodeIPAM) Retire(_ context.Context, _ nodeipam.Owner) error {
+	if f.retireErr != nil {
+		return f.retireErr
+	}
 	f.retireCalls++
 	f.hasOwner = false
 	return nil
@@ -479,6 +483,10 @@ func (f *fakeNetwork) FindPodVeth(ip netip.Addr) (network.Veth, error) {
 		return network.Veth{}, network.ErrPodVethNotFound
 	}
 	return veth, nil
+}
+
+func (f *fakeNetwork) InspectPodVeth(ip netip.Addr) (network.Veth, error) {
+	return f.FindPodVeth(ip)
 }
 
 func (f *fakeNetwork) PurgePodConnections(netip.Addr) error { return f.purgeErr }

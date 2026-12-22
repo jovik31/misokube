@@ -2,6 +2,8 @@ package noderouting
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -194,11 +196,17 @@ func TestEnsureLocalFailsWhenVXLANIfIndexCannotBePublished(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	attached := false
 	routing.attachNodeProgram = func(string) (nodeProgram, error) {
-		t.Fatal("node program must not attach before VXLAN ifindex publication succeeds")
-		return nil, nil
+		attached = true
+		return &fakeProgram{}, nil
 	}
-	routing.setVXLANIfIndex = func(int) error { return context.Canceled }
+	routing.setVXLANIfIndex = func(int) error {
+		if !attached {
+			t.Fatal("published redirect target before attaching TC")
+		}
+		return context.Canceled
+	}
 
 	if _, err := routing.EnsureLocal(
 		netip.MustParsePrefix("10.244.1.0/24"),
@@ -208,11 +216,93 @@ func TestEnsureLocalFailsWhenVXLANIfIndexCannotBePublished(t *testing.T) {
 	}
 }
 
-type fakeProgram struct{}
+type fakeProgram struct {
+	missing, released bool
+	peers             map[netip.Addr][6]byte
+}
 
-func (*fakeProgram) Close() error { return nil }
+func (*fakeProgram) Close() error     { return nil }
+func (p *fakeProgram) Release() error { p.released = true; return nil }
+func (p *fakeProgram) CheckAttachment(int) error {
+	if p.missing {
+		return errors.New("missing filter")
+	}
+	return nil
+}
+func (p *fakeProgram) CheckPeerVTEPs(peers map[netip.Addr][6]byte) error {
+	if !maps.Equal(p.peers, peers) {
+		return errors.New("peer map drift")
+	}
+	return nil
+}
+func (p *fakeProgram) ReplacePeerVTEPs(peers map[netip.Addr][6]byte) error {
+	p.peers = maps.Clone(peers)
+	return nil
+}
 
-func (*fakeProgram) ReplacePeerVTEPs(map[netip.Addr][6]byte) error { return nil }
+func TestLocalRecoveryRequiresNewProgramAndPeerSnapshot(t *testing.T) {
+	cfg := DefaultConfig(1450)
+	cfg.ServiceReplies = true
+	r, err := New(newFakeNetwork(t), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var current *fakeProgram
+	var index int
+	r.attachNodeProgram = func(string) (nodeProgram, error) {
+		current = &fakeProgram{}
+		return current, nil
+	}
+	r.setVXLANIfIndex = func(i int) error { index = i; return nil }
+	r.checkVXLANIfIndex = func(want int) error {
+		if index != want {
+			return errors.New("unexpected redirect index")
+		}
+		return nil
+	}
+	cidr, underlay := netip.MustParsePrefix("10.244.1.0/24"), netip.MustParseAddr("172.18.0.2")
+	peer := RemoteNode{
+		Name: "node-b", PodCIDR: netip.MustParsePrefix("10.244.2.0/24"), UnderlayIP: netip.MustParseAddr("172.18.0.3"),
+		VTEPIP: netip.MustParseAddr("10.244.2.1"), VTEPMAC: mustMAC(t, "02:00:00:00:00:02"),
+	}
+	rebuild := func() {
+		t.Helper()
+		if _, err := r.EnsureLocal(cidr, underlay); err != nil {
+			t.Fatal(err)
+		}
+		if r.CheckLocal() == nil || r.CheckAttachment() == nil {
+			t.Fatal("accepted routing before peer reconciliation")
+		}
+		if err := r.ReconcileRemoteNodes(t.Context(), []RemoteNode{peer}); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.CheckLocal(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rebuild()
+	old := current
+	current.missing = true
+	if r.CheckLocal() == nil || r.CheckAttachment() == nil {
+		t.Fatal("accepted a missing filter")
+	}
+	rebuild()
+	if old == current || !old.released || len(current.peers) != 1 {
+		t.Fatal("repair did not install a new program and refresh its peers")
+	}
+	delete(current.peers, peer.VTEPIP)
+	if err := r.CheckAttachment(); err != nil {
+		t.Fatalf("local-only check read the peer map: %v", err)
+	}
+	if r.CheckLocal() == nil {
+		t.Fatal("accepted a missing peer")
+	}
+	rebuild()
+	index++
+	if r.CheckLocal() == nil || r.CheckAttachment() == nil {
+		t.Fatal("accepted incorrect pinned ifindex")
+	}
+}
 
 type fakeNetwork struct {
 	t         *testing.T
@@ -226,6 +316,8 @@ type fakeNetwork struct {
 func newFakeNetwork(t *testing.T) *fakeNetwork {
 	return &fakeNetwork{t: t}
 }
+
+func (*fakeNetwork) CheckVXLAN(network.VXLANConfig, network.VXLANLink) error { return nil }
 
 func (f *fakeNetwork) EnsureVXLAN(config network.VXLANConfig) (network.VXLANLink, error) {
 	f.lastVXLAN = config
@@ -265,6 +357,7 @@ func (f *fakeNetwork) ListRoutes(int) ([]network.Route, error) {
 
 func (f *fakeNetwork) SetNeighbor(neighbor network.Neighbor) error {
 	f.calls = append(f.calls, "set-neighbor")
+	neighbor.MAC = slices.Clone(neighbor.MAC)
 	for i := range f.neighbors {
 		if f.neighbors[i].IP == neighbor.IP {
 			f.neighbors[i] = neighbor
@@ -292,6 +385,7 @@ func (f *fakeNetwork) ListNeighbors(int) ([]network.Neighbor, error) {
 
 func (f *fakeNetwork) SetFDB(entry network.FDBEntry) error {
 	f.calls = append(f.calls, "set-fdb")
+	entry.MAC = slices.Clone(entry.MAC)
 	for i := range f.fdb {
 		if f.fdb[i].MAC.String() == entry.MAC.String() {
 			f.fdb[i] = entry

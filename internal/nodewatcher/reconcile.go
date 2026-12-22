@@ -3,6 +3,7 @@ package nodewatcher
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github/misokube/internal/noderouting"
 	"github/misokube/pkg/tenantmeta"
@@ -12,6 +13,39 @@ import (
 )
 
 func (w *Watcher) reconcileAll(ctx context.Context) error {
+	started := time.Now()
+	current := w.health.Load()
+	node, err := w.nodeLister.Get(w.localNodeName)
+	if err != nil {
+		return fmt.Errorf("get local Node: %w", err)
+	}
+	cidr, err := nodeIPv4PodCIDR(node)
+	if err != nil || cidr != w.localPodCIDR || node.UID != w.localNodeUID || node.DeletionTimestamp != nil {
+		return fmt.Errorf("local Node identity or PodCIDR changed")
+	}
+	underlay, err := nodeInternalIPv4(node)
+	if err != nil {
+		return err
+	}
+	var local noderouting.LocalNode
+	if current != nil {
+		// Record loss before attempting a repair, even on the same ifindex.
+		if time.Since(current.checked) >= maxCheckAge {
+			return errStaleRouting
+		}
+		if err := w.routing.CheckLocal(); err != nil {
+			return err
+		}
+		local = current.local
+		if local.UnderlayIP != underlay {
+			return fmt.Errorf("local Node underlay IP changed")
+		}
+	} else {
+		local, err = w.routing.EnsureLocal(w.localPodCIDR, underlay)
+		if err != nil {
+			return fmt.Errorf("ensure local VTEP: %w", err)
+		}
+	}
 	nodes, err := w.nodeLister.List(labels.Everything())
 	if err != nil {
 		return fmt.Errorf("list Nodes: %w", err)
@@ -36,7 +70,23 @@ func (w *Watcher) reconcileAll(ctx context.Context) error {
 	if err := w.routing.ReconcileRemoteNodes(ctx, desired); err != nil {
 		return err
 	}
-
+	if err := w.routing.CheckLocal(); err != nil {
+		return err
+	}
+	if err := w.publishLocalVTEP(ctx, node, local); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if current == nil {
+		w.generation++
+		w.logger.Info("verified node routing", "ifindex", local.IfIndex, "vtepMAC", local.VTEPMAC, "epoch", w.generation)
+	}
+	next := &routingHealth{epoch: w.generation, local: local, checked: started}
+	if !w.health.CompareAndSwap(current, next) {
+		return fmt.Errorf("routing invalidated during reconciliation")
+	}
 	return nil
 }
 

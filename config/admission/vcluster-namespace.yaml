@@ -47,6 +47,11 @@ spec:
       variables.tenant.value().matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$') &&
       (!variables.registration.hasValue() || variables.registration == variables.tenant))
     message: A workload Namespace requires managed=true and a valid named tenant matching any vCluster registration.
+  # An unchanged legacy binding must not prevent finalizer removal.
+  - expression: >-
+      variables.subresource || size(variables.tenant.orValue('')) <= 56 ||
+      (oldObject != null && variables.oldTenant == variables.tenant && variables.oldManaged == variables.managed)
+    message: A tenant binding must be at most 56 characters to fit the tenant Node label.
   - expression: >-
       variables.subresource || oldObject == null ||
       (variables.oldTenant == variables.tenant && variables.oldRegistration == variables.registration &&

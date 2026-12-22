@@ -2,11 +2,13 @@ package ebpfmanager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
 
 	"github/misokube/pkg/ebpf"
+	"golang.org/x/sys/unix"
 )
 
 // RemotePod is the userspace identity needed to manage one Pod that lives on
@@ -62,6 +64,7 @@ func (m *Manager) UpsertRemotePod(
 		pod.TenantID,
 		ebpf.RemotePodIfIndex,
 	); err != nil {
+		err = classifyEndpointError(err)
 		return fmt.Errorf(
 			"publish remote Pod endpoint ip=%s uid=%q tenant=%q: %w",
 			pod.IP,
@@ -150,6 +153,9 @@ func validateRemotePod(pod RemotePod) error {
 			ErrInvalidRemotePod,
 		)
 	}
+	if len(pod.TenantID) > ebpf.MaxPodMapTenantIDBytes || strings.ContainsRune(pod.TenantID, 0) {
+		return fmt.Errorf("%w: invalid tenant ID", ErrInvalidRemotePod)
+	}
 	if strings.TrimSpace(pod.TenantID) == "" {
 		return fmt.Errorf(
 			"%w: tenant ID is empty",
@@ -176,7 +182,7 @@ func validateRemotePodDelete(
 }
 
 func validateRemotePodIP(ip netip.Addr) error {
-	if !ip.IsValid() || !ip.Is4() || ip.Zone() != "" {
+	if !ip.IsValid() || !ip.Is4() || ip.IsUnspecified() || ip.Zone() != "" {
 		return fmt.Errorf(
 			"%w: invalid IPv4 Pod address %s",
 			ErrInvalidRemotePod,
@@ -184,4 +190,11 @@ func validateRemotePodIP(ip netip.Addr) error {
 		)
 	}
 	return nil
+}
+
+func classifyEndpointError(err error) error {
+	if errors.Is(err, unix.E2BIG) || errors.Is(err, unix.ENOSPC) {
+		return fmt.Errorf("%w: %w", ErrEndpointCapacity, err)
+	}
+	return err
 }

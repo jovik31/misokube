@@ -9,7 +9,3 @@ func neighborFor(ifIndex int, node RemoteNode) network.Neighbor {
 		MAC:     node.VTEPMAC,
 	}
 }
-
-func neighborKey(neighbor network.Neighbor) string {
-	return neighbor.IP.Unmap().String()
-}

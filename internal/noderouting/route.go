@@ -10,7 +10,3 @@ func routeFor(ifIndex int, node RemoteNode) network.Route {
 		OnLink:  true,
 	}
 }
-
-func routeKey(route network.Route) string {
-	return route.Prefix.Masked().String()
-}

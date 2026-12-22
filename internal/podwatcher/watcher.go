@@ -2,9 +2,12 @@ package podwatcher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github/misokube/internal/ebpfmanager"
 
@@ -14,7 +17,10 @@ import (
 	"k8s.io/klog/v2"
 )
 
-const fullSyncKey = "__misokube_full_remote_pod_sync__"
+const (
+	fullSyncKey   = "__misokube_full_remote_pod_sync__"
+	fullSyncRetry = 5 * time.Second
+)
 
 type remoteDatapath interface {
 	UpsertRemotePod(
@@ -60,6 +66,8 @@ type Watcher struct {
 
 	ready     chan struct{}
 	readyOnce sync.Once
+	epoch     atomic.Uint64
+	lastEpoch uint64 // owned by the single reconciliation worker
 }
 
 // SetNamespaceInformer supplies the authoritative Pod binding before Run.
@@ -143,13 +151,23 @@ func (w *Watcher) Run(ctx context.Context) error {
 		return fmt.Errorf("podwatcher: informer cache sync failed")
 	}
 
-	if err := w.reconcileAll(ctx); err != nil {
-		return fmt.Errorf(
-			"podwatcher: initial remote Pod reconciliation: %w",
-			err,
-		)
+	// A full map can be relieved by DEL or remote Pod removal. Keep the
+	// socket alive but never signal startup readiness with an incomplete set.
+	for {
+		err := w.reconcileAll(ctx)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, ebpfmanager.ErrEndpointCapacity) {
+			return fmt.Errorf("podwatcher: initial remote Pod reconciliation: %w", err)
+		}
+		w.logger.Error(err, "waiting for remote endpoint capacity")
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(fullSyncRetry):
+		}
 	}
-
 	w.readyOnce.Do(func() { close(w.ready) })
 
 	w.logger.Info("starting")
@@ -182,7 +200,13 @@ func (w *Watcher) processNext(ctx context.Context) bool {
 
 	if err != nil {
 		w.logger.Error(err, "reconcile failed", "key", key)
-		w.queue.AddRateLimited(key)
+		if key == fullSyncKey {
+			// Only a complete pass can restore the epoch. A local DEL
+			// can free capacity without generating an informer event.
+			w.queue.AddAfter(key, fullSyncRetry)
+		} else {
+			w.queue.AddRateLimited(key)
+		}
 		return true
 	}
 

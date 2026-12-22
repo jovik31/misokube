@@ -4,7 +4,16 @@ The Tenant API provisions one vCluster in its registered host Namespace. A
 host administrator enrolls the Namespace first. On `POST /tenant`, the
 API creates or updates the MisoKube Tenant, waits for worker assignment and
 installs the bundled vCluster chart. The response includes the virtual API
-endpoint and its kubeconfig.
+endpoint and its kubeconfig. The Helm release name is limited to 53 characters.
+
+A request tracks the Namespace UID, Tenant UID, generation and requested
+worker count. Provisioning needs a live registration and `Assigned=True`
+for that generation. The API rechecks them before and after the Helm write,
+while waiting for readiness and around the kubeconfig read. A changed target
+returns HTTP 409 and withholds credentials. The Kubernetes reads and Helm
+writes are separate operations. If a change overlaps an install, inspect the
+Namespace and Tenant UIDs, Helm history, workloads and retained volume before
+retrying. Never uninstall a replacement release by its old name alone.
 
 New assignments require workers with current policy. An existing assignment
 can survive an API outage while new Pods wait for an eligible worker. Check

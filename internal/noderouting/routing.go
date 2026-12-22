@@ -1,16 +1,18 @@
 package noderouting
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 
 	"github/misokube/pkg/ebpf"
+	"github/misokube/pkg/ebpf/loader"
 	"github/misokube/pkg/network"
 )
 
@@ -26,6 +28,7 @@ type RemoteNode struct {
 
 type networkOps interface {
 	EnsureVXLAN(network.VXLANConfig) (network.VXLANLink, error)
+	CheckVXLAN(network.VXLANConfig, network.VXLANLink) error
 
 	ReplaceRoute(network.Route) error
 	DeleteRoute(network.Route) error
@@ -42,6 +45,9 @@ type networkOps interface {
 
 type nodeProgram interface {
 	Close() error
+	Release() error
+	CheckAttachment(int) error
+	CheckPeerVTEPs(map[netip.Addr][6]byte) error
 	ReplacePeerVTEPs(map[netip.Addr][6]byte) error
 }
 
@@ -57,8 +63,12 @@ type Routing struct {
 
 	attachNodeProgram nodeProgramAttacher
 	setVXLANIfIndex   func(int) error
+	checkVXLANIfIndex func(int) error
 	program           nodeProgram
 	local             *LocalNode
+	link              network.VXLANLink
+	vxlan             network.VXLANConfig
+	peers             map[netip.Addr][6]byte
 }
 
 // New creates node routing with one shared node-wide VXLAN interface.
@@ -89,8 +99,49 @@ func New(networkOps networkOps, config Config) (*Routing, error) {
 		attachNodeProgram: func(ifName string) (nodeProgram, error) {
 			return attach(ifName)
 		},
-		setVXLANIfIndex: ebpf.SetVXLANIfIndex,
+		setVXLANIfIndex:   ebpf.SetVXLANIfIndex,
+		checkVXLANIfIndex: loader.CheckVXLANIfIndex,
 	}, nil
+}
+
+// WatchLocal reports link events independently of the Kubernetes Node watch.
+func (r *Routing) WatchLocal(ctx context.Context, notify func()) error {
+	return network.WatchLink(ctx, r.config.InterfaceName, notify)
+}
+
+// CheckLocal requires the original device, TC program, redirect target and
+// peer identities from a successful full reconciliation.
+func (r *Routing) CheckLocal() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.checkAttachmentLocked(); err != nil {
+		return err
+	}
+	if r.config.ServiceReplies {
+		return r.program.CheckPeerVTEPs(r.peers)
+	}
+	return nil
+}
+
+// CheckAttachment verifies the local kernel path without walking the peer
+// identity map. CheckLocal performs that audit during full reconciliation.
+func (r *Routing) CheckAttachment() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.checkAttachmentLocked()
+}
+
+func (r *Routing) checkAttachmentLocked() error {
+	if r.local == nil || r.program == nil || r.peers == nil {
+		return errors.New("node routing has not been reconciled")
+	}
+	if err := r.network.CheckVXLAN(r.vxlan, r.link); err != nil {
+		return err
+	}
+	if err := r.checkVXLANIfIndex(r.local.IfIndex); err != nil {
+		return err
+	}
+	return r.program.CheckAttachment(r.local.IfIndex)
 }
 
 // EnsureLocal creates/reuses the local VXLAN VTEP, binds it to the Node
@@ -122,103 +173,59 @@ func (r *Routing) ReconcileRemoteNodes(ctx context.Context, desired []RemoteNode
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if r.local == nil {
+	if r.local == nil || r.program == nil {
 		return fmt.Errorf("noderouting: local VTEP is not initialized")
 	}
+	r.peers = nil
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	nodes, err := normalizeRemoteNodes(desired)
+	target, err := planPeers(desired)
 	if err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Revoke departed peers even when the kernel cannot return a complete
+	// forwarding table. TC consults this map independently of readiness.
+	var peers map[netip.Addr][6]byte
 	if r.config.ServiceReplies {
-		peers := make(map[netip.Addr][6]byte, len(nodes))
-		for _, node := range nodes {
+		peers = make(map[netip.Addr][6]byte, len(target.nodes))
+		for _, node := range target.nodes {
 			peers[node.VTEPIP] = [6]byte(node.VTEPMAC)
 		}
 		if err := r.program.ReplacePeerVTEPs(peers); err != nil {
 			return fmt.Errorf("noderouting: reconcile peer VTEPs: %w", err)
 		}
+	} else {
+		// A non-nil peer set is also the completion marker for CheckLocal.
+		peers = make(map[netip.Addr][6]byte)
 	}
-
-	ifIndex := r.local.IfIndex
-	desiredRoutes := make(map[string]network.Route, len(nodes))
-	desiredNeighbors := make(map[string]network.Neighbor, len(nodes))
-	desiredFDB := make(map[string]network.FDBEntry, len(nodes))
-
-	for _, node := range nodes {
-		if err := ctx.Err(); err != nil {
+	changes, err := target.compare(r.network, r.local.IfIndex, r.config.VNI)
+	if err != nil {
+		return err
+	}
+	if !changes.empty() {
+		if err := changes.apply(ctx, r.network, r.local.IfIndex, target.nodes); err != nil {
 			return err
 		}
-
-		fdb := fdbFor(ifIndex, node)
-		neighbor := neighborFor(ifIndex, node)
-		route := routeFor(ifIndex, node)
-
-		if err := r.network.SetFDB(fdb); err != nil {
-			return fmt.Errorf("noderouting: set FDB for Node %s: %w", node.Name, err)
+		// Netlink acknowledgement alone does not establish convergence.
+		// Check the complete result before restoring local readiness.
+		remaining, err := target.compare(r.network, r.local.IfIndex, r.config.VNI)
+		if err != nil {
+			return err
 		}
-		if err := r.network.SetNeighbor(neighbor); err != nil {
-			return fmt.Errorf("noderouting: set neighbor for Node %s: %w", node.Name, err)
-		}
-		if err := r.network.ReplaceRoute(route); err != nil {
-			return fmt.Errorf("noderouting: set route for Node %s: %w", node.Name, err)
-		}
-
-		desiredFDB[fdbKey(fdb)] = fdb
-		desiredNeighbors[neighborKey(neighbor)] = neighbor
-		desiredRoutes[routeKey(route)] = route
-	}
-
-	var cleanupErr error
-
-	actualRoutes, err := r.network.ListRoutes(ifIndex)
-	if err != nil {
-		return fmt.Errorf("noderouting: list VXLAN routes: %w", err)
-	}
-	for _, route := range actualRoutes {
-		// The VTEP's own /32 lives in the local routing table. MIsoKube remote
-		// routes in the main table are the routes with an explicit gateway.
-		if !route.Gateway.IsValid() {
-			continue
-		}
-		if _, ok := desiredRoutes[routeKey(route)]; ok {
-			continue
-		}
-		if err := r.network.DeleteRoute(route); err != nil {
-			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("delete stale route %s: %w", route.Prefix, err))
+		if !remaining.empty() {
+			return errors.New("noderouting: VXLAN tables still differ after reconciliation")
 		}
 	}
-
-	actualNeighbors, err := r.network.ListNeighbors(ifIndex)
-	if err != nil {
-		return errors.Join(cleanupErr, fmt.Errorf("noderouting: list VXLAN neighbors: %w", err))
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	for _, neighbor := range actualNeighbors {
-		if _, ok := desiredNeighbors[neighborKey(neighbor)]; ok {
-			continue
-		}
-		if err := r.network.DeleteNeighbor(neighbor); err != nil {
-			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("delete stale neighbor %s: %w", neighbor.IP, err))
-		}
-	}
-
-	actualFDB, err := r.network.ListFDB(ifIndex)
-	if err != nil {
-		return errors.Join(cleanupErr, fmt.Errorf("noderouting: list VXLAN FDB: %w", err))
-	}
-	for _, entry := range actualFDB {
-		if _, ok := desiredFDB[fdbKey(entry)]; ok {
-			continue
-		}
-		if err := r.network.DeleteFDB(entry); err != nil {
-			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("delete stale FDB %s: %w", entry.RemoteIP, err))
-		}
-	}
-
-	return cleanupErr
+	r.peers = peers
+	return nil
 }
 
 // Close explicitly detaches the node eBPF program. The daemon does not call
@@ -240,41 +247,54 @@ func (r *Routing) Close() error {
 	return err
 }
 
-func normalizeRemoteNodes(nodes []RemoteNode) ([]RemoteNode, error) {
-	out := make([]RemoteNode, 0, len(nodes))
-	byName := make(map[string]RemoteNode, len(nodes))
-	byPrefix := make(map[string]string, len(nodes))
+// The per-interface kernel keys are the Pod prefix, VTEP address and
+// Ethernet address. Reject contradictory requests before touching any map.
+type peerPlan struct {
+	nodes    []RemoteNode
+	byPrefix map[netip.Prefix]int
+	byVTEP   map[netip.Addr]int
+	byMAC    map[[6]byte]int
+}
 
-	for _, node := range nodes {
+func planPeers(nodes []RemoteNode) (peerPlan, error) {
+	out := make([]RemoteNode, len(nodes))
+	for i, node := range nodes {
 		normalized, err := normalizeRemoteNode(node)
 		if err != nil {
-			return nil, err
+			return peerPlan{}, err
 		}
-
-		if old, ok := byName[normalized.Name]; ok {
-			if !remoteNodeEqual(old, normalized) {
-				return nil, fmt.Errorf("noderouting: conflicting desired state for Node %s", normalized.Name)
+		out[i] = normalized
+	}
+	slices.SortFunc(out, func(a, b RemoteNode) int { return strings.Compare(a.Name, b.Name) })
+	plan := peerPlan{
+		nodes:    out[:0],
+		byPrefix: make(map[netip.Prefix]int, len(out)),
+		byVTEP:   make(map[netip.Addr]int, len(out)),
+		byMAC:    make(map[[6]byte]int, len(out)),
+	}
+	for _, node := range out {
+		i := len(plan.nodes)
+		if i != 0 && plan.nodes[i-1].Name == node.Name {
+			if !remoteNodeEqual(plan.nodes[i-1], node) {
+				return peerPlan{}, fmt.Errorf("noderouting: conflicting desired state for Node %s", node.Name)
 			}
 			continue
 		}
-
-		prefixKey := normalized.PodCIDR.String()
-		if oldName, ok := byPrefix[prefixKey]; ok && oldName != normalized.Name {
-			return nil, fmt.Errorf(
-				"noderouting: Nodes %s and %s both own PodCIDR %s",
-				oldName,
-				normalized.Name,
-				normalized.PodCIDR,
-			)
+		if old, found := plan.byVTEP[node.VTEPIP]; found {
+			return peerPlan{}, fmt.Errorf("noderouting: Nodes %s and %s both own VTEP %s", plan.nodes[old].Name, node.Name, node.VTEPIP)
 		}
-
-		byName[normalized.Name] = normalized
-		byPrefix[prefixKey] = normalized.Name
-		out = append(out, normalized)
+		mac := [6]byte(node.VTEPMAC)
+		if old, found := plan.byMAC[mac]; found {
+			return peerPlan{}, fmt.Errorf("noderouting: Nodes %s and %s both own MAC %s", plan.nodes[old].Name, node.Name, node.VTEPMAC)
+		}
+		// Every prefix has a canonical VTEP. Equal prefixes would have
+		// collided on their address above.
+		plan.byPrefix[node.PodCIDR] = i
+		plan.byVTEP[node.VTEPIP] = i
+		plan.byMAC[mac] = i
+		plan.nodes = append(plan.nodes, node)
 	}
-
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out, nil
+	return plan, nil
 }
 
 func normalizeRemoteNode(node RemoteNode) (RemoteNode, error) {
@@ -310,8 +330,8 @@ func normalizeRemoteNode(node RemoteNode) (RemoteNode, error) {
 	if len(node.VTEPMAC) != 6 {
 		return RemoteNode{}, fmt.Errorf("noderouting: Node %s has invalid VTEP MAC %q", node.Name, node.VTEPMAC)
 	}
-	node.VTEPMAC = append(net.HardwareAddr(nil), node.VTEPMAC...)
-
+	// Borrow the MAC for this reconciliation. The persisted peer map holds
+	// six-byte values and netlink copies addresses on actual writes.
 	return node, nil
 }
 
@@ -320,5 +340,5 @@ func remoteNodeEqual(a, b RemoteNode) bool {
 		a.PodCIDR == b.PodCIDR &&
 		a.UnderlayIP == b.UnderlayIP &&
 		a.VTEPIP == b.VTEPIP &&
-		a.VTEPMAC.String() == b.VTEPMAC.String()
+		bytes.Equal(a.VTEPMAC, b.VTEPMAC)
 }

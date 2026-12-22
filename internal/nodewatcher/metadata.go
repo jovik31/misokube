@@ -14,7 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-func (w *Watcher) publishLocalVTEP(ctx context.Context, local noderouting.LocalNode) error {
+func (w *Watcher) publishLocalVTEP(ctx context.Context, node *corev1.Node, local noderouting.LocalNode) error {
 	labels, annotations, err := tenantmeta.VTEPNodeMetadata(tenantmeta.VTEP{
 		IP:  local.VTEPIP,
 		MAC: local.VTEPMAC,
@@ -23,10 +23,29 @@ func (w *Watcher) publishLocalVTEP(ctx context.Context, local noderouting.LocalN
 		return err
 	}
 
+	if node.Labels[tenantmeta.NodeVTEPReadyLabel] == "true" &&
+		node.Annotations[tenantmeta.NodeVTEPIPAnnotation] == local.VTEPIP.String() &&
+		node.Annotations[tenantmeta.NodeVTEPMACAnnotation] == local.VTEPMAC.String() {
+		return nil
+	}
+	return w.patchVTEP(ctx, node, labels, annotations)
+}
+
+func (w *Watcher) withdrawLocalVTEP(ctx context.Context) error {
+	node, err := w.nodeLister.Get(w.localNodeName)
+	if err != nil || node.UID != w.localNodeUID || node.Labels[tenantmeta.NodeVTEPReadyLabel] != "true" {
+		return err
+	}
+	return w.patchVTEP(ctx, node, map[string]string{tenantmeta.NodeVTEPReadyLabel: "false"}, map[string]string{})
+}
+
+func (w *Watcher) patchVTEP(ctx context.Context, node *corev1.Node, labels, annotations map[string]string) error {
 	patch, err := json.Marshal(map[string]any{
 		"metadata": map[string]any{
-			"labels":      labels,
-			"annotations": annotations,
+			"uid":             w.localNodeUID,
+			"resourceVersion": node.ResourceVersion,
+			"labels":          labels,
+			"annotations":     annotations,
 		},
 	})
 	if err != nil {

@@ -96,6 +96,9 @@ func (b BinaryCodec) Marshal(v any) ([]byte, error) {
 }
 
 func (b BinaryCodec) marshalRequest(r Request) ([]byte, error) {
+	if r.Cmd == CmdGC || r.Cmd == CmdRecoverOrphan || r.Cmd == CmdListOrphans {
+		return nil, errors.New("attachment recovery requires the JSON codec")
+	}
 	var buf bytes.Buffer
 	// Version tag for payload layout
 	buf.WriteByte(1)

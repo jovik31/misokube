@@ -34,27 +34,39 @@ func TestAddRequiresUnambiguousIdentity(t *testing.T) {
 // Exchange a single framed request through a real Unix socket.
 func exchange(t *testing.T, response wire.Response, invoke func(Options) error) (wire.Request, error) {
 	t.Helper()
+	requests, err := exchanges(t, []wire.Response{response}, invoke)
+	return requests[0], err
+}
+
+func exchanges(t *testing.T, responses []wire.Response, invoke func(Options) error) ([]wire.Request, error) {
+	t.Helper()
 	sock := filepath.Join(t.TempDir(), "cni.sock")
 	listener, err := uds.Listen(sock)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	var req wire.Request
+	requests := make([]wire.Request, len(responses))
 	done := make(chan error, 1)
 	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
-			done <- err
-			return
+		for i := range responses {
+			conn, err := listener.Accept()
+			if err != nil {
+				done <- err
+				return
+			}
+			_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+			header, err := uds.ReadRequest(conn, &requests[i])
+			if err == nil {
+				err = uds.WriteResponse(conn, header.Cmd, header.Flags, &responses[i])
+			}
+			conn.Close()
+			if err != nil {
+				done <- err
+				return
+			}
 		}
-		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-		header, err := uds.ReadRequest(conn, &req)
-		if err == nil {
-			err = uds.WriteResponse(conn, header.Cmd, header.Flags, &response)
-		}
-		done <- err
+		done <- nil
 	}()
 	err = invoke(Options{SocketPath: sock, Timeout: 3 * time.Second})
 	select {
@@ -65,7 +77,7 @@ func exchange(t *testing.T, response wire.Response, invoke func(Options) error) 
 	case <-time.After(4 * time.Second):
 		t.Fatalf("expected a CNI request, got client error %v", err)
 	}
-	return req, err
+	return requests, err
 }
 
 func TestAddRequiresAgentResult(t *testing.T) {

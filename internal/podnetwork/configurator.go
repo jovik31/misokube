@@ -45,6 +45,7 @@ type networkOps interface {
 	RemovePodVeth(network.Veth) error
 	CheckVeth(netnsPath, ifName string, podIP netip.Addr) error
 	FindPodVeth(podIP netip.Addr) (network.Veth, error)
+	InspectPodVeth(podIP netip.Addr) (network.Veth, error)
 	PurgePodConnections(podIP netip.Addr) error
 	DisablePodVeth(network.Veth) error
 }
@@ -208,15 +209,69 @@ func (c *Configurator) DelPod(ctx context.Context, req Request) error {
 	if !ok {
 		return nil
 	}
+	return c.removeAttachment(ctx, allocation, req.NetNS, cniDEL)
+}
+
+// Allocations returns a snapshot for comparison after live owner checks.
+func (c *Configurator) Allocations() []nodeipam.Allocation {
+	return c.ipam.List()
+}
+
+// RetireOrphan uses the DEL path only if the entire observed allocation is
+// unchanged. A runtime GC omission alone cannot explain a surviving link.
+func (c *Configurator) RetireOrphan(ctx context.Context, expected nodeipam.Allocation, sandboxGone bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	current, ok := c.ipam.Get(expected.Owner)
+	if !ok {
+		return nil
+	}
+	if current != expected {
+		return fmt.Errorf("network attachment changed during recovery")
+	}
+	source := runtimeGC
+	if sandboxGone {
+		source = operatorRecovery
+	}
+	return c.removeAttachment(ctx, current, "", source)
+}
+
+type cleanupSource int
+
+const (
+	cniDEL cleanupSource = iota
+	runtimeGC
+	operatorRecovery
+)
+
+// The caller holds c.mu through cleanup and the durable retirement.
+func (c *Configurator) removeAttachment(ctx context.Context, allocation nodeipam.Allocation, netns string, source cleanupSource) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	owner := allocation.Owner
 
 	// Use the host link when it survives sandbox teardown. Fall back to the
 	// sandbox interface for partially configured attachments without a host route.
-	veth, err := c.network.FindPodVeth(allocation.IP)
+	lookup := c.network.InspectPodVeth
+	if source == cniDEL {
+		lookup = c.network.FindPodVeth
+	}
+	veth, err := lookup(allocation.IP)
 	switch {
 	case err == nil:
+		if source == runtimeGC {
+			return fmt.Errorf("quarantined %s: surviving Pod veth requires sandbox verification", allocation.IP)
+		}
 		err = c.network.RemovePodVeth(veth)
 	case errors.Is(err, network.ErrPodVethNotFound):
-		err = c.network.DeleteVeth(req.NetNS, req.IfName)
+		if source == cniDEL {
+			err = c.network.DeleteVeth(netns, owner.IfName)
+		} else {
+			// InspectPodVeth has also ruled out ambiguous managed links.
+			// Recovery has no namespace handle for a sandbox-side fallback.
+			err = nil
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("remove Pod veth for %s: %w", allocation.IP, err)

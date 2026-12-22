@@ -25,9 +25,13 @@ func (s *Server) handleRequest(
 
 	switch req.Cmd {
 	case wire.CmdADD:
+		s.attachments.RLock()
+		defer s.attachments.RUnlock()
 		return s.handleAdd(ctx, req)
 
 	case wire.CmdDEL:
+		s.attachments.RLock()
+		defer s.attachments.RUnlock()
 		return s.handleDel(ctx, req)
 
 	case wire.CmdCHECK:
@@ -39,8 +43,15 @@ func (s *Server) handleRequest(
 		}
 		return success("ready")
 
-	case wire.CmdGC:
-		return success("gc ok")
+	case wire.CmdGC, wire.CmdRecoverOrphan:
+		if !s.attachments.TryLock() {
+			return failure("CNI operation in progress, retry recovery with a fresh inventory")
+		}
+		defer s.attachments.Unlock()
+		return s.handleRecovery(ctx, req)
+
+	case wire.CmdListOrphans:
+		return s.listOrphans(ctx)
 
 	default:
 		return failure(

@@ -726,3 +726,35 @@ func cloneData(
 
 	return out
 }
+
+func TestRetirementRestartDiscardsPartialReuseWait(t *testing.T) {
+	state := newMemoryStore()
+	first := newRestoredTestManager(t, state)
+	a, err := first.Allocate(t.Context(), testRequest("lost"))
+	if err != nil || a.AllocatedAt.IsZero() {
+		t.Fatalf("allocate: %+v %v", a, err)
+	}
+	first = newRestoredTestManager(t, state)
+	if restored, ok := first.Get(a.Owner); !ok || restored != a {
+		t.Fatal("allocation age changed across restart")
+	}
+	if err = first.Retire(t.Context(), a.Owner); err != nil {
+		t.Fatal(err)
+	}
+	const delay = 52 * time.Second
+	start := time.Now()
+	if err = first.ReapRetired(t.Context(), start, nil, delay); err != nil || first.retired[a.IP].safeSince.IsZero() {
+		t.Fatalf("start wait: %v", err)
+	}
+	second := newRestoredTestManager(t, state)
+	if err = second.ReapRetired(t.Context(), start, nil, delay); err != nil || !second.retired[a.IP].safeSince.IsZero() {
+		t.Fatalf("old API snapshot counted after restart: %v", err)
+	}
+	if err = second.ReapRetired(t.Context(), time.Now(), nil, delay); err != nil || second.retired[a.IP].safeSince.IsZero() {
+		t.Fatalf("fresh API snapshot failed to restart full wait: %v", err)
+	}
+	other, err := second.Allocate(t.Context(), testRequest("new"))
+	if err != nil || other.IP == a.IP {
+		t.Fatalf("early reuse after restart: %+v, %v", other, err)
+	}
+}
