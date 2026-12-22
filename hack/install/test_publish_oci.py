@@ -16,7 +16,9 @@ class ChartPublication(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.chart = Path(directory.name) / f"misokube-{self.version}.tgz"
         self.chart.write_bytes(b"tested")
-        self.pulled = b"tested"
+        # Helm 4 names a digest pull differently from a version pull.
+        self.digest_name = f"misokube@{self.digest.replace(':', '-')}.tgz"
+        self.pulled = {self.digest_name: b"tested"}
         self.calls = []
         self.login = None
 
@@ -39,7 +41,14 @@ class ChartPublication(unittest.TestCase):
         self.assertFalse(self.login.parent.exists())
         self.assertNotEqual(config, self.login)
         self.assertEqual(args[1], publisher.CHART + "@" + self.digest)
-        (Path(args[-1]) / self.chart.name).write_bytes(self.pulled)
+        destination = Path(args[-1])
+        self.assertFalse(list(destination.iterdir()))
+        for name, content in self.pulled.items():
+            path = destination / name
+            if content is None:
+                path.symlink_to(self.chart)
+            else:
+                path.write_bytes(content)
         return ""
 
     def promote(self, *lookups):
@@ -49,6 +58,16 @@ class ChartPublication(unittest.TestCase):
     def test_round_trip(self):
         self.assertEqual(self.promote(None, self.digest), self.digest)
         self.assertEqual(self.calls, ["registry", "push", "pull"])
+
+    def test_version_filename(self):
+        self.pulled = {self.chart.name: b"tested"}
+        self.assertEqual(self.promote(None, self.digest), self.digest)
+
+    def test_invalid_pull_output(self):
+        for output in ({}, {self.digest_name: None}, {self.digest_name: b"tested", self.chart.name: b"tested"}):
+            with self.subTest(output=output), self.assertRaisesRegex(RuntimeError, "one regular"):
+                self.pulled = output
+                self.promote(None, self.digest)
 
     def test_stop_before_login(self):
         for version in ("latest", "1.2.3+build", "../1.0", "0.0.1-rc.0", "0.0." + "1" * 128):
@@ -63,7 +82,7 @@ class ChartPublication(unittest.TestCase):
     def test_stop_on_mismatch(self):
         with self.assertRaisesRegex(RuntimeError, "digest"):
             self.promote(None, "sha256:" + "b" * 64)
-        self.pulled = b"unexpected"
+        self.pulled = {self.digest_name: b"unexpected"}
         with self.assertRaisesRegex(RuntimeError, "differs"):
             self.promote(None, self.digest)
 
