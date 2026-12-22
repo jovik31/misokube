@@ -648,8 +648,11 @@ pin loss. The peer test also reconciles a frozen, full identity map to
 detect redundant writes. For optional benchmarks, see
 [performance checks](performance.md). Run trusted code on a disposable
 Linux amd64 Docker host.
-The test container has its own network namespace and BPF filesystem and
-receives the `NET_ADMIN`, `BPF` and `PERFMON` capabilities.
+Test containers have isolated networking, a read-only root and the
+`NET_ADMIN`, `BPF` and `PERFMON` capabilities. The Service-aware
+forwarding test runs separately. When `nf_conntrack` is a loaded module,
+that test also receives `SYS_ADMIN` for kernel module BTF enumeration.
+Map integration tests use a private BPF filesystem.
 The test script compiles with `misokube_test_bpffs` to mount the private
 filesystem at `/run/test-bpffs` on runners that restrict writes under `/sys`.
 Regular builds and the live kind test use the node path `/sys/fs/bpf`.
