@@ -118,6 +118,12 @@ def write_release(directory, release):
         (directory / filename).write_text(json.dumps(payload, indent=2) + "\n")
 
 
+def require_dispatch():
+    if (os.getenv("GITHUB_REPOSITORY"), os.getenv("GITHUB_REF"), os.getenv("GITHUB_EVENT_NAME")) != (
+            REPOSITORY, "refs/heads/main", "workflow_dispatch"):
+        sys.exit("Public promotion requires a manual run on main")
+
+
 def main():
     token = os.environ.pop("DOCKERHUB_TOKEN", "")
     if sys.argv[1:] not in (["stage"], ["plan"], ["publish"]):
@@ -126,9 +132,7 @@ def main():
         source = Path(os.environ["RUNNER_TEMP"]) / "candidate"
         stage(source.parent / "misokube-rehearsal", source)
         return
-    if (os.getenv("GITHUB_REPOSITORY"), os.getenv("GITHUB_REF"), os.getenv("GITHUB_EVENT_NAME")) != (
-            REPOSITORY, "refs/heads/main", "workflow_dispatch"):
-        sys.exit("Public promotion requires a manual run on main")
+    require_dispatch()
     source = Path(os.environ["RUNNER_TEMP"]) / "candidate"
     commit = os.environ["GITHUB_SHA"]
     if not re.fullmatch(r"[a-f0-9]{40}", commit) or (source / "source-commit").read_text().strip() != commit:

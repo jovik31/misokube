@@ -1,5 +1,12 @@
 # MisoKube installation
 
+For a first installation from a distributor’s release bundle, use the
+[standalone Helm guide](../charts/misokube/README.md). It covers bootstrap,
+credentials and cross-worker verification on an admin computer with no checkout.
+The commands below are for operators with the project files. They use
+`bootstrap: external` and preserve operator ownership of credentials and
+the default Tenant. The automatic chart has a separate lifecycle.
+
 For an existing Kubernetes lab on VMs, the [Proxmox workflow](../hack/proxmox/README.md)
 automates platform installation, tenant provisioning and Service tests.
 It accepts a [public release](#public-docker-hub-releases) or images from
@@ -21,7 +28,8 @@ The NodeAgent and CNI run as root. Keep the host directory
 The agent binds `misokube.sock` there with mode `0600`. It refuses to
 replace a live socket, symlink or regular file. Treat repeated CNI DEL
 errors as incomplete cleanup and investigate the agent before draining
-or removing the node.
+or removing the node. If DEL never arrived, follow the
+[node-local recovery procedure](#recover-a-missing-cni-del).
 
 Require effective Baseline or Restricted Pod Security Admission enforcement
 for tenant workloads on the host. Before upgrading, [review existing
@@ -32,12 +40,50 @@ VXLAN to the trusted worker underlay.
 [Security conditions to verify](threat-model.md#conditions-for-applying-the-claim) ·
 [Deployment gates and operator checks](threat-model.md#deployment-gates)
 
-Create the platform namespace and provision TLS and authentication material.
-Use the platform trust check on the target cluster when migrating an existing
+### Select the build and host settings
+
+Use a trusted checkout or source archive matching the build. Export the
+three network settings below and choose one image source.
+
+- **Official release.** [Verify the public bundle](#install-a-published-build)
+  and export both `MISOKUBE_IMAGES_FILE` and `MISOKUBE_RELEASE_SHA256`.
+  Leave the four individual image variables unset. The direct installer
+  and Helm select the package from the bundle automatically.
+- **Your build.** Export the four distinct digest references below or set
+  `MISOKUBE_IMAGES_FILE` to the `images.json` from your
+  [private publisher](../hack/proxmox/README.md#publish-four-images-to-private-docker-hub).
+  Clear any previous public release pin and chart override. You control
+  the provenance of these inputs. By default the direct installer reads
+  local manifests and the Helm targets package the checkout.
+
+| Variable | Value |
+| --- | --- |
+| `MISOKUBE_DAEMON_IMAGE` | Registry image reference with `@sha256:` digest |
+| `MISOKUBE_ORCHESTRATOR_IMAGE` | Registry image reference with `@sha256:` digest |
+| `MISOKUBE_CNI_IMAGE` | Registry image reference with `@sha256:` digest |
+| `MISOKUBE_TENANT_API_IMAGE` | Registry image reference with `@sha256:` digest |
+| `MISOKUBE_POD_CIDR` | Host cluster's IPv4 Pod CIDR |
+| `VCLUSTER_HOST_API_IP` | Host API's IPv4 address reachable from the syncer on TCP 6443 |
+| `VCLUSTER_EXTERNAL_HOST` | DNS name or IPv4 address clients use for virtual API NodePorts |
+| `MISOKUBE_IMAGE_PULL_SECRET` | Optional name of an existing registry Secret in `misokube-system` |
+| `MISOKUBE_IMAGES_FILE` | Path to the public bundle's `images.json` or your private digest file |
+| `MISOKUBE_RELEASE_SHA256` | Required for a public bundle. Copy the hash of `SHA256SUMS` from the protected publish job summary. |
+| `MISOKUBE_HELM_CHART` | Optional local `.tgz` for direct, bootstrap and Helm targets. For public installs it must match the verified package byte for byte. |
+
+For private images, both installers attach the named pull Secret to
+the DaemonSet and both Deployments. This also covers the CNI init container.
+Use a registry account with pull access only. The variable holds a Secret
+name and should never contain a token. Leave it unset for public pulls.
+
+### Prepare a new installation
+
+Prepare the platform Namespace and provision TLS and authentication material.
+Run these commands in order and stop if any fails. Use the platform trust check on the target cluster when migrating an existing
 webhook installation. [Webhook trust and recovery](webhook-credential-exposure.md)
 
 ```bash
-kubectl --context my-host apply -f config/production/namespace.yaml
+make preflight-production PRODUCTION_CONTEXT=my-host
+make bootstrap-production PRODUCTION_CONTEXT=my-host
 kubectl --context my-host -n misokube-system create secret generic misokube-webhook-tls \
   --from-file=ca.crt=/secure/webhook/ca.crt \
   --from-file=tls.crt=/secure/webhook/tls.crt \
@@ -54,28 +100,14 @@ issuer's public certificate in `ca.crt`.
 Generate the Tenant API bearer token without a trailing newline since the
 Secret supplies the exact token bytes.
 
-Export the following values for the direct installer or the
-[Helm targets](#install-with-helm). If you have the [release bundle](#public-docker-hub-releases),
-export `MISOKUBE_IMAGES_FILE=/path/to/images.json` in place of the first
-four variables. A conflicting image variable stops the installer. Always
-set the three network variables for your cluster.
+Bootstrap applies the Namespace and Tenant CRD, waits for the CRD to
+become established, then applies the default Tenant. These objects remain
+outside Helm ownership. When a package is selected, all three manifests
+come from it. The installer checks the packaged files, installer scripts
+and checkout bootstrap manifests before applying any of them. A failed
+cluster write can still leave a partial installation.
 
-| Variable | Value |
-| --- | --- |
-| `MISOKUBE_DAEMON_IMAGE` | Registry image reference with `@sha256:` digest |
-| `MISOKUBE_ORCHESTRATOR_IMAGE` | Registry image reference with `@sha256:` digest |
-| `MISOKUBE_CNI_IMAGE` | Registry image reference with `@sha256:` digest |
-| `MISOKUBE_TENANT_API_IMAGE` | Registry image reference with `@sha256:` digest |
-| `MISOKUBE_POD_CIDR` | Host cluster's IPv4 Pod CIDR |
-| `VCLUSTER_HOST_API_IP` | Host API's IPv4 address reachable from the syncer on TCP 6443 |
-| `VCLUSTER_EXTERNAL_HOST` | DNS name or IPv4 address clients use for virtual API NodePorts |
-| `MISOKUBE_IMAGE_PULL_SECRET` | Optional name of an existing registry Secret in `misokube-system` |
-| `MISOKUBE_HELM_CHART` | Optional local path to a verified `.tgz` for the Helm targets. Omit to package the checkout. |
-
-For private images, both installers attach the named pull Secret to
-the DaemonSet and both Deployments. This also covers the CNI init container.
-Use a registry account with pull access only. The variable holds a Secret
-name and should never contain a token. Leave it unset for public pulls.
+### Install directly
 
 Run the renderer before applying to review the pinned workload images, admission
 policies, RBAC and endpoints. The installer uses only the explicit context.
@@ -86,7 +118,6 @@ installer or Helm to deploy all four components together.
 
 ```bash
 make render-production > misokube.yaml
-make preflight-production PRODUCTION_CONTEXT=my-host
 make install-production PRODUCTION_CONTEXT=my-host
 make verify-production PRODUCTION_CONTEXT=my-host
 ```
@@ -131,15 +162,13 @@ provisioning and check each Namespace against its intended owner.
 
 ## Install with Helm
 
-Start with the [host prerequisites and three platform Secrets](#misokube-installation)
-above. Use a matching checkout and [verified release bundle](#install-a-published-build).
-Replace the example paths, addresses and context. If you built your own images,
-export the four digest variables above and omit the first two exports.
-The targets need Bash, Make, Python 3, kubectl and Helm. CI uses Helm 4.3.1.
+Complete [host preparation](#prepare-a-new-installation) above, including the
+three required Secrets. Keep the [image inputs](#select-the-build-and-host-settings)
+exported for rendering, installation and verification. Replace the example
+addresses and context. The targets need Bash, Make, Python 3, kubectl and
+Helm. CI uses Helm 4.3.1.
 
 ```bash
-export MISOKUBE_IMAGES_FILE=/secure/release/images.json
-export MISOKUBE_HELM_CHART=/secure/release/misokube-0.1.0.tgz
 export MISOKUBE_POD_CIDR=10.244.0.0/16
 export VCLUSTER_HOST_API_IP=10.80.1.10
 export VCLUSTER_EXTERNAL_HOST=vclusters.example.org
@@ -150,11 +179,12 @@ make install-helm PRODUCTION_CONTEXT=my-host
 make verify-production PRODUCTION_CONTEXT=my-host
 ```
 
-`render-helm` works offline. `install-helm` validates the chart and inputs,
-checks the host API and required Secret names, bootstraps the Namespace,
-Tenant CRD and default Tenant, and waits for the Helm rollout. Use this same
-path for upgrades. A failed readiness check needs operator investigation
-before admitting tenants. The release owns cluster-wide resources. Use one
+`render-helm` works offline and includes the CRD. The Namespace and default
+Tenant are separate bootstrap resources. `install-helm` renders and validates
+the selected chart and values, checks the host API and required Secret
+names, repeats bootstrap from the same package and waits for the Helm
+rollout. Use this same path for upgrades. Investigate any failed readiness
+check before admitting tenants. The release owns cluster-wide resources. Use one
 installation per host in `misokube-system` and plan a separate migration for
 resources already managed by the direct installer.
 
@@ -171,18 +201,44 @@ For a source build, `make package-helm` assembles the shared RBAC, workloads,
 admission policies and CRD into a self-contained package. The source chart
 directory requires this build step.
 
+For a local build, retain the same four image pins in the environment for
+verification. Use one package for both commands. Adjust the package filename
+to the version produced by `make package-helm`.
+
 ```bash
-MISOKUBE_POD_CIDR=10.244.0.0/16 make preflight-production PRODUCTION_CONTEXT=my-host
-make bootstrap-production PRODUCTION_CONTEXT=my-host
 make package-helm
-helm --kube-context my-host upgrade --install misokube bin/helm/misokube-0.1.0.tgz \
-  --namespace misokube-system --skip-crds --wait --timeout 5m -f config/local/values.yaml
+export MISOKUBE_HELM_CHART="$PWD/bin/helm/misokube-0.1.0.tgz"
+make preflight-production PRODUCTION_CONTEXT=my-host
+make bootstrap-production PRODUCTION_CONTEXT=my-host
+helm --kube-context my-host upgrade --install misokube "$MISOKUBE_HELM_CHART" \
+  --namespace misokube-system --skip-crds --wait --timeout 5m -f config/local/values.yaml \
+  --set-string bootstrap=external
 make verify-production PRODUCTION_CONTEXT=my-host
 ```
 
-Repeat the bootstrap step for CRD upgrades. [Helm CRD lifecycle](https://helm.sh/docs/chart_best_practices/custom_resource_definitions/)
+Repeat bootstrap for [CRD upgrades](https://helm.sh/docs/chart_best_practices/custom_resource_definitions/).
+Native Helm reads the paths and values you supply directly. It bypasses the
+installer's bundle validation during `helm upgrade`. Prefer `make install-helm`
+for public releases.
 
 ### Verify the installation
+
+Run `make verify-production PRODUCTION_CONTEXT=my-host` with the original
+image inputs exported. After rollout and before creating temporary probes,
+the verifier compares the four pins with the DaemonSet and Deployment
+templates. It follows controller and ReplicaSet UIDs to the Pods, checks
+replica counts and distinct agent nodes, and requires ready running
+containers and successful CNI init containers. Each runtime `imageID`
+must report the pinned digest.
+
+With no image, chart or release inputs, the verifier only checks consistency
+against the live controller pins. That mode cannot detect a coordinated
+change to controllers and Pods. A runtime that reports only a config ID,
+or a different platform digest for an image index, cannot establish the
+expected digest and fails the check. Inspect the runtime and selected
+Linux amd64 manifest before proceeding. This is a point-in-time check of
+Kubernetes status. It relies on trusted nodes and does not attest the
+installed host binary or loaded eBPF programs.
 
 The readiness check schedules an ephemeral tenant's Pods on two workers. It
 checks that host admission denies a wildcard toleration in the tenant
@@ -191,7 +247,10 @@ tests direct Pod traffic, a ClusterIP and DNS. It then deletes the test
 resources. Set `MISOKUBE_PROBE_IMAGE` if workers
 need a mirrored BusyBox image. For uninterrupted admission rollouts, keep
 three eligible nodes available for two host-networked replicas and one surge
-replica. One elected replica writes Tenant placement and webhook registration.
+replica. Preflight warns when it cannot identify three eligible hostnames
+and a spare TCP port 8443 during an upgrade. It cannot predict resource
+pressure, host processes or other scheduler constraints. One elected replica
+writes Tenant placement and webhook registration.
 Verify that `misokube-pod-admission` contains one fail-closed
 `pods.misokube.com` webhook covering Pod CREATE and UPDATE across all
 Namespaces. [Admission checks](webhook-credential-exposure.md#check-an-installation)
@@ -242,24 +301,122 @@ after binding may leave the Pod waiting for its sandbox. Check the host Pod
 events as well as scheduling. See
 [worker recovery](vcluster-service-specification.md#worker-eligibility-and-attachment).
 
+## Recover a missing CNI DEL
+
+The shipped `/etc/cni/net.d/10-tenantcni.conf` uses CNI 0.4.0. Its runtime
+dispatcher cannot invoke GC. If a sandbox disappears without a successful
+DEL, the agent keeps the IP reserved across restarts, even when the veth is
+gone. Leave `/var/lib/cni/tenantcni/ipam` intact.
+
+On the **affected worker**, verify that the host CNI binary and running
+NodeAgent both come from the release with recovery support. In a host shell
+with `CNI_COMMAND` unset, inspect the reservations through the agent socket.
+
+```bash
+sudo /opt/cni/bin/tenantcni --list-orphans
+```
+
+The JSON `owners` array shows allocations whose Pod UID is missing from a
+fresh local Pod list. `ageSeconds` measures time since allocation and is
+`null` for older records without a timestamp. Age alone never permits reuse.
+If the report contains a `warning`, it shows **all active reservations**.
+Stop and restore Node registration or Kubernetes API access before retrying.
+
+To recover one confirmed lost DEL, the worker needs a trusted `crictl` at
+`/usr/local/bin/crictl` or `/usr/bin/crictl` and operator access to the local
+containerd endpoint `unix:///run/containerd/containerd.sock`. Keep that socket
+out of the DaemonSet. Copy the full `containerID`, `ifname`, `podUID` and `ip`
+from one report entry into the prompt, separated by spaces.
+
+```bash
+read -r -p 'containerID ifname podUID ip > ' containerID ifname podUID ip &&
+  sudo /opt/cni/bin/tenantcni --recover-orphan "$containerID" "$ifname" "$podUID" "$ip" &&
+  sudo /opt/cni/bin/tenantcni --list-orphans
+```
+
+The command rereads the owner and queries all local sandboxes, including
+non-ready ones. The inventory must match at least one local Pod UID and
+contain neither the target sandbox ID nor the target Pod UID. The agent
+rechecks the allocation and verifies that the UID and IP are absent from
+a fresh list of Pods on that node, including terminating Pods. If evidence
+is unavailable or ambiguous, leave the IP quarantined. Check for missing
+or conflicting direct `/32` routes on managed host veths (group `0x4d4b`)
+before retrying a link discovery failure. If ADD or DEL was in progress,
+rerun the procedure with fresh evidence after the operation finishes.
+
+On success the entry disappears from the report. The agent removes any
+verified surviving veth, clears datapath and conntrack state, then records
+retirement on disk. A failure at any step keeps the address reserved.
+Reuse requires an authoritative Pod read started **after** retirement that
+finds the old UID absent or terminating, followed by at least 52 seconds
+and another successful check. An agent restart repeats the read and wait.
+
+### Runtime GC with CNI 1.1.0
+
+Keep the shipped configuration during upgrades. The installer refuses a
+differing existing file. Rehearse any version change separately on a fresh
+or drained worker with matching installer configuration, CNI binary, daemon
+and a runtime that issues GC. Verify ADD, CHECK, DEL and GC before rollout.
+The `tenantcni` plugin requires an explicit `cni.dev/valid-attachments` array
+of `containerID` and `ifname` pairs. A missing or null list, duplicate entries,
+or an omission conflicting with a local Pod UID or IP blocks the sweep.
+Use a trusted runtime with a complete inventory. The pinned libcni can
+issue DEL for omitted cached attachments before calling plugin GC.
+Never synthesize an empty array to force cleanup. GC can retire reservations
+for missing links under the same reuse delay. A surviving veth requires the
+operator procedure above. After any GC error, inspect the report again
+because other eligible entries may already have retired.
+
 ## Upgrade and recover
 
-Save the current chart, pinned image references, and a storage-level backup of
-each vCluster control-plane PVC before upgrading. Keep the Kubernetes API and
+Save the current installer, package, image pins and a storage-level backup
+of each vCluster control-plane PVC before upgrading. For public releases
+retain the complete bundle and its independent pin. Keep the Kubernetes API and
 administrative node access available independently of Pod networking. After a
-failed Helm upgrade, roll back to the last verified revision and rerun
-`verify-production`. Confirm that every node runs the selected daemon image
-before reopening tenant access. Rollback to an image predating direct leases
+failed Helm upgrade, roll back to the last verified revision, check the
+separately managed bootstrap resources for compatibility and rerun
+`verify-production` with the restored revision's image inputs. Confirm that
+every node runs the selected daemon image before reopening tenant access. Rollback to an image predating direct leases
 restores that image's behavior on any worker where its TC programs load.
 
 Keep an existing [Pod webhook](../internal/webhook/registration.go) replica
 available while repairing connectivity, serving certificates or trust.
-Losing all endpoints can block Pod creation and updates cluster-wide,
-including replacement orchestrator Pods. If no replica can recover, restrict
-workload writes and use the host's administrative recovery procedure.
+The [disruption budget](https://kubernetes.io/docs/concepts/workloads/pods/disruptions/)
+requires one healthy replica for voluntary evictions. Direct deletion,
+scaling down and node failure can still remove both.
+
+With zero endpoints, ordinary Pod CREATE and UPDATE requests fail closed.
+To [avoid a circular dependency](https://kubernetes.io/docs/concepts/cluster-administration/admission-webhooks-good-practices/#avoid-self-mutations),
+the production registration skips the unavailable webhook only for a
+trusted ReplicaSet controller creating a matching orchestrator Pod in
+`misokube-system`. It checks the controller identity, owner reference,
+template hash, generated name, service account, host network, container
+and absence of tenant metadata. A copied Pod or a label alone cannot
+select this exception. A custom controller username or injected sidecar
+can prevent recovery. Validate your actual configuration in a lab.
+
+Reserve this Namespace for the platform. The [native policy](../config/admission/platform.yaml)
+requires [authorization](https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/)
+to update `misokube-platform-workloads` for covered workload writes,
+except for the specified Kubernetes controllers. It also checks the
+Namespace and forbids tenant identity on platform Pods. Restrict deletion,
+exec, credentials and impersonation separately through RBAC. Before
+depending on recovery, verify the policy, Deny binding, webhook match
+condition, and two ready replicas. Older registrations can still block
+their own replacements. If replicas cannot recover, restrict workload
+writes and use the host's administrative recovery procedure.
 Before reopening access, check both replicas and the
 [registration and CA](webhook-credential-exposure.md#replace-affected-trust).
 Verify allowed and denied Pod requests and review any writes during the outage.
+
+Use the following test only in a dedicated three-worker kind lab with the
+metrics API. It evicts a replica, stops both replicas, tests denied and
+allowed requests and replaces the webhook CA and key. It leaves the lab
+using the new serving Secret. Destroy the lab afterwards.
+
+```bash
+bash hack/e2e/kind-webhook-recovery.sh --disposable misokube-lab
+```
 
 When introducing worker readiness, roll out the RBAC, NodeAgents, leader
 and webhook together. Check the Lease and both labels on every participating
@@ -298,11 +455,58 @@ CIDR, a ready CNI and its own policy heartbeat. Check tenant assignments and the
 before resuming work. A node-local storage class requires a backup or restore
 plan for permanently lost vCluster volumes.
 
+### Check direct and Service port reuse
+
+A client can use the same local port to contact a Pod and a ClusterIP
+backed by that Pod. The reply tuples must remain distinct after DNAT.
+On affected kernels, contacting the Service first can cause the kernel to
+drop the direct UDP datagram. This is a delivery failure even if both
+destinations normally work in isolation.
+
+Check for [Linux NAT fix 50d9ce9679dd](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=50d9ce9679dd50df2dc51ada717fa875bc248fad)
+or an equivalent vendor fix on affected kernels. Verify the behavior
+with [case D5](vcluster-service-specification.md) in a disposable kind
+lab on the target kernel. A version number alone cannot confirm a backport.
+If the Service-first UDP probe fails, check the conntrack entries and
+receiver evidence, upgrade the affected worker kernel and retest.
+Keep connection tracking and the Service guard enabled.
+
+### Check forwarding marks on each worker
+
 Direct Pod TCP and UDP traverse host connection tracking after TC validates
 the tenant pair. Size the host's conntrack table for direct connections as
 well as Service and egress connections. Allow forwarding on the managed Pod
-and VXLAN interfaces. Reserve packet-mark bit 29 for the TC handoff and
-conntrack-mark bits 16–30 for Service flow steering and generation checks.
+and VXLAN interfaces. Before upgrading, check host firewall and policy
+routing rules for conflicts with the following reservations.
+
+| Mark | Reserved bits | Purpose |
+| --- | --- | --- |
+| Packet | 28 (`0x10000000`) | Local VXLAN ingress TC check before nftables prerouting |
+| Packet | 29 (`0x20000000`) | TC authorization for direct Pod forwarding |
+| Conntrack | 16–30 | Service flow steering and generation checks |
+
+Keep the TC program and nftables rules from the same daemon build on each
+worker. The receiving worker sets bit 28 locally. Its `vxlan_ingress` chain
+drops unmarked IPv4 tunnel traffic before conntrack and clears the bit on
+accepted packets. An older local TC program paired with the new rules can
+interrupt even established connections. Rolling back both components to an
+older build removes this protection. After rollout, inspect the
+`misokube_node_ingress` filter and the drop and clear rules on each worker.
+
+```bash
+sudo tc filter show dev misokube-vxlan0 ingress
+sudo nft list chain ip misokube_service vxlan_ingress
+```
+
+Ordinary tunnel or TC loss triggers automatic repair. If the agent reports
+a missing or changed `tc_vxlan_ifindex` map, investigate the bpffs mount
+and pin lifecycle first. A new map with the same name cannot update existing
+Pod programs that reference the original map. Restore the original pin or
+restart the affected agent to reload those programs, then verify policy
+readiness and cross-worker traffic before resuming placement.
+
+Verify [worker readiness](#inspect-worker-policy-readiness) and cross-node
+Pod and Service connectivity before resuming tenant traffic.
 
 ## Uninstall
 
@@ -343,10 +547,15 @@ The [tool installer](../.github/actions/cluster-tools/action.yml) pins client
 versions used by CI. The [release workflow](../.github/workflows/release-rehearsal.yml) uses a disposable
 [three-worker kind cluster](../config/cluster/kind_cluster_release.yaml).
 Check `sysctl fs.inotify.max_user_instances` on the Docker host. CI raises
-its disposable runner's limit to at least 1024. A shared WSL limit of 128 caused containerd
-to fail creating its CNI configuration watcher on a repeated worker restart.
-Check the containerd and kubelet journals for fsnotify errors if a worker
-fails to restart. The MisoKube probe depends on a working container runtime.
+its disposable runner's limit to at least 1024. In a shared WSL lab with
+a limit of 128, containerd failed to create inotify watchers and kube-proxy
+reported `too many open files` during a worker restart. Kubernetes can
+report a Ready Node while its API Service is still unreachable from the
+worker. Check kube-proxy logs and the containerd and kubelet journals for
+watcher failures. Restore runtime and API Service connectivity before
+diagnosing the agent's startup timeout. A run requiring operator repair
+does not demonstrate automatic recovery. Repeat the test with sufficient
+headroom on a disposable host.
 
 ```bash
 mkdir -p artifacts
@@ -360,6 +569,37 @@ test evidence. The full rehearsal runs the
 full vCluster acceptance suite, the three-tenant traffic matrix, held-reply
 and VIP reuse checks, both worker membership scenarios and a PVC restore.
 [Release evidence](service-review-findings.md)
+
+### Rehearse a populated orchestrator upgrade
+
+Run this separately from the clean-install suite. Use an isolated cluster
+matching the release lab, the packaged chart, Helm, PyYAML, metrics, and
+a disposable vCluster provisioned on that host. Preload BusyBox 1.37.0 on
+the workers. Start from the current chart with the previously tested
+orchestrator digest. Supply a different candidate digest from the same
+lab registry. Both images must support the installed platform policies
+and data formats. Destroy the cluster afterwards.
+
+```bash
+python3 hack/e2e/kind-orchestrator-rollout.py --disposable misokube-lab \
+  --tenant phase-a --tenant-config "$TENANT_KUBECONFIG" \
+  --chart "$MISOKUBE_HELM_CHART" --candidate "$MISOKUBE_ORCHESTRATOR_IMAGE"
+```
+
+The [driver](../hack/e2e/kind-orchestrator-rollout.py) compares the Helm
+manifests and refuses changes beyond the orchestrator image before
+creating test data. It retains the CRD and bootstrap resources, upgrades,
+rolls back to the starting revision and reapplies the candidate. Each leg
+requires simultaneous ready old and new replicas and checks pinned runtime
+image IDs after drain. It repeatedly reads a tenant API marker with the
+original kubeconfig, compares PVC identity and volume binding, and probes
+Pod and ClusterIP traffic on a separate native tenant. It checks the
+[durable allocations and VIP generation](../hack/e2e/rollout_state.py)
+against live state, including a newly retired address inside its minimum
+retention window. These are sampled checks. Other component downgrades,
+CRD transitions and vCluster storage migrations require separate tests.
+
+### Worker and network checks
 
 For the extra kind worker, the test mounts the running kernel's configuration
 read-only when it exists in `/boot`. If kubeadm's only reported preflight
@@ -399,11 +639,15 @@ The default is the smoke suite. Pull requests changing the release driver,
 worker lifecycle, restore script or release workflow run the full suite.
 Manual rehearsals always run the full suite.
 
-The unit suite excludes tests named `TestIntegration*`. CI runs the five
+The unit suite excludes tests named `TestIntegration*`. CI runs the ten
 kernel integration tests separately with `bash hack/e2e/test-ebpf.sh` and
 fails on a skipped case.
-This tests local and remote Pod lifecycle, restart recovery and TC program
-map sharing. Run trusted code on a disposable Linux amd64 Docker host.
+These cover local and remote Pod lifecycle, restart recovery, replacement
+at full endpoint capacity, TC attachments, shared map identity and redirect
+pin loss. The peer test also reconciles a frozen, full identity map to
+detect redundant writes. For optional benchmarks, see
+[performance checks](performance.md). Run trusted code on a disposable
+Linux amd64 Docker host.
 The test container has its own network namespace and BPF filesystem and
 receives the `NET_ADMIN`, `BPF` and `PERFMON` capabilities.
 The test script compiles with `misokube_test_bpffs` to mount the private
@@ -411,7 +655,8 @@ filesystem at `/run/test-bpffs` on runners that restrict writes under `/sys`.
 Regular builds and the live kind test use the node path `/sys/fs/bpf`.
 
 The smoke suite pushes the loaded images to a loopback registry and exercises
-`make install-helm` on a fresh three-worker cluster. It checks admission,
+the automatic chart with `helm install` and `helm test` on a fresh three-worker
+cluster. It checks admission,
 provisions two vClusters through the Tenant API and runs S1, S2, S3, S5,
 S6 and D1. These cover local and remote ClusterIPs, direct Pod traffic and
 tenant DNS. Cross-tenant TCP and UDP probes check both the client response
@@ -432,6 +677,21 @@ bash hack/install/test-chart.sh artifacts/checked-chart
 bash hack/e2e/kind-release.sh --smoke artifacts/ci-smoke
 ```
 
+For an additional disruptive test, start with a dedicated, already installed
+three-worker kind cluster named `misokube-...`. Run the following separately
+from the smoke suite. Substitute the kind cluster name for `misokube-lab`.
+The script loads a fresh kubeconfig from kind. It creates a temporary Tenant
+and workloads, exercises GC against the worker's sandbox inventory, removes
+one peer route and verifies its repair with the original TC program. It
+then removes the second worker's TC filter and VXLAN interface separately, restarts
+its NodeAgent and tests Tenant teardown and recreation. It checks STATUS and
+DEL during repair, routing epochs, Lease renewal and cross-worker Pod and
+Service responses. Discard the lab after testing.
+
+```bash
+bash hack/e2e/kind-hardening.sh --disposable misokube-lab
+```
+
 The CI run provides `misokube-helm-<sha>` with the chart, source revision
 and checksums, and `misokube-smoke-<sha>` with traffic results when available.
 Use trusted runs and check `source-commit` and `sha256sum --check SHA256SUMS`
@@ -450,21 +710,47 @@ API image includes the pinned vCluster chart.
 
 ### Install a published build
 
-1. Sign in to GitHub and open the [release runs](https://github.com/jovik31/misokube/actions/workflows/release-rehearsal.yml).
-   Find a successful run on `main` for the revision you intend to deploy.
-   Download `misokube-public-<git-sha>-<attempt>` from its artifacts.
-   The `misokube-rehearsal` artifact contains test results and loopback
-   registry references. If the run has no public bundle, choose a published
-   revision or [build images in your own private repository](../hack/proxmox/README.md#publish-four-images-to-private-docker-hub).
-2. Extract the bundle into a fresh directory. Confirm that `source-commit`
-   matches the commit shown on the project's release run, then run
-   `sha256sum --check SHA256SUMS` there. Stop if any check fails.
-   The checksums detect file changes. They do not authenticate the publisher.
-3. Use the matching checkout and set `MISOKUBE_IMAGES_FILE` for direct
-   installation or use the [Helm instructions](#install-with-helm) with the
-   included chart and `images-values.json`. Use `--public` for the
-   [VM lab](../hack/proxmox/README.md#install-and-run-the-complete-demo).
-   The platform still needs TLS and the Tenant API provisioning token.
+1. Open the project's [Release rehearsal runs](https://github.com/jovik31/misokube/actions/workflows/release-rehearsal.yml).
+   Choose a successful publication on `main` for the intended revision.
+   Copy `MISOKUBE_RELEASE_SHA256` from the **Publish new images and verify
+   the complete release** job summary for that attempt. It is the SHA-256
+   of `SHA256SUMS`, expressed as 64 lowercase hex characters.
+2. Download `misokube-public-<git-sha>-<attempt>` from the same attempt and
+   extract it into a fresh directory. Keep `source-commit`, `images.json`,
+   `images-values.json`, `SHA256SUMS` and the chart together. A rehearsal
+   alone produces no new public bundle. An image-only request also skips
+   publication when all four images already exist. A versioned chart
+   release can reuse all four images.
+3. Set both variables below, replacing the example pin with the value
+   copied from GitHub. Compare the printed commit with the trusted run
+   revision. Stop on any mismatch.
+
+```bash
+export MISOKUBE_RELEASE_SHA256='<paste the 64 hex characters from the publish job>'
+export MISOKUBE_IMAGES_FILE=/secure/release/images.json
+(
+  cd /secure/release &&
+  printf '%s  SHA256SUMS\n' "$MISOKUBE_RELEASE_SHA256" | sha256sum --check - &&
+  sha256sum --check SHA256SUMS &&
+  cat source-commit
+)
+```
+
+The trust anchor is the protected job summary. Computing the pin from
+the download itself would also accept a substituted bundle. This procedure
+relies on trusted GitHub access, release automation and installer source.
+It provides no signed build attestation.
+
+Use the matching checkout or source archive and keep both exports for
+[direct installation](#select-the-build-and-host-settings),
+[Helm](#install-with-helm) or the [VM lab](../hack/proxmox/README.md#install-and-run-the-complete-demo).
+The wrappers recheck the pin, file hashes, image references and revision
+against the packaged chart before writing resources. A Git checkout must
+match the recorded commit. With an archive the installer compares the
+packaged script hashes and bootstrap files without relying on Git history.
+If the package lacks this metadata, obtain a compatible bundle and installer.
+The direct installer reads the chart manifests without requiring Helm.
+All paths still need TLS and a Tenant API token.
 
 To check the four references from the bundle directory on a machine with Docker,
 run the following command. The cluster nodes must also have registry access.

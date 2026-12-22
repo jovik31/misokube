@@ -30,10 +30,28 @@ func main() {
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		IdleTimeout:       time.Minute,
-		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSConfig:         servingTLS(tlsDir),
+	}
+	if _, err := https.TLSConfig.GetCertificate(nil); err != nil {
+		log.Fatalf("load tenant API serving certificate: %v", err)
 	}
 	log.Printf("Starting tenant API HTTPS listener on %s", address)
-	if err := https.ListenAndServeTLS(filepath.Join(tlsDir, "tls.crt"), filepath.Join(tlsDir, "tls.key")); err != nil {
+	if err := https.ListenAndServeTLS("", ""); err != nil {
 		log.Fatal(err)
+	}
+}
+
+// Kubelet replaces projected Secret files on renewal. Read the current
+// pair at handshake time so the API does not require a rollout.
+func servingTLS(dir string) *tls.Config {
+	return &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			pair, err := tls.LoadX509KeyPair(filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"))
+			if err != nil {
+				return nil, err
+			}
+			return &pair, nil
+		},
 	}
 }

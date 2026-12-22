@@ -7,6 +7,7 @@ import (
 	"os"
 	"time"
 
+	"github/misokube/internal/bootstrap"
 	"github/misokube/internal/tenantcontroller"
 	"github/misokube/internal/webhook"
 	misokubeclient "github/misokube/pkg/generated/clientset/versioned"
@@ -38,6 +39,18 @@ func run(
 			"create kubernetes client: %w",
 			err,
 		)
+	}
+
+	if cfg.chartAction != "" {
+		images := map[string]string{
+			"daemon": os.Getenv("DAEMON_IMAGE"), "cni": os.Getenv("CNI_IMAGE"),
+			"orchestrator": os.Getenv("ORCHESTRATOR_IMAGE"), "tenant-api": os.Getenv("TENANT_API_IMAGE"),
+		}
+		if err := bootstrap.Run(ctx, kubeClient, cfg.chartAction, os.Getenv("CLUSTER_POD_CIDR"), images); err != nil {
+			return err
+		}
+		logger.Info("Helm platform checks passed", "action", cfg.chartAction)
+		return nil
 	}
 
 	misokubeClient, err := misokubeclient.NewForConfig(restConfig)
@@ -146,6 +159,9 @@ func run(
 				if err != nil {
 					err = fmt.Errorf("register Pod admission webhook: %w", err)
 				} else {
+					if cfg.managedTLS {
+						go bootstrap.RunRenewal(leaderCtx, kubeClient.CoreV1().Secrets(cfg.webhookNamespace))
+					}
 					go controller.RunPolicyHealth(leaderCtx, cfg.webhookNamespace)
 					err = controller.Run(leaderCtx)
 				}

@@ -4,9 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish only new images after all checks pass on main
+        description: Publish missing images and the requested chart after all checks pass on main
         type: boolean
         default: false
+      chart_version:
+        description: Optional new Helm version (X.Y.Z or X.Y.Z-rc.N). Leave empty for images only.
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -43,10 +47,12 @@ jobs:
     needs: compare
     if: >-
       inputs.publish && github.repository == 'jovik31/misokube' && github.ref == 'refs/heads/main'
-      && needs.compare.outputs.changed == 'true'
+      && (needs.compare.outputs.changed == 'true' || inputs.chart_version != '')
     environment: dockerhub-public
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      digest: ${{ steps.chart.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,18 +67,65 @@ jobs:
           path: ${{ runner.temp }}/images
       - name: Load the exact build used on kind
         run: bash hack/e2e/release-images.sh load "$RUNNER_TEMP/images" "$GITHUB_SHA"
+      - if: inputs.chart_version != ''
+        uses: ./.github/actions/cluster-tools
+      - name: Check chart version before publishing images
+        if: inputs.chart_version != ''
+        env:
+          CHART_VERSION: ${{ inputs.chart_version }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/chart-tools"
+          "$RUNNER_TEMP/chart-tools/bin/pip" install PyYAML==6.0.2
+          echo "$RUNNER_TEMP/chart-tools/bin" >> "$GITHUB_PATH"
+          cd hack/install
+          "$RUNNER_TEMP/chart-tools/bin/python" -B - <<'PY'
+          import os, publish_oci
+          if publish_oci.resolve(os.environ["CHART_VERSION"]) is not None:
+              raise SystemExit("Chart version already exists. Choose a new version.")
+          PY
       - name: Recheck IDs, push missing images and verify anonymous pulls
         env:
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: python3 -B hack/install/public_release.py publish
       - name: Bundle all four pinned references and the tested Helm chart
+        id: bundle
         run: |
           cd "$RUNNER_TEMP/release"
           cp "$RUNNER_TEMP/candidate/"{source-commit,misokube-*.tgz} .
           sha256sum source-commit images.json images-values.json ./*.tgz > SHA256SUMS
+          echo "pin=$(sha256sum SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          printf 'Release %s\n\n    MISOKUBE_RELEASE_SHA256=%s\n\n' "$GITHUB_SHA" "$(sha256sum SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
           cat images.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: misokube-public-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/release
           if-no-files-found: error
+      - name: Publish OCI chart and verify anonymous pull by digest
+        id: chart
+        if: inputs.chart_version != ''
+        env:
+          CHART_VERSION: ${{ inputs.chart_version }}
+          RELEASE_PIN: ${{ steps.bundle.outputs.pin }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: python3 -B hack/install/publish_oci.py
+
+  verify-chart:
+    name: Install public chart on a clean cluster
+    needs: publish
+    if: needs.publish.outputs.digest != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/cluster-tools
+      - name: Verify the public chart without publisher credentials
+        env:
+          DIGEST: ${{ needs.publish.outputs.digest }}
+        run: |
+          if (( $(sysctl -n fs.inotify.max_user_instances) < 1024 )); then
+            sudo sysctl -w fs.inotify.max_user_instances=1024
+          fi
+          bash hack/e2e/kind-public-chart.sh "$DIGEST"

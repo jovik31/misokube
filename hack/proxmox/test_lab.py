@@ -195,6 +195,27 @@ class LabWorkflow(unittest.TestCase):
             for image in dockerhub.release_images(release()).values():
                 self.assertIn(image, manifest)
 
+    def test_public_bundle_requires_pin_before_cluster_or_registry(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
+            os.environ.pop("MISOKUBE_RELEASE_SHA256", None)
+            images = Path(tmp) / "images.json"
+            images.write_text(json.dumps(dict(release(), source_commit="a" * 40)))
+            args = SimpleNamespace(images=images, context="host", pod_cidr="10.244.0.0/16", public=True,
+                                   api_ip="192.0.2.11", external_host="192.0.2.12")
+            original = lab.run
+
+            def render_only(*cmd, **kwargs):
+                self.assertEqual(cmd[2], "render")
+                return original(*cmd, **kwargs, stderr=subprocess.PIPE)
+
+            with patch.object(lab, "run", side_effect=render_only), patch.object(lab, "kubectl") as kube, \
+                    patch.object(dockerhub, "verify_pulls") as registry:
+                with self.assertRaises(subprocess.CalledProcessError) as failure:
+                    lab.install(args, Path(tmp) / "state")
+                self.assertIn("MISOKUBE_RELEASE_SHA256", failure.exception.stderr)
+                kube.assert_not_called()
+                registry.assert_not_called()
+
     def test_refuse_networked_cluster_before_registry_or_writes(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
             root = Path(tmp)

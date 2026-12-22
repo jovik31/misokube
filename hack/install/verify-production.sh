@@ -28,6 +28,20 @@ k -n "$platform" rollout status deployment/orchestrator --timeout=120s
 k -n "$platform" rollout status deployment/tenant-api --timeout=120s
 k -n kube-system rollout status deployment/coredns --timeout=120s
 
+# Deployment rollout completion can precede deletion of the previous Pods.
+# Wait only for draining replicas. Never filter them out of the verified list.
+deadline=$((SECONDS+90))
+while true; do
+    k -n "$platform" get daemonsets,deployments,replicasets,pods -o json > "$workspace/rollout"
+    draining=$(python3 -c 'import json,sys
+print(sum(1 for obj in json.load(sys.stdin)["items"] if obj["kind"] == "Pod"
+          and obj["metadata"].get("deletionTimestamp")
+          and obj["metadata"].get("labels",{}).get("app") in ("daemon","orchestrator","tenant-api")))' < "$workspace/rollout")
+    if (( draining == 0 || SECONDS >= deadline )); then break; fi
+    sleep 2
+done
+python3 -B "$(dirname -- "$0")/verify_images.py" < "$workspace/rollout"
+
 k create -f - <<EOF
 apiVersion: misokube.com/v1
 kind: Tenant
@@ -67,7 +81,7 @@ make_pod() {
     local name=$1 node=$2
     shift 2
     k -n "$probe" run "$name" --image="$image" --restart=Never --labels="app=$name" --command \
-        --overrides "$(printf '{"spec":{"automountServiceAccountToken":false,"nodeSelector":{"kubernetes.io/hostname":"%s"}}}' "$node")" -- "$@"
+        --overrides "$(printf '{"spec":{"automountServiceAccountToken":false,"terminationGracePeriodSeconds":1,"nodeSelector":{"kubernetes.io/hostname":"%s"}}}' "$node")" -- "$@"
 }
 for worker in "${workers[@]}"; do
     hostname=$(k get node "$worker" -o 'jsonpath={.metadata.labels.kubernetes\.io/hostname}')

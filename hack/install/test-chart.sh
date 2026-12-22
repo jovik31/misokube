@@ -13,8 +13,7 @@ output=$(cd -- "$1" && pwd)
 export MISOKUBE_POD_CIDR=10.244.0.0/16
 export VCLUSTER_HOST_API_IP=10.80.1.10
 export VCLUSTER_EXTERNAL_HOST=vclusters.example.invalid
-unset MISOKUBE_HELM_CHART MISOKUBE_IMAGES_FILE MISOKUBE_IMAGE_PULL_SECRET
-
+unset MISOKUBE_HELM_CHART MISOKUBE_IMAGES_FILE MISOKUBE_IMAGE_PULL_SECRET MISOKUBE_RELEASE_SHA256
 repo=docker.io/example/misokube
 export MISOKUBE_DAEMON_IMAGE MISOKUBE_ORCHESTRATOR_IMAGE MISOKUBE_CNI_IMAGE MISOKUBE_TENANT_API_IMAGE
 printf -v MISOKUBE_DAEMON_IMAGE '%s@sha256:%064d' "$repo" 1
@@ -22,6 +21,7 @@ printf -v MISOKUBE_ORCHESTRATOR_IMAGE '%s@sha256:%064d' "$repo" 2
 printf -v MISOKUBE_CNI_IMAGE '%s@sha256:%064d' "$repo" 3
 printf -v MISOKUBE_TENANT_API_IMAGE '%s@sha256:%064d' "$repo" 4
 cat > "$work/helm-values.yaml" <<EOF
+bootstrap: external
 images:
   daemon: "$MISOKUBE_DAEMON_IMAGE"
   orchestrator: "$MISOKUBE_ORCHESTRATOR_IMAGE"
@@ -53,12 +53,14 @@ reject() {
     fi
 }
 reject --namespace default
+reject --namespace misokube-system --set-string bootstrap=unknown
+reject --namespace misokube-system --set-string bootstrap=automatic,secrets.tenantAPIAuth=other
 for bad in images.daemon=example/daemon:latest network.hostAPIIPv4=127.0.0.1 \
     network.podCIDR=invalid imagePullSecret=invalid/name; do
     reject --namespace misokube-system --set-string "$bad"
 done
 
-# Test the zero-configuration packaging path and a public release manifest.
+# Test a local digest manifest and a fully pinned public release bundle.
 cat > "$work/images.json" <<EOF
 {"repository":"example/misokube","digests":{
     "daemon":"${MISOKUBE_DAEMON_IMAGE#*@}","orchestrator":"${MISOKUBE_ORCHESTRATOR_IMAGE#*@}",
@@ -69,3 +71,7 @@ MISOKUBE_IMAGES_FILE="$work/images.json" make render-helm > "$work/source.yaml"
 helm template misokube "$chart" --namespace misokube-system --include-crds \
     -f "$work/helm-values.yaml" > "$work/public.yaml"
 cmp "$work/source.yaml" "$work/public.yaml"
+
+python3 -B hack/install/check-release-bundle.py "$chart" "$work/images.json"
+python3 -B hack/install/test_publish_oci.py
+python3 -B hack/e2e/test_orchestrator_rollout.py

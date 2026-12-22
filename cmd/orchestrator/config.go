@@ -16,6 +16,8 @@ const (
 )
 
 type config struct {
+	chartAction      string
+	managedTLS       bool
 	kubeconfig       string
 	resyncPeriod     time.Duration
 	webhookNamespace string
@@ -24,6 +26,8 @@ type config struct {
 
 func parseConfig() config {
 	var cfg config
+	flag.StringVar(&cfg.chartAction, "chart-action", "", "run a Helm installation check and exit")
+	flag.BoolVar(&cfg.managedTLS, "managed-tls", false, "renew chart-managed serving certificates as leader")
 
 	webhookNamespace := os.Getenv("POD_NAMESPACE")
 	if webhookNamespace == "" {
