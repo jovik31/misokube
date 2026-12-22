@@ -24,9 +24,6 @@ LABEL_SERVICE = "kubernetes.io/service-name"
 LABEL_MANAGER = "endpointslice.kubernetes.io/managed-by"
 BASE_CASES = tuple(f"S{number}" for number in range(1, 13)) + ("D1", "D2", "D3", "D4", "D5")
 LIFECYCLE_CASES = ("L1", "L2", "L3", "L4")
-# Existing clusters only run probes against our fixtures and the tenant APIs.
-# Keep this an explicit allowlist, independent of new kind rehearsal cases.
-EXISTING_CASES = frozenset(("S1", "S2", "S3", "S5", "S6", "S11", "D1", "D4"))
 PROBE_IMAGE = "python:3.12-alpine"
 STREAM_ECHO = """
 import socketserver
@@ -182,23 +179,6 @@ try:
 except TimeoutError:
     print("connect timed out")
 """
-TIMING = """
-import json, socket, statistics, sys, time
-direct, vip = sys.argv[1:]
-samples = {"direct": [], "clusterIP": []}
-targets = (("direct", direct, 18080), ("clusterIP", vip, 8080))
-for i in range(25):
-    for mode, address, port in targets if i % 2 == 0 else reversed(targets):
-        begin = time.perf_counter_ns()
-        with socket.create_connection((address, port), timeout=2) as sock:
-            sock.sendall(b"lab-timing")
-            if sock.recv(256) != b"lab-timing":
-                raise RuntimeError(f"unexpected {mode} reply")
-        if i >= 5:
-            samples[mode].append((time.perf_counter_ns() - begin)/1e6)
-print(json.dumps({mode: {"n": len(values), "median_ms": statistics.median(values)}
-                  for mode, values in samples.items()}))
-"""
 
 spec = importlib.util.spec_from_file_location(
     "service_policy_fixture", Path(__file__).with_name("service-policy.py"))
@@ -294,26 +274,10 @@ def apply(cluster, items):
     return kube(cluster, "apply", "-f", "-", data={"kind": "List", "apiVersion": "v1", "items": items})
 
 
-def create_fixtures(*, existing_cluster=False, image=PROBE_IMAGE):
-    selectors = WORKERS
-    if existing_cluster:
-        # A VM's hostname label need not match its Node name. Verify actual
-        # placement independently using Node names in check_ready_layout.
-        selectors = [kube("host", "get", "node", node, "-o",
-                          r"jsonpath={.metadata.labels.kubernetes\.io/hostname}") for node in WORKERS]
-        if not all(selectors) or len(set(selectors)) != len(WORKERS):
-            raise RuntimeError("Need distinct hostname labels on the test workers")
+def create_fixtures():
     for color in COLORS:
-        pods = [pod("client", selectors[0]), pod("local", selectors[0], echo=True),
-                pod("remote", selectors[1], echo=True)]
-        for item in pods:
-            container = item["spec"]["containers"][0]
-            container["image"] = image
-            if existing_cluster:
-                container["securityContext"] = {
-                    "runAsNonRoot": True, "runAsUser": 10001, "allowPrivilegeEscalation": False,
-                    "capabilities": {"drop": ["ALL"]}, "seccompProfile": {"type": "RuntimeDefault"},
-                }
+        pods = [pod("client", WORKERS[0]), pod("local", WORKERS[0], echo=True),
+                pod("remote", WORKERS[1], echo=True)]
         kube(color, "create", "namespace", NS)
         CREATED_NAMESPACES.append(color)
         kube(color, "-n", NS, "create", "serviceaccount", "probe")
@@ -1331,14 +1295,10 @@ def collect_packets(remote_capture):
 
 
 def collect_evidence(capture_packets):
-    state = snapshot()
-    blue = state["blue"]
+    snapshot()
     for node in WORKERS:
         (ROOT / f"{node}-guard.txt").write_text(list_guard(node) + "\n")
         (ROOT / f"{node}-nodeagent.log").write_text(daemon_kube(node, "logs", "--tail=500") + "\n")
-    for backend in ("local", "remote"):
-        timing = exec_probe("blue", TIMING, blue["pods"][backend]["spec"]["podIP"], vip("blue", backend))
-        (ROOT / f"{backend}-tcp-timing.json").write_text(timing + "\n")
     if capture_packets:
         for node in WORKERS:
             dump = command(("bash", Path(__file__).resolve().parents[1] / "dump_tc_podids.sh",
@@ -1352,7 +1312,7 @@ def collect_evidence(capture_packets):
                 command(("docker", "exec", node, "rm", "-f", remote_capture))
 
 
-def registered_workers(tenants=COLORS, worker_count=2, *, existing_cluster=False):
+def registered_workers(tenants=COLORS, worker_count=2):
     for color in tenants:
         namespace = json.loads(kube("host", "get", "namespace", host_ns(color), "-o", "json"))
         annotations = namespace["metadata"].get("annotations", {})
@@ -1384,8 +1344,6 @@ def registered_workers(tenants=COLORS, worker_count=2, *, existing_cluster=False
     if len(workers) < worker_count:
         raise RuntimeError(f"{worker_count} Ready workers with current policy must be registered for all test tenants")
     selected = workers[:worker_count]
-    if existing_cluster:
-        return selected
     for node in selected:
         cluster = command(("docker", "inspect", "-f", '{{ index .Config.Labels "io.x-k8s.kind.cluster" }}', node))
         if cluster != CONTEXT.removeprefix("kind-"):
@@ -1394,11 +1352,8 @@ def registered_workers(tenants=COLORS, worker_count=2, *, existing_cluster=False
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Run Service checks on kind or an existing MisoKube installation")
+    parser = argparse.ArgumentParser(description="Run Service checks on a disposable kind cluster")
     parser.add_argument("--context", required=True, help="explicit host context")
-    parser.add_argument("--existing-cluster", action="store_true",
-                        help="only run the non-disruptive two-tenant checks, without Docker or host mutations")
-    parser.add_argument("--probe-image", default=PROBE_IMAGE, help="Python 3.12 Alpine image or registry mirror")
     parser.add_argument("--host-kubeconfig", type=Path, help="defaults to the normal kubectl kubeconfig")
     parser.add_argument("--platform-namespace", default="default", help="namespace of the NodeAgent DaemonSet")
     for color in COLORS:
@@ -1410,14 +1365,9 @@ def main():
     parser.add_argument("--capture", action="store_true", help="capture fixture packets on both kind workers with tcpdump")
     parser.add_argument("--cases", nargs="+", choices=(*BASE_CASES, *LIFECYCLE_CASES))
     args = parser.parse_args()
-    if args.existing_cluster:
-        if not args.context.strip() or args.capture or args.lifecycle or args.cases:
-            parser.error("--existing-cluster requires a host context and uses fixed cases without lifecycle or capture")
-        cases = set(EXISTING_CASES)
-    elif not args.context.startswith("kind-"):
+    if not args.context.startswith("kind-"):
         parser.error("--context must name a disposable kind cluster")
-    else:
-        cases = set(args.cases or BASE_CASES)
+    cases = set(args.cases or BASE_CASES)
     if args.lifecycle and not args.cases:
         cases.update(LIFECYCLE_CASES)
     if cases.intersection(LIFECYCLE_CASES) and not args.lifecycle:
@@ -1446,11 +1396,11 @@ def main():
 
     ok = False
     try:
-        WORKERS = registered_workers(existing_cluster=args.existing_cluster)
+        WORKERS = registered_workers()
         print(f"Testing {NS} on {', '.join(WORKERS)}", flush=True)
-        create_fixtures(existing_cluster=args.existing_cluster, image=args.probe_image)
+        create_fixtures()
         ok = run_tests(cases)
-        if ok and not args.existing_cluster:
+        if ok:
             collect_evidence(args.capture)
     finally:
         for color in CREATED_NAMESPACES:

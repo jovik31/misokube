@@ -20,7 +20,7 @@ jobs:
         run: bash hack/e2e/test-ebpf.sh
 
   packaging:
-    name: Helm, installer parity and VM lab
+    name: Helm and installer parity
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -28,7 +28,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/cluster-tools
-      - run: python3 -B hack/proxmox/test_lab.py
       - name: Check packaging, invalid inputs and installer parity
         run: |
           python3 -m venv "$RUNNER_TEMP/chart-check"

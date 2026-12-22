@@ -7,11 +7,6 @@ The commands below are for operators with the project files. They use
 `bootstrap: external` and preserve operator ownership of credentials and
 the default Tenant. The automatic chart has a separate lifecycle.
 
-For an existing Kubernetes lab on VMs, the [Proxmox workflow](../hack/proxmox/README.md)
-automates platform installation, tenant provisioning and Service tests.
-It accepts a [public release](#public-docker-hub-releases) or images from
-your own private Docker Hub repository.
-
 The production manifest targets a fresh Linux amd64 host cluster or an upgrade
 of MisoKube already installed in `misokube-system`. The legacy install in
 `default` needs a migration before switching namespaces. Use a supported host
@@ -50,8 +45,9 @@ three network settings below and choose one image source.
   Leave the four individual image variables unset. The direct installer
   and Helm select the package from the bundle automatically.
 - **Your build.** Export the four distinct digest references below or set
-  `MISOKUBE_IMAGES_FILE` to the `images.json` from your
-  [private publisher](../hack/proxmox/README.md#publish-four-images-to-private-docker-hub).
+  `MISOKUBE_IMAGES_FILE` to a JSON file with a Docker Hub `repository`
+  (`owner/repository`) and a `digests` object. Supply a distinct SHA-256
+  digest for each of `daemon`, `orchestrator`, `cni` and `tenant-api`.
   Clear any previous public release pin and chart override. You control
   the provenance of these inputs. By default the direct installer reads
   local manifests and the Helm targets package the checkout.
@@ -628,8 +624,8 @@ checks to pass.
 | [Lint](../.github/workflows/lint.yml) | Go formatting, Staticcheck on handwritten packages, actionlint, Bash syntax, ShellCheck, Python compilation, Ruff, YAML parsing and duplicate keys, Clang for both eBPF variants and BuildKit Dockerfile checks |
 | [Vet](../.github/workflows/vet.yml) | Go vet, module verification, tidy checks in both modules, regeneration and drift checks for Kubernetes clients |
 | [Credential scan](../.github/workflows/credential-scan.yml) | Gitleaks on the source tree, introduced commits for Git events and checks for ignored credential paths |
-| [Unit](../.github/workflows/unit.yml) | Both Go modules with the race detector and coverage summaries, offline tests for publication and worker joins |
-| [Integration](../.github/workflows/integration.yml) | IPAM persistence, live eBPF, offline VM lab scripts, strict Helm lint, negative inputs and parity with the direct installer for private and public images |
+| [Unit](../.github/workflows/unit.yml) | Both Go modules with the race detector and coverage summaries, offline tests for publication, forwarding and worker joins |
+| [Integration](../.github/workflows/integration.yml) | IPAM persistence, live eBPF, strict Helm lint, negative inputs and parity with the direct installer for private and public images |
 | [Build](../.github/workflows/build.yml) | Four Linux amd64 archives, SHA-256 checksums and the commit used to build them |
 | [End to end](../.github/workflows/e2e.yml) | Load those archives and verify real tenant traffic on kind |
 
@@ -639,14 +635,13 @@ The default is the smoke suite. Pull requests changing the release driver,
 worker lifecycle, restore script or release workflow run the full suite.
 Manual rehearsals always run the full suite.
 
-The unit suite excludes tests named `TestIntegration*`. CI runs the ten
+The unit suite excludes tests named `TestIntegration*`. CI runs the
 kernel integration tests separately with `bash hack/e2e/test-ebpf.sh` and
 fails on a skipped case.
 These cover local and remote Pod lifecycle, restart recovery, replacement
 at full endpoint capacity, TC attachments, shared map identity and redirect
 pin loss. The peer test also reconciles a frozen, full identity map to
-detect redundant writes. For optional benchmarks, see
-[performance checks](performance.md). Run trusted code on a disposable
+detect redundant writes. Run trusted code on a disposable
 Linux amd64 Docker host.
 Test containers have isolated networking, a read-only root and the
 `NET_ADMIN`, `BPF` and `PERFMON` capabilities. The Service-aware
@@ -745,8 +740,8 @@ relies on trusted GitHub access, release automation and installer source.
 It provides no signed build attestation.
 
 Use the matching checkout or source archive and keep both exports for
-[direct installation](#select-the-build-and-host-settings),
-[Helm](#install-with-helm) or the [VM lab](../hack/proxmox/README.md#install-and-run-the-complete-demo).
+[direct installation](#select-the-build-and-host-settings)
+or [Helm](#install-with-helm).
 The wrappers recheck the pin, file hashes, image references and revision
 against the packaged chart before writing resources. A Git checkout must
 match the recorded commit. With an archive the installer compares the

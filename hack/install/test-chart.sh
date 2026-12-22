@@ -14,6 +14,14 @@ export MISOKUBE_POD_CIDR=10.244.0.0/16
 export VCLUSTER_HOST_API_IP=10.80.1.10
 export VCLUSTER_EXTERNAL_HOST=vclusters.example.invalid
 unset MISOKUBE_HELM_CHART MISOKUBE_IMAGES_FILE MISOKUBE_IMAGE_PULL_SECRET MISOKUBE_RELEASE_SHA256
+# Reject reserved names and namespace collisions before contacting the API.
+for tenant in system blue; do
+    status=0
+    KUBECONFIG=/dev/null bash hack/install/enroll-tenant.sh offline misokube-blue "$tenant" \
+        2> "$work/rejected" || status=$?
+    test "$status" -eq 2
+    grep -Fq 'non-reserved' "$work/rejected"
+done
 repo=docker.io/example/misokube
 export MISOKUBE_DAEMON_IMAGE MISOKUBE_ORCHESTRATOR_IMAGE MISOKUBE_CNI_IMAGE MISOKUBE_TENANT_API_IMAGE
 printf -v MISOKUBE_DAEMON_IMAGE '%s@sha256:%064d' "$repo" 1
@@ -59,6 +67,13 @@ for secret in "" "misokube-dockerhub"; do
     MISOKUBE_IMAGE_PULL_SECRET="$secret" MISOKUBE_HELM_CHART="$chart" make render-helm > "$work/wrapper.yaml"
     cmp "$work/helm.yaml" "$work/wrapper.yaml"
     python3 hack/install/check-chart-parity.py "$work/misokube.yaml" "$work/helm.yaml"
+    if [[ -n "$secret" ]]; then
+        test "$(grep -c 'imagePullSecrets:' "$work/misokube.yaml")" -eq 3
+        test "$(grep -Fc -- "- name: $secret" "$work/misokube.yaml")" -eq 3
+    elif grep -q 'imagePullSecrets:' "$work/misokube.yaml"; then
+        echo 'Installer added an unexpected image pull secret' >&2
+        exit 1
+    fi
 done
 
 reject() {
@@ -90,6 +105,20 @@ cat > "$work/images.json" <<EOF
     "cni":"${MISOKUBE_CNI_IMAGE#*@}","tenant-api":"${MISOKUBE_TENANT_API_IMAGE#*@}"}}
 EOF
 unset MISOKUBE_DAEMON_IMAGE MISOKUBE_ORCHESTRATOR_IMAGE MISOKUBE_CNI_IMAGE MISOKUBE_TENANT_API_IMAGE
+if MISOKUBE_IMAGES_FILE="$work/images.json" MISOKUBE_CNI_IMAGE=different \
+        bash hack/install/production.sh render 2> "$work/rejected"; then
+    echo 'Installer accepted conflicting image settings' >&2
+    exit 1
+fi
+grep -Fq 'MISOKUBE_CNI_IMAGE conflicts' "$work/rejected"
+for invalid in '[]' '{}' '{"repository":"example/test","digests":null}' '{"repository":"bad\nname"}'; do
+    printf '%s\n' "$invalid" > "$work/invalid.json"
+    if MISOKUBE_IMAGES_FILE="$work/invalid.json" bash hack/install/production.sh render 2> "$work/rejected"; then
+        echo 'Installer accepted a malformed image manifest' >&2
+        exit 1
+    fi
+    grep -Eq 'Expected|Use a Docker Hub repository' "$work/rejected"
+done
 MISOKUBE_IMAGES_FILE="$work/images.json" make render-helm > "$work/source.yaml"
 helm template misokube "$chart" --namespace misokube-system --include-crds \
     -f "$work/helm-values.yaml" > "$work/public.yaml"

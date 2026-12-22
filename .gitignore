@@ -39,7 +39,6 @@ tenant-api/tenant-api/deploy/auth-secret.yaml
 __pycache__/
 results/
 test-results/
-benchmark-results/
 artifacts/
 coverage/
 *.log

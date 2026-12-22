@@ -9,7 +9,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import time
 import uuid
 
 
@@ -24,7 +23,6 @@ import json
 import socket
 import subprocess
 import sys
-import time
 
 
 def probe(case, timeout, transport):
@@ -67,16 +65,15 @@ def probe(case, timeout, transport):
         return str(error)
 
 
-def measure(case, timeout):
-    started = time.monotonic()
-    transport = {"started_ns": time.time_ns()}
+def run_probe(case, timeout):
+    transport = {}
     outcome = probe(case, timeout, transport)
-    return outcome, round(time.monotonic() - started, 3), transport
+    return outcome, transport
 
 
 plan = json.load(sys.stdin)
 with ThreadPoolExecutor(max_workers=16) as pool:
-    results = [list(pool.map(lambda case: measure(case, timeout), probes)) for timeout, probes in plan]
+    results = [list(pool.map(lambda case: run_probe(case, timeout), probes)) for timeout, probes in plan]
     print(json.dumps(results))
 """
 
@@ -246,14 +243,13 @@ def probe_client(source, client, state, retired, stage):
     results = json.loads(output)
     rows = []
     for (phase, _, group), outcomes in zip(plan, results, strict=True):
-        for case, (actual, seconds, transport) in zip(group, outcomes, strict=True):
+        for case, (actual, transport) in zip(group, outcomes, strict=True):
             rows.append({"source": source, "worker": pod["worker"], "phase": phase,
-                         **case, "actual": actual, "seconds": seconds, **transport})
+                         **case, "actual": actual, **transport})
     return rows
 
 
 def run_matrix(root, stage, state, retired):
-    started = time.monotonic()
     clients = [(tenant, name) for tenant, item in state.items()
                for name in item["pods"] if name.startswith("client-")]
     backends = [(tenant, name) for tenant, item in state.items()
@@ -291,7 +287,6 @@ def run_matrix(root, stage, state, retired):
             fanout.setdefault(row["source"], set()).update(backend for _, backend in hits)
     report = {"counts": counts, "allowed": sum(row["phase"] != "deny" for row in rows),
               "denied": sum(row["phase"] == "deny" for row in rows), "failures": len(failures),
-              "elapsed_seconds": round(time.monotonic() - started, 2),
               "fanout_backends_seen": {tenant: sorted(names) for tenant, names in fanout.items()}}
     (root / f"{stage}.json").write_text(json.dumps({"summary": report, "probes": rows}, indent=2) + "\n")
     print(f"{stage} {json.dumps(report, sort_keys=True)}", flush=True)

@@ -96,8 +96,7 @@ requires a separate migration plan.
 If you install from a [release bundle](docs/production-install.md#install-a-published-build),
 verify it before use. It pairs the Helm chart with the four
 image digests from `docker.io/jovik31/misokube`. Public images can be
-pulled without a Docker Hub account. If the revision has no public bundle,
-you can [build private images for your lab](hack/proxmox/README.md#publish-four-images-to-private-docker-hub).
+pulled without a Docker Hub account.
 
 For an existing bundle, follow the [standalone guide](charts/misokube/README.md)
 for that version. Existing installations with operator-managed Secrets must
@@ -112,12 +111,11 @@ images and test them on three kind workers with real vClusters.
 [Run the checks locally or get the CI chart](docs/production-install.md#continuous-integration).
 
 - [Download a release and verify the images](docs/production-install.md#public-docker-hub-releases)
-- [Install on existing Kubernetes VMs and test two tenants with public or private images](hack/proxmox/README.md)
 - [Operator installation, Helm and kind release rehearsal](docs/production-install.md)
 - [Tenant API and vCluster provisioning](tenant-api/README.md)
 - [Service packet paths](docs/vcluster-service-specification.md#control-plane-and-packet-path)
 - [Acceptance tests](docs/vcluster-service-specification.md#acceptance-checks)
-- [Routing costs, CNI timing and performance checks](docs/performance.md)
+- [Packet authorization and worker routing](docs/forwarding.md)
 - [Service decisions and packet counters](docs/vcluster-service-specification.md#inspect-a-decision)
 
 NodeAgents write Service policy decisions and reconciliation summaries to their

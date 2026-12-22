@@ -3,7 +3,6 @@
 package loader
 
 import (
-	"fmt"
 	"net"
 	"os"
 	"strings"
@@ -136,26 +135,5 @@ func TestIntegrationDirectForwarding(t *testing.T) {
 				short.check(t, netlink.TC_ACT_SHOT)
 			}
 		})
-	}
-}
-
-func BenchmarkDirectForwarding(b *testing.B) {
-	for _, hook := range []string{"pod", "vxlan"} {
-		for _, size := range []int{1, 16, 63} {
-			b.Run(fmt.Sprintf("%s/%d", hook, size), func(b *testing.B) {
-				f := newDirectFixture(b, hook, strings.Repeat("a", size))
-				// Batch to amortize syscall cost. Report the kernel's per-run
-				// time separately from Go's wall-clock time per batch.
-				var total int64
-				for b.Loop() {
-					got, elapsed, err := f.program.Benchmark(f.packet, 1024, nil)
-					if err != nil || netlink.TcAct(got) != netlink.TC_ACT_OK {
-						b.Fatalf("benchmark verdict %d, error %v", got, err)
-					}
-					total += elapsed.Nanoseconds()
-				}
-				b.ReportMetric(float64(total)/float64(b.N), "ns/packet")
-			})
-		}
 	}
 }

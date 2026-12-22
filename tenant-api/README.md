@@ -81,10 +81,6 @@ client networks and VXLAN traffic to the trusted worker underlay.
 
 ## Provision a tenant
 
-For a new tenant, the [VM guide](../hack/proxmox/README.md#2-create-the-blue-and-red-tenants)
-combines enrollment, provisioning and access verification in one script.
-The following steps show the same process manually.
-
 Follow the [host installation guide](../docs/production-install.md) to
 deploy the API and create its TLS and bearer-token Secrets in
 `misokube-system`. Set `VCLUSTER_EXTERNAL_HOST` to the DNS name or IPv4

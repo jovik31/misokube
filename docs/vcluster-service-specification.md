@@ -312,7 +312,7 @@ generation. An unmatched translation goes to the denial rules even with
 an empty grant list or legacy egress permission. Other requests still
 face the current and original Service CIDR checks before the direct
 forwarding mark can authorize a new or established flow.
-[Forwarding costs and tests](performance.md#what-happens-on-a-stream)
+[Authorization on an established flow](forwarding.md#what-happens-on-a-stream)
 
 The native Service policy state lives in `table ip misokube_service`. The
 `tc_podIDs` eBPF map records Pod identities, and TC also maintains the routing
@@ -378,8 +378,8 @@ checks packet delivery at the application, and the lifecycle cases exercise
 retired VIPs, backend replacement and lease expiry. Rejected Service requests
 can still incur translation and conntrack work before the guard drops them.
 The early TC check in the original proposal would avoid that work for known
-foreign or unknown VIPs. Resource-exhaustion resistance and performance need
-their own evaluation. The claim relies on the documented host and underlay
+foreign or unknown VIPs. The tests establish no resistance to resource
+exhaustion. The claim relies on the documented host and underlay
 trust boundary. [Acceptance suite](#acceptance-checks) ·
 [Deployment trust boundary](#deployment-trust-boundary)
 
@@ -507,7 +507,7 @@ to the peer map can go undetected until reconciliation. An observed loss
 of the local attachment or a peer identity mismatch invalidates the
 routing epoch even if repair is fast. A missing forwarding route alone
 can be repaired and verified within the same epoch.
-[Routing costs and verification](performance.md) describes the checks.
+[Worker routing and verification](forwarding.md#what-happens-on-a-worker) describes the checks.
 A change of epoch forces policy withdrawal and a fresh publication.
 The agent attempts to clear its Lease renewal time on withdrawal. Host API
 visibility still depends on connectivity. DEL remains available while
@@ -618,11 +618,10 @@ during the API partition. This requires `nft` on the kind worker. Both
 the Service generation map and the live source set must be present and
 empty within the withdrawal deadline. This avoids timing kubelet API
 authentication while the worker is disconnected.
-`--capture` requires tcpdump
-and bpftool on the kind workers. Omit it to collect the
-test matrix, host objects, nftables policy and counters, NodeAgent logs and a
-direct Pod-IP versus ClusterIP TCP connect-and-echo timing sample without packet
-captures. `--cases` allows a subset of checks. FAIL or BLOCKED returns a
+The runner saves the test matrix, host objects, nftables policy and counters,
+and NodeAgent logs. Add `--capture` to collect packet traces and Pod identity
+maps. That option requires tcpdump and bpftool on the kind workers.
+`--cases` allows a subset of checks. FAIL or BLOCKED returns a
 nonzero exit code. [Acceptance runner](../hack/e2e/vcluster-service.py)
 
 The acceptance runner starts with two provisioned vClusters. It creates Pods

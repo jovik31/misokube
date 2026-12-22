@@ -189,8 +189,7 @@ or removed a node and verified peer routes, assignment and connectivity.
 In both removal scenarios, Kubernetes scheduled a replacement Pod on a
 surviving worker. The Service kept its UID and VIP, and the replacement
 answered TCP and UDP probes. These are functional checks on a single kind
-host. The counts measure individual probes across the rounds. Quantifying
-operator time, throughput and scaling limits requires separate measurements.
+host. The counts measure individual probes across the rounds.
 [Traffic matrix](../hack/e2e/vcluster-scale.py) ·
 [Worker scenarios](../hack/e2e/kind-worker-lifecycle.py)
 
@@ -304,7 +303,7 @@ claim.
 | Shared and external paths | [Traffic coverage](threat-model.md#traffic-coverage), tenant DNS, host DNS opt-in, virtual API checks, and denial of host API and metrics access. | Host networking, external exposure and hairpin cases have limited coverage. Application authorization and side channels fall outside the network claim. |
 | Service revocation | [Automatic withdrawal](#automatic-withdrawal-and-recovery) and the [Cilium comparison](#comparison-with-cilium). | The held replies targeted the original client. Neither configuration showed cross-tenant delivery in the pilot. The difference concerns the lifetime of an allocation. The comparison cannot establish that other systems lack an equivalent mechanism. |
 | Churn and recovery | [Map layout](threat-model.md#what-protects-the-enforcement-state), [recovery behavior](vcluster-service-specification.md#reconciliation-and-recovery), L1–L4 and worker membership changes. | The runs do not establish behavior at capacity, full Tenant deletion and recreation, mixed-version recovery or IPv6 support. |
-| Performance and operations | Functional probes and timing samples on a single kind host. | Probe counts measure coverage. They establish no throughput, scalability, operator-time or tail-latency advantage. |
+| Scope of evidence | Functional probes on a single kind host. | Probe counts measure coverage. They establish no production capacity or service-level guarantee. |
 
 The [release procedure](production-install.md#rehearse-on-kind-with-a-local-registry)
 and [acceptance matrix](vcluster-service-specification.md#acceptance-checks)
