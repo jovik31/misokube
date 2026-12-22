@@ -82,16 +82,25 @@ matched expectations through Service changes and worker joins and removals.
 
 ## Install and verify
 
-The [automatic Helm chart](charts/misokube/README.md#quick-start-for-the-automatic-chart)
-uses one [site file](charts/misokube/README.md#install-with-siteyaml) and includes four
-image digests when packaged for OCI. [Find your cluster settings](charts/misokube/README.md#find-your-cluster-settings)
-with kubectl. The public lab candidate `0.2.0-rc.1` uses the original setting
-names. Check the [verification status](docs/installation-milestone.md) before deployment.
+The [public Helm chart](charts/misokube/README.md#quick-start-for-the-automatic-chart)
+includes four image digests. Prepare the required [site.yaml](charts/misokube/README.md#find-your-cluster-settings)
+and select the host kubeconfig context. The [release rehearsal](https://github.com/jovik31/misokube/actions/runs/51124957702)
+verified `0.2.0-rc.2` on kind.
 
 MisoKube supplies the primary CNI. Start with a Linux amd64 Kubernetes
 cluster prepared for IPv4, iptables kube-proxy and a first CNI installation.
 Provision storage and metrics for the vClusters. An existing primary CNI
 requires a separate migration plan.
+
+```bash
+helm install misokube oci://registry-1.docker.io/jovik31/misokube \
+  --version 0.2.0-rc.2 -n misokube-system --create-namespace -f site.yaml --wait
+helm test misokube -n misokube-system --logs
+```
+
+See the [operator guide](docs/operations.md) for the compatibility matrix,
+installation diagnostics, tenant provisioning, backup,
+recovery and retirement. Metrics Server and storage remain host services.
 
 If you install from a [release bundle](docs/production-install.md#install-a-published-build),
 verify it before use. It pairs the Helm chart with the four

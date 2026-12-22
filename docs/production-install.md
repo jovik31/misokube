@@ -1,5 +1,9 @@
 # MisoKube installation
 
+For the public automatic chart, follow the [Helm quick start](../charts/misokube/README.md#quick-start-for-the-automatic-chart).
+Keep `site.yaml` for upgrades. The [operator guide](operations.md) covers
+diagnostics, tenant creation, backup, disaster recovery and retirement.
+
 For a first installation from a distributor’s release bundle, use the
 [standalone Helm guide](../charts/misokube/README.md). It covers bootstrap,
 credentials and cross-worker verification on an admin computer with no checkout.

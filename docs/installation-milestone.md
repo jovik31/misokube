@@ -4,13 +4,14 @@
 
 ## Public release candidate
 
-Docker Hub has the lab candidate `0.2.0-rc.1`. Its [release run](https://github.com/jovik31/misokube/actions/runs/51099870771) uploaded the chart, then failed on the filename Helm chose for a digest pull. The [verifier fix](https://github.com/jovik31/misokube/pull/13) is on main. The original run remains failed.
+The [0.2.0-rc.2 release rehearsal](https://github.com/jovik31/misokube/actions/runs/51124957702) passed all 16 jobs on revision `ebcd6161d1f4036022c5e5c243cc223bc539ef93`. The protected job verified an anonymous pull against the uploaded bytes. A separate job installed the public digest on a fresh three-worker kind cluster and passed Helm, cross-worker Pod IP, ClusterIP, DNS and tenant admission checks.
 
-The version and digest downloads matched byte for byte. A separate local run installed the public digest on a fresh three-worker kind cluster and passed Helm, cross-worker Pod IP, ClusterIP, DNS and tenant admission checks. The manifest digest was `sha256:b39458375d61fcf6dc624ffcdefb8a34001d4f938b1319571b11c4e1dc6a95d9`.
+The verified chart manifest digest is `sha256:af8f7c8b9faf1db28cc3eb2191851568faefd306571508c6f1f7d7f9ca78060e`. The [previous run](https://github.com/jovik31/misokube/actions/runs/51099870771) for `0.2.0-rc.1` failed after upload. [PR #13](https://github.com/jovik31/misokube/pull/13) corrected filename handling.
 
-For a lab install, [select the host context and prepare site.yaml](../charts/misokube/README.md#find-your-cluster-settings). Use the original keys for `0.2.0-rc.1`.
+For a lab install, [select the host context and prepare the required site.yaml](../charts/misokube/README.md#find-your-cluster-settings). The chart accepts original and renamed settings. See [tested environments and operational limits](operations.md#compatibility).
 
 ```bash
+VERSION=0.2.0-rc.2
 helm install misokube oci://registry-1.docker.io/jovik31/misokube \
   --version "$VERSION" --kube-context "$HOST" \
   -n misokube-system --create-namespace -f site.yaml --wait
@@ -27,7 +28,7 @@ The host still needs compatible Linux kernels, an unconfigured primary CNI, IPv4
 | Bootstrap a fresh cluster | Check host compatibility before changing networking. Install the CRD and default Tenant in order. | Tested on kind with the default CNI disabled. The platform namespace must permit privileged workloads. |
 | Manage credentials | Preserve operator-managed installations and support automatic issuance. | Tested automatic creation, upgrade reuse and live leaf renewal. Private keys and the token were absent from the four inspected Helm revisions. CA replacement remains an operator procedure. |
 | Verify the installation | Check running digests, admission configuration and worker readiness. Exercise Pod, Service, DNS and isolation paths separately. | Read-only `helm test` passed. Separate host and two-vCluster probes passed before and after upgrade. |
-| Qualify upgrades and publish | Test recovery, tenant data retention and the complete release suite. Pull anonymously from Docker Hub and verify the exact published digest. | Local upgrades passed. A successful end-to-end public release workflow remains pending. |
+| Qualify upgrades and publish | Test recovery, tenant data retention and the complete release suite. Pull anonymously from Docker Hub and verify the exact published digest. | Local upgrades and the complete rc.2 release workflow passed on kind. Production restore drills remain open. |
 
 The setup Pod uses host networking and the configured API address before the CNI exists. It checks node architecture, Pod and Service address ranges, and kube-proxy. On first installation it rejects nodes that are already Ready. Each node's installer also checks BTF and competing CNI files. Helm installs the CRD before setup, so a failed preflight can leave a CRD and namespace. A deliberately incorrect Pod CIDR stopped the lab installation before any managed credentials or platform workloads appeared. Inspect the failed hook before retrying.
 

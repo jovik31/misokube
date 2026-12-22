@@ -13,7 +13,7 @@ Select the **host cluster** context and the exact chart version from the release
 ```bash
 kubectl config get-contexts -o name
 HOST='my-host'
-VERSION='0.2.0-rc.1'
+VERSION='0.2.0-rc.2'
 helm show values oci://registry-1.docker.io/jovik31/misokube --version "$VERSION"
 ```
 
@@ -61,7 +61,17 @@ MisoKube puts this host in the vCluster certificate and tenant kubeconfig. If Ku
 
 Save **one** of the following blocks in `site.yaml` and replace all three example values. Use the names from `helm show values` for the chart you selected.
 
-**For `0.2.0-rc.1` and charts listing `podCIDR`**
+**For `0.2.0-rc.2` and charts listing `clusterPodCIDR`**
+
+```yaml
+network:
+  clusterPodCIDR: "10.244.0.0/16"
+  kubernetesAPIIPv4: "192.0.2.10"
+  tenantKubeconfigHost: "tenants.example.org"
+```
+
+<details>
+<summary>Original keys for 0.2.0-rc.1</summary>
 
 ```yaml
 network:
@@ -70,14 +80,7 @@ network:
   vclusterExternalHost: "tenants.example.org"
 ```
 
-**For charts listing `clusterPodCIDR`**
-
-```yaml
-network:
-  clusterPodCIDR: "10.244.0.0/16"
-  kubernetesAPIIPv4: "192.0.2.10"
-  tenantKubeconfigHost: "tenants.example.org"
-```
+</details>
 
 Charts listing `clusterPodCIDR` also accept the original site file. Supply one name per setting. Conflicting values stop installation. Keep your site file for upgrades.
 
@@ -91,6 +94,15 @@ helm test misokube --kube-context "$HOST" -n misokube-system --logs
 For a verified local OCI package, replace the OCI reference and version with the path to the `.tgz`. For a standalone release bundle, also pass `-f images-values.json` last. Helm installs the CRD and default Tenant. A temporary host-networked setup Pod checks the node and network settings and creates credentials. An upgrade reuses them. Never put tokens or private keys in the site file.
 
 The read-only Helm test checks worker health, running image IDs including the CNI installer, and webhook configuration. Before onboarding, verify metrics and storage and run the cross-worker checks in steps 5–7. Use the context and shell functions from step 1. See step 4 for inspection commands.
+
+If setup fails, inspect the retained hook before retrying. A new attempt can replace it.
+
+```bash
+kubectl --context "$HOST" -n misokube-system get pods -o wide
+kubectl --context "$HOST" -n misokube-system logs misokube-helm-setup
+```
+
+If setup succeeded, Helm removes that hook. For rollout problems, inspect the affected Pod's events and the `install-cni-plugin` init container on a failing daemon Pod. See the [operator guide](https://github.com/jovik31/misokube/blob/main/docs/operations.md) for diagnostics and tenant provisioning.
 
 **Credential lifecycle.** In `misokube-system`, protect the immutable `misokube-serving-ca` signing Secret and `tenant-api-auth` operator token. The elected orchestrator checks the 90-day server certificates at startup and every six hours and renews them with 30 days remaining. Both services reload projected key pairs. Plan a separate CA trust rotation before the ten-year issuer expires. Back up these Secrets securely. Removing them, switching bootstrap modes or blindly reinstalling can interrupt admission. An incomplete first install requires inspection of the retained objects.
 
