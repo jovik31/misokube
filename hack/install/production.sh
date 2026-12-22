@@ -92,9 +92,9 @@ if [[ "$mode" == render-helm || "$mode" == install-helm ]]; then
         --set-string "images.orchestrator=$MISOKUBE_ORCHESTRATOR_IMAGE"
         --set-string "images.cni=$MISOKUBE_CNI_IMAGE"
         --set-string "images.tenantAPI=$MISOKUBE_TENANT_API_IMAGE"
-        --set-string "network.podCIDR=$MISOKUBE_POD_CIDR"
-        --set-string "network.hostAPIIPv4=$VCLUSTER_HOST_API_IP"
-        --set-string "network.vclusterExternalHost=$VCLUSTER_EXTERNAL_HOST"
+        --set-string "network.clusterPodCIDR=$MISOKUBE_POD_CIDR"
+        --set-string "network.kubernetesAPIIPv4=$VCLUSTER_HOST_API_IP"
+        --set-string "network.tenantKubeconfigHost=$VCLUSTER_EXTERNAL_HOST"
         --set-string "imagePullSecret=${MISOKUBE_IMAGE_PULL_SECRET:-}"
     )
     # Check the package and values before writing any bootstrap resources.

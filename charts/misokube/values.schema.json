@@ -24,17 +24,21 @@
     "network": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["podCIDR", "hostAPIIPv4", "vclusterExternalHost"],
       "properties": {
-        "podCIDR": {
-          "type": "string",
-          "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(3[0-2]|[12]?[0-9])$"
+        "clusterPodCIDR": {
+          "description": "Cluster-wide IPv4 Pod CIDR from the host network configuration.",
+          "anyOf": [{ "const": "" }, { "$ref": "#/definitions/podNetwork" }]
         },
-        "hostAPIIPv4": {
-          "type": "string",
-          "format": "ipv4",
-          "not": { "pattern": "^(0\\.0\\.0\\.0$|127\\.|169\\.254\\.|2(2[4-9]|3[0-9])\\.)" }
+        "kubernetesAPIIPv4": {
+          "description": "IPv4 address of the host Kubernetes API reachable on TCP 6443.",
+          "anyOf": [{ "const": "" }, { "$ref": "#/definitions/apiAddress" }]
         },
+        "tenantKubeconfigHost": {
+          "description": "DNS name or IPv4 address reachable by tenant clients on vCluster HTTPS NodePorts.",
+          "anyOf": [{ "const": "" }, { "$ref": "#/definitions/name" }]
+        },
+        "podCIDR": { "$ref": "#/definitions/podNetwork" },
+        "hostAPIIPv4": { "$ref": "#/definitions/apiAddress" },
         "vclusterExternalHost": { "$ref": "#/definitions/name" }
       }
     },
@@ -50,6 +54,15 @@
     }
   },
   "definitions": {
+    "podNetwork": {
+      "type": "string",
+      "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(3[0-2]|[12]?[0-9])$"
+    },
+    "apiAddress": {
+      "type": "string",
+      "format": "ipv4",
+      "not": { "pattern": "^(0\\.0\\.0\\.0$|127\\.|169\\.254\\.|2(2[4-9]|3[0-9])\\.)" }
+    },
     "image": {
       "type": "string",
       "pattern": "^[a-zA-Z0-9._:/-]+@sha256:[a-f0-9]{64}$"

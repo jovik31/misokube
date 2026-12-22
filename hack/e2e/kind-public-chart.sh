@@ -29,9 +29,9 @@ api=$(k -n default get endpointslice -l kubernetes.io/service-name=kubernetes -o
 node=$(k get node "$cluster-worker" -o 'jsonpath={.status.addresses[?(@.type=="InternalIP")].address}')
 cat > site.yaml <<EOF
 network:
-  podCIDR: "10.244.0.0/16"
-  hostAPIIPv4: "$api"
-  vclusterExternalHost: "$node"
+  clusterPodCIDR: "10.244.0.0/16"
+  kubernetesAPIIPv4: "$api"
+  tenantKubeconfigHost: "$node"
 EOF
 
 helm --kube-context "$context" install misokube "oci://registry-1.docker.io/jovik31/misokube@$1" \

@@ -28,15 +28,30 @@ images:
   cni: "$MISOKUBE_CNI_IMAGE"
   tenantAPI: "$MISOKUBE_TENANT_API_IMAGE"
 network:
-  podCIDR: "$MISOKUBE_POD_CIDR"
-  hostAPIIPv4: "$VCLUSTER_HOST_API_IP"
-  vclusterExternalHost: "$VCLUSTER_EXTERNAL_HOST"
+  clusterPodCIDR: "$MISOKUBE_POD_CIDR"
+  kubernetesAPIIPv4: "$VCLUSTER_HOST_API_IP"
+  tenantKubeconfigHost: "$VCLUSTER_EXTERNAL_HOST"
 EOF
 bash hack/install/package-chart.sh "$output"
 charts=("$output"/misokube-*.tgz)
 test "${#charts[@]}" -eq 1
 chart=${charts[0]}
 helm lint --strict --namespace misokube-system -f "$work/helm-values.yaml" "$chart"
+# An upgrade with the original site file must produce the same workload
+# templates, hook arguments and endpoint checksum as the new settings.
+sed -e 's/clusterPodCIDR:/podCIDR:/' -e 's/kubernetesAPIIPv4:/hostAPIIPv4:/' \
+    -e 's/tenantKubeconfigHost:/vclusterExternalHost:/' "$work/helm-values.yaml" > "$work/legacy.yaml"
+for mode in automatic external; do
+    for file in helm-values legacy; do
+        helm template misokube "$chart" --namespace misokube-system --is-upgrade \
+            -f "$work/$file.yaml" --set-string "bootstrap=$mode" > "$work/$file.render"
+    done
+    cmp "$work/helm-values.render" "$work/legacy.render"
+done
+helm template misokube "$chart" --namespace misokube-system -f "$work/helm-values.yaml" \
+    -f charts/misokube/site.example.yaml --set-string bootstrap=automatic > "$work/example.yaml"
+grep -q 'VCLUSTER_EXTERNAL_HOST: "tenants.example.org"' "$work/example.yaml"
+grep -q 'VCLUSTER_HOST_API_IP: "192.0.2.10"' "$work/example.yaml"
 for secret in "" "misokube-dockerhub"; do
     MISOKUBE_IMAGE_PULL_SECRET="$secret" make render-production > "$work/misokube.yaml"
     helm template misokube "$chart" --namespace misokube-system --include-crds \
@@ -55,9 +70,17 @@ reject() {
 reject --namespace default
 reject --namespace misokube-system --set-string bootstrap=unknown
 reject --namespace misokube-system --set-string bootstrap=automatic,secrets.tenantAPIAuth=other
-for bad in images.daemon=example/daemon:latest network.hostAPIIPv4=127.0.0.1 \
-    network.podCIDR=invalid imagePullSecret=invalid/name; do
+for bad in images.daemon=example/daemon:latest network.kubernetesAPIIPv4=127.0.0.1 \
+    network.clusterPodCIDR=invalid network.tenantKubeconfigHost=https://node:31202 imagePullSecret=invalid/name; do
     reject --namespace misokube-system --set-string "$bad"
+done
+for key in clusterPodCIDR kubernetesAPIIPv4 tenantKubeconfigHost; do
+    reject --namespace misokube-system --set-string "network.$key="
+    grep -Fq "Set network.$key" "$work/rejected"
+done
+for conflict in podCIDR=10.247.0.0/16 hostAPIIPv4=192.0.2.99 vclusterExternalHost=other.example.org; do
+    reject --namespace misokube-system --set-string "network.$conflict"
+    grep -Fq "conflicts with network.${conflict%%=*}" "$work/rejected"
 done
 
 # Test a local digest manifest and a fully pinned public release bundle.

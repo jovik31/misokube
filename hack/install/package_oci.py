@@ -18,9 +18,9 @@ import release_bundle as bundle
 def template(chart, *values):
     return subprocess.check_output([
         "helm", "template", "misokube", chart, "--namespace", "misokube-system",
-        "--include-crds", "--set-string", "network.podCIDR=10.244.0.0/16",
-        "--set-string", "network.hostAPIIPv4=192.0.2.10",
-        "--set-string", "network.vclusterExternalHost=tenant.example.invalid", *values,
+        "--include-crds", "--set-string", "network.clusterPodCIDR=10.244.0.0/16",
+        "--set-string", "network.kubernetesAPIIPv4=192.0.2.10",
+        "--set-string", "network.tenantKubeconfigHost=tenant.example.invalid", *values,
     ])
 
 

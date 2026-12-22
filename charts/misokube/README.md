@@ -4,14 +4,82 @@
 
 Start with a **fresh IPv4 cluster waiting for its first CNI**. You need a labeled control plane, two Linux amd64 workers, kernel BTF and iptables kube-proxy. Review the host requirements in step 1 before installing. The platform namespace must allow privileged workloads. On a restrictive host, have an administrator prepare that namespace first. The chart never relaxes a host security policy.
 
-Use a release that explicitly supports automatic setup. The Docker Hub command below requires a published chart version. The current candidate has only been tested in a local OCI registry. Set `HOST` to your host kubeconfig context and `VERSION` to the chart version from the release. The OCI package includes the image digests. Save these settings as `site.yaml` with your Pod range, control plane API address and tenant-facing node address or DNS name.
+Use a published OCI chart with automatic setup. It includes the four image digests. You need Helm and a host administrator kubeconfig. The commands below use kubectl to find your cluster settings. You can also get the same information from your cluster administrator.
+
+### Find your cluster settings
+
+Select the **host cluster** context and the exact chart version from the release notice. The example uses the public lab candidate. Check the names under `network` in the output.
+
+```bash
+kubectl config get-contexts -o name
+HOST='my-host'
+VERSION='0.2.0-rc.1'
+helm show values oci://registry-1.docker.io/jovik31/misokube --version "$VERSION"
+```
+
+| Setting | Earlier name | What to enter |
+| --- | --- | --- |
+| `clusterPodCIDR` | `podCIDR` | The IPv4 range for Pods across the entire host cluster |
+| `kubernetesAPIIPv4` | `hostAPIIPv4` | The host Kubernetes API address used by setup and vCluster syncers |
+| `tenantKubeconfigHost` | `vclusterExternalHost` | The DNS name or IPv4 address tenant users connect to |
+
+**1. Find the cluster Pod range.** Read `clusterCIDR` from kube-proxy.
+
+```bash
+kubectl --context "$HOST" -n kube-system get configmap kube-proxy \
+  -o 'jsonpath={.data.config\.conf}' | grep '^clusterCIDR:'
+```
+
+For `clusterCIDR: 10.244.0.0/16`, use `10.244.0.0/16`. If empty, check the cluster provisioning settings. On kubeadm clusters, look up `networking.podSubnet` with the command below. A node's `spec.podCIDR` is only its own allocation. The Service CIDR is a separate address range.
+
+```bash
+kubectl --context "$HOST" -n kube-system get configmap kubeadm-config \
+  -o 'jsonpath={.data.ClusterConfiguration}' | grep '^[[:space:]]*podSubnet:'
+```
+
+**2. Find the host API address.** List the backends of the host cluster's `kubernetes` Service.
+
+```bash
+kubectl --context "$HOST" -n default get endpointslices \
+  -l kubernetes.io/service-name=kubernetes \
+  -o 'custom-columns=TYPE:.addressType,ADDRESSES:.endpoints[*].addresses[*],PORTS:.ports[*].port'
+```
+
+Use an IPv4 address reachable from the setup Pod and the workers on TCP 6443. For multiple control planes, prefer a stable API load-balancer IPv4 address covered by the API server certificate. Avoid the Service ClusterIP and loopback addresses from a local kubeconfig. Enter the IP alone, without `https://` or `:6443`.
+
+**3. Choose the address for tenant clients.** List candidate node addresses.
+
+```bash
+kubectl --context "$HOST" get nodes -o wide
+```
+
+Pick a stable address that tenant machines can reach on the vCluster HTTPS NodePorts. An `INTERNAL-IP` can work over a private network or VPN. A DNS name such as `tenants.example.org` can point to a node or a load balancer forwarding those ports. Confirm routing and firewall access from the tenant network. Kubernetes cannot infer this from the node list alone.
+
+MisoKube puts this host in the vCluster certificate and tenant kubeconfig. If Kubernetes allocates port `31202`, the resulting server URL is `https://tenants.example.org:31202`. Enter only `tenants.example.org`. This setting is for tenant access to their own Kubernetes APIs. The provisioning API on port 8080 is separate.
+
+### Install with site.yaml
+
+Save **one** of the following blocks in `site.yaml` and replace all three example values. Use the names from `helm show values` for the chart you selected.
+
+**For `0.2.0-rc.1` and charts listing `podCIDR`**
 
 ```yaml
 network:
   podCIDR: "10.244.0.0/16"
   hostAPIIPv4: "192.0.2.10"
-  vclusterExternalHost: "192.0.2.11"
+  vclusterExternalHost: "tenants.example.org"
 ```
+
+**For charts listing `clusterPodCIDR`**
+
+```yaml
+network:
+  clusterPodCIDR: "10.244.0.0/16"
+  kubernetesAPIIPv4: "192.0.2.10"
+  tenantKubeconfigHost: "tenants.example.org"
+```
+
+Charts listing `clusterPodCIDR` also accept the original site file. Supply one name per setting. Conflicting values stop installation. Keep your site file for upgrades.
 
 ```bash
 helm install misokube oci://registry-1.docker.io/jovik31/misokube \
@@ -137,16 +205,10 @@ values=(-f site.yaml -f images-values.json)
 
 ### Prepare site.yaml
 
-Verify four distinct `@sha256` image references for daemon, CNI, orchestrator and Tenant API. Check the three archive paths in step 3. Replace all three network examples below.
+Verify four distinct `@sha256` image references for daemon, CNI, orchestrator and Tenant API. Check the three archive paths in step 3. [Find your cluster settings](#find-your-cluster-settings) and save the matching `site.yaml` in your working directory before rendering.
 
 ```bash
 tar -tzf "$CHART"
-cat > site.yaml <<'YAML'
-network:
-  podCIDR: "10.244.0.0/16"
-  hostAPIIPv4: "192.0.2.10"
-  vclusterExternalHost: "192.0.2.11"
-YAML
 values+=(--set-string bootstrap=external)
 helm template misokube "$CHART" -n "$NS" --include-crds \
   "${values[@]}" > rendered.yaml

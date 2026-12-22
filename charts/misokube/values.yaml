@@ -11,9 +11,12 @@ bootstrap: automatic
 imagePullSecret: ""
 
 network:
-  podCIDR: ""
-  hostAPIIPv4: ""
-  vclusterExternalHost: ""
+  # Cluster-wide IPv4 range for Pods. See kube-proxy's clusterCIDR.
+  clusterPodCIDR: ""
+  # IPv4 address of the host Kubernetes API on TCP 6443, without the port.
+  kubernetesAPIIPv4: ""
+  # Node IP or DNS name tenant clients use to reach their vCluster NodePorts.
+  tenantKubeconfigHost: ""
 
 secrets:
   webhookTLS: misokube-webhook-tls
