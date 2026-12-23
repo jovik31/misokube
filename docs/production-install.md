@@ -674,21 +674,27 @@ build logs before publishing. Coverage is reported per module without a
 minimum threshold.
 
 The unit suite excludes tests named `TestIntegration*`. CI runs the
-kernel integration tests separately with `bash hack/e2e/test-ebpf.sh` and
-fails on a skipped case.
+kernel integration tests separately with `bash hack/e2e/test-ebpf.sh`.
+The runner lists the compiled tests without privileges, checks that each
+ran once and rejects skipped tests and subtests.
 These cover local and remote Pod lifecycle, restart recovery, replacement
 at full endpoint capacity, TC attachments, shared map identity and redirect
 pin loss. The peer test also reconciles a frozen, full identity map to
 detect redundant writes. Run trusted code on a disposable
 Linux amd64 Docker host.
 Test containers have isolated networking, a read-only root and the
-`NET_ADMIN`, `BPF` and `PERFMON` capabilities. The Service-aware
-forwarding test runs separately. When `nf_conntrack` is a loaded module,
-that test also receives `SYS_ADMIN` for kernel module BTF enumeration.
+`NET_ADMIN`, `BPF` and `PERFMON` capabilities. The Service-aware packet
+tests and [socket delivery checks](service-review-findings.md#independent-receiver-check)
+run together. When `nf_conntrack` is a loaded module, only that group
+receives `SYS_ADMIN` for kernel module BTF enumeration in the default suite.
 Map integration tests use a private BPF filesystem.
 The test script compiles with `misokube_test_bpffs` to mount the private
 filesystem at `/run/test-bpffs` on runners that restrict writes under `/sys`.
 Regular builds and the live kind test use the node path `/sys/fs/bpf`.
+
+Run `bash hack/e2e/test-ebpf.sh --direct-policy` separately to check
+concurrent identity renewal. This mode requires `SYS_ADMIN` to reopen
+inner maps by ID and uses its own private BPF filesystem.
 
 The smoke suite pushes the loaded images to a loopback registry and exercises
 the automatic chart with `helm install` and `helm test` on a fresh three-worker

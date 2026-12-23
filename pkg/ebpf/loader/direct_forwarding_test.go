@@ -12,23 +12,20 @@ import (
 	"github.com/vishvananda/netlink"
 )
 
-// Exercise the actual Service-aware programs with private, unpinned maps.
-// BPF_PROG_TEST_RUN supplies a loopback input device (ifindex 1) by default.
-type directFixture struct {
-	program          *ebpf.Program
-	packet           []byte
-	pods, identities *ebpf.Map
-	src, dst         uint32
-	source, dest     tcPodIDValue
-	identity         directIdentity
+// Both socket and packet tests use Service-aware programs with private maps.
+type directProgram struct {
+	program                 *ebpf.Program
+	pods, identities, stats *ebpf.Map
+	source, dest            tcPodIDValue
+	identity                directIdentity
 }
 
-func newDirectFixture(t testing.TB, hook, tenant string) *directFixture {
+func loadDirectProgram(t testing.TB, hook, tenant string) *directProgram {
 	t.Helper()
 	if os.Getenv("MISOKUBE_EBPF_INTEGRATION") != "1" {
 		t.Skip("requires isolated eBPF integration container")
 	}
-	f := &directFixture{}
+	f := &directProgram{}
 	const remote = ^uint32(0)
 	var outer *ebpf.Map
 	switch hook {
@@ -39,6 +36,8 @@ func newDirectFixture(t testing.TB, hook, tenant string) *directFixture {
 		}
 		t.Cleanup(func() { _ = pod.Close() })
 		f.program, f.pods, outer = pod.TcFirewallIngress, pod.TcPodIDs, pod.TcDirectIds
+		f.stats = pod.TcStats
+		// BPF_PROG_TEST_RUN supplies loopback (ifindex 1) by default.
 		f.source.VethIfindex, f.dest.VethIfindex = 1, remote
 	case "vxlan":
 		var node nodeRouterServiceObjects
@@ -47,6 +46,7 @@ func newDirectFixture(t testing.TB, hook, tenant string) *directFixture {
 		}
 		t.Cleanup(func() { _ = node.Close() })
 		f.program, f.pods, outer = node.TcNodeIngress, node.TcPodIDs, node.TcDirectIds
+		f.stats = node.TcStats
 		f.source.VethIfindex, f.dest.VethIfindex = remote, 2
 	default:
 		t.Fatal("unknown hook", hook)
@@ -60,6 +60,21 @@ func newDirectFixture(t testing.TB, hook, tenant string) *directFixture {
 		t.Fatal(err)
 	}
 	f.identities = inner
+	f.identity.Tenant, _ = tcFirewallTenantConstants(tenant)
+	f.identity.Expires = ^uint64(0)
+	f.source.Tenant, f.dest.Tenant = f.identity.Tenant, f.identity.Tenant
+	return f
+}
+
+type directFixture struct {
+	*directProgram
+	packet   []byte
+	src, dst uint32
+}
+
+func newDirectFixture(t testing.TB, hook, tenant string) *directFixture {
+	t.Helper()
+	f := &directFixture{directProgram: loadDirectProgram(t, hook, tenant)}
 	f.packet = make([]byte, 14+20+20)
 	f.packet[12], f.packet[14], f.packet[17], f.packet[22], f.packet[23] = 8, 0x45, 40, 64, 6
 	src, dst := net.IPv4(10, 244, 1, 7).To4(), net.IPv4(10, 244, 2, 8).To4()
@@ -67,9 +82,6 @@ func newDirectFixture(t testing.TB, hook, tenant string) *directFixture {
 	copy(f.packet[30:34], dst)
 	f.packet[35], f.packet[37], f.packet[46], f.packet[47] = 80, 81, 0x50, 2
 	f.src, f.dst = ipToU32(src), ipToU32(dst)
-	f.identity.Tenant, _ = tcFirewallTenantConstants(tenant)
-	f.identity.Expires = ^uint64(0)
-	f.source.Tenant, f.dest.Tenant = f.identity.Tenant, f.identity.Tenant
 	putDirectValue(t, f.pods, f.src, f.source)
 	putDirectValue(t, f.pods, f.dst, f.dest)
 	putDirectValue(t, f.identities, f.src, f.identity)
