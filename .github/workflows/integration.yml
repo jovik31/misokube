@@ -15,12 +15,13 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-go
-      - run: go test -race -count=1 -run '^TestIntegration' ./internal/nodeipam
+      - name: IPAM restart persistence
+        run: go test -race -count=1 -run '^TestIntegration' ./internal/nodeipam
       - name: Exercise TC attachments, pinned maps and restart recovery
         run: bash hack/e2e/test-ebpf.sh
 
   packaging:
-    name: Helm and installer parity
+    name: Helm and release packaging
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -28,12 +29,17 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/cluster-tools
-      - name: Check packaging, invalid inputs and installer parity
+      - name: Install chart dependencies
         run: |
           python3 -m venv "$RUNNER_TEMP/chart-check"
           "$RUNNER_TEMP/chart-check/bin/pip" install PyYAML==6.0.2
-          export PATH="$RUNNER_TEMP/chart-check/bin:$PATH"
-          bash hack/install/test-chart.sh "$RUNNER_TEMP/charts"
+          echo "$RUNNER_TEMP/chart-check/bin" >> "$GITHUB_PATH"
+      - name: Validate Helm inputs and installer parity
+        run: bash hack/install/test-chart.sh "$RUNNER_TEMP/charts"
+      - name: Check release integrity, OCI defaults and tamper rejection
+        run: python3 -B hack/install/check-release-bundle.py "$RUNNER_TEMP"/charts/misokube-*.tgz
+      - name: Record the package for kind
+        run: |
           cd "$RUNNER_TEMP/charts"
           printf '%s\n' "$GITHUB_SHA" > source-commit
           sha256sum source-commit misokube-*.tgz > SHA256SUMS

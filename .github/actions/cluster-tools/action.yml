@@ -1,5 +1,9 @@
 name: Cluster test tools
 description: Install the pinned Linux amd64 kind, kubectl and Helm clients outside the checkout
+inputs:
+  prepare-kind:
+    description: Raise the inotify limit for a disposable cluster runner
+    default: 'false'
 runs:
   using: composite
   steps:
@@ -21,3 +25,10 @@ runs:
         install -m 0755 linux-amd64/helm helm
         chmod 0755 kind kubectl
         printf '%s\n' "$RUNNER_TEMP" >> "$GITHUB_PATH"
+    - name: Prepare disposable kind host
+      if: inputs.prepare-kind == 'true'
+      shell: bash
+      run: |
+        if (( $(sysctl -n fs.inotify.max_user_instances) < 1024 )); then
+          sudo sysctl -w fs.inotify.max_user_instances=1024
+        fi

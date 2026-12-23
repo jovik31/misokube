@@ -1,6 +1,11 @@
 name: Unit tests
 
-on: workflow_call
+on:
+  workflow_call:
+    inputs:
+      modules:
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -13,32 +18,37 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: MisoKube
-            module: .
-          - name: Tenant API
-            module: tenant-api/tenant-api
+        include: ${{ fromJSON(inputs.modules) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-go
-      - name: Run unit tests
+      - name: Race tests and statement coverage
         working-directory: ${{ matrix.module }}
         run: |
-          go test -race -count=1 -skip '^TestIntegration' -coverprofile="$RUNNER_TEMP/coverage.out" ./...
-          go tool cover -func="$RUNNER_TEMP/coverage.out" | tail -1 >> "$GITHUB_STEP_SUMMARY"
+          go test -vet=off -race -count=1 -skip '^TestIntegration' -coverprofile="$RUNNER_TEMP/coverage.out" ./...
+          go tool cover -func="$RUNNER_TEMP/coverage.out" > "$RUNNER_TEMP/coverage.txt"
+          tail -1 "$RUNNER_TEMP/coverage.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-${{ matrix.name }}
+          path: ${{ runner.temp }}/coverage.txt
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
 
   scripts:
-    name: Release, forwarding and worker join decisions
+    name: Installer, release and test harness
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: |
-          python3 -B hack/install/test_public_release.py
-          python3 -B hack/install/test_verify_images.py
-          python3 -B -m unittest hack/e2e/test_vcluster_forwarding.py
-          python3 -B hack/e2e/test_worker_join.py
+      - name: Install test dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/unit"
+          "$RUNNER_TEMP/unit/bin/pip" install PyYAML==6.0.2
+          echo "$RUNNER_TEMP/unit/bin" >> "$GITHUB_PATH"
+      - run: make unit-scripts

@@ -6,44 +6,71 @@ on:
       - 'docs/**'
       - '**/*.md'
   push:
-    branches: ['**']
+    branches: [main]
     paths-ignore:
       - 'docs/**'
       - '**/*.md'
   merge_group:
+  workflow_dispatch:
   workflow_call:
 
 permissions:
   contents: read
 
+# Only a newer revision of the same PR can supersede an active check.
+# A manual release holds its own, separate per-ref lock in the caller.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  scope:
+    name: Select modules and test suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      suite: ${{ steps.plan.outputs.suite }}
+      modules: ${{ steps.plan.outputs.modules }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: plan
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          bash hack/ci/select-suite.sh "$GITHUB_EVENT_NAME" "$BASE" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
   lint:
-    if: github.event.deleted != true
     uses: ./.github/workflows/lint.yml
 
   vet:
-    if: github.event.deleted != true
     uses: ./.github/workflows/vet.yml
 
-  credentials:
-    if: github.event.deleted != true
-    uses: ./.github/workflows/credential-scan.yml
+  security:
+    needs: scope
+    uses: ./.github/workflows/security.yml
+    with:
+      modules: ${{ needs.scope.outputs.modules }}
 
   unit:
-    if: github.event.deleted != true
+    needs: scope
     uses: ./.github/workflows/unit.yml
+    with:
+      modules: ${{ needs.scope.outputs.modules }}
 
   integration:
-    needs: [lint, vet, credentials, unit]
+    needs: [scope, lint, vet, security, unit]
     uses: ./.github/workflows/integration.yml
 
   build:
-    needs: integration
-    if: github.event_name != 'push' || github.ref == 'refs/heads/main'
+    needs: [scope, integration]
+    if: needs.scope.outputs.suite != 'integration'
     uses: ./.github/workflows/build.yml
 
   e2e:
-    needs: build
+    needs: [scope, build]
     uses: ./.github/workflows/e2e.yml
     with:
-      full: ${{ github.event_name == 'workflow_dispatch' }}
+      full: ${{ needs.scope.outputs.suite == 'full' }}

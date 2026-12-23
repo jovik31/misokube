@@ -2,13 +2,12 @@
 set -euo pipefail
 umask 077
 
-smoke=false
-if [[ ${1:-} == --smoke ]]; then
-    smoke=true
-    shift
-fi
+suite=full
+case "${1:-}" in
+    --smoke|--isolation|--recovery) suite=${1#--}; shift ;;
+esac
 if [[ $# != 1 || -z "$1" || "$1" == -* ]]; then
-    printf '%s\n' 'Usage: kind-release.sh [--smoke] NEW_ARTIFACT_DIRECTORY' >&2
+    echo 'Usage: kind-release.sh [--smoke|--isolation|--recovery] NEW_ARTIFACT_DIRECTORY' >&2
     exit 2
 fi
 
@@ -42,6 +41,17 @@ mkdir "$workspace/source"
 git -C "$root" archive "$source_commit" | tar -xf - -C "$workspace/source"
 cd -- "$workspace/source"
 
+# CI installs the exact package checked by integration. A standalone
+# rehearsal can still package the clean source archive itself.
+if [[ -n ${MISOKUBE_TEST_CHARTS:-} ]]; then
+    bash hack/ci/load-chart.sh "$MISOKUBE_TEST_CHARTS" "$artifacts" "$source_commit"
+else
+    MISOKUBE_SOURCE_COMMIT="$source_commit" bash hack/install/package-chart.sh "$artifacts"
+fi
+charts=("$artifacts"/misokube-*.tgz)
+test "${#charts[@]}" -eq 1
+test -s "${charts[0]}"
+
 images=${MISOKUBE_TEST_IMAGES:-"$workspace/images"}
 if [[ -z ${MISOKUBE_TEST_IMAGES:-} ]]; then
     bash hack/e2e/release-images.sh build "$images" "$source_commit"
@@ -70,9 +80,6 @@ for image in daemon orchestrator cni tenant-api; do
     printf 'localhost:5005/misokube/%s@%s\n' "$image" "$digest" > "$artifacts/$image.ref"
 done
 
-MISOKUBE_SOURCE_COMMIT="$source_commit" bash hack/install/package-chart.sh "$artifacts"
-charts=("$artifacts"/misokube-*.tgz)
-test "${#charts[@]}" -eq 1
 # The rehearsal uses local image pins. The published OCI chart embeds its pins.
 cat > "$workspace/site.yaml" <<EOF
 network:
@@ -98,33 +105,35 @@ MISOKUBE_DAEMON_IMAGE="$(cat "$artifacts/daemon.ref")" MISOKUBE_ORCHESTRATOR_IMA
     MISOKUBE_CNI_IMAGE="$(cat "$artifacts/cni.ref")" MISOKUBE_TENANT_API_IMAGE="$(cat "$artifacts/tenant-api.ref")" \
     bash hack/install/verify-production.sh "$context"
 tenants=(release-a release-b)
-cases=(--cases S1 S2 S3 S5 S6 D1)
-if ! "$smoke"; then
-    tenants+=(release-c)
-    cases=(--lifecycle)
-fi
+if [[ $suite != smoke ]]; then tenants+=(release-c); fi
 bash hack/e2e/kind-release-provision.sh "$context" "$platform" "$workspace/ca.crt" "$workspace/token" "$workspace/tenants" "${tenants[@]}"
 helm --kube-context "$context" --namespace misokube-release-a list --output json > "$artifacts/vcluster-release.json"
-python3 hack/e2e/vcluster-service.py --context "$context" --platform-namespace "$platform" "${cases[@]}" \
-    --blue-vcluster release-a --red-vcluster release-b --blue-kubeconfig "$workspace/tenants/release-a.kubeconfig" \
-    --red-kubeconfig "$workspace/tenants/release-b.kubeconfig" --artifacts "$artifacts/acceptance"
-if "$smoke"; then
-    # Only the full suite produces the checksums required by the release job.
-    exit 0
-fi
-python3 hack/e2e/vcluster-scale.py --context "$context" --platform-namespace "$platform" --replicas-per-worker 1 \
-    --tenant "release-a=$workspace/tenants/release-a.kubeconfig" --tenant "release-b=$workspace/tenants/release-b.kubeconfig" \
-    --tenant "release-c=$workspace/tenants/release-c.kubeconfig" --artifacts "$artifacts/traffic"
-for mode in reply-revocation vip-reuse; do
-    python3 hack/e2e/service-policy.py --context "$context" --tenants release-a release-b "--$mode" |
-        tee "$artifacts/$mode.log"
-done
-for mode in graceful abrupt; do
-    python3 hack/e2e/kind-worker-lifecycle.py --context "$context" --platform-namespace "$platform" --mode "$mode" \
+
+# Full local mode runs all scenarios. CI runs the two groups independently.
+if [[ $suite != recovery ]]; then
+    cases=(--lifecycle)
+    if [[ $suite == smoke ]]; then cases=(--cases S1 S2 S3 S5 S6 D1); fi
+    python3 hack/e2e/vcluster-service.py --context "$context" --platform-namespace "$platform" "${cases[@]}" \
+        --blue-vcluster release-a --red-vcluster release-b --blue-kubeconfig "$workspace/tenants/release-a.kubeconfig" \
+        --red-kubeconfig "$workspace/tenants/release-b.kubeconfig" --artifacts "$artifacts/acceptance"
+    if [[ $suite == smoke ]]; then exit 0; fi
+    python3 hack/e2e/vcluster-scale.py --context "$context" --platform-namespace "$platform" --replicas-per-worker 1 \
         --tenant "release-a=$workspace/tenants/release-a.kubeconfig" --tenant "release-b=$workspace/tenants/release-b.kubeconfig" \
-        --tenant "release-c=$workspace/tenants/release-c.kubeconfig" --artifacts "$artifacts/worker-$mode"
-done
-bash hack/e2e/kind-vcluster-restore.sh "$context" release-c "$workspace/tenants/release-c.kubeconfig" > "$artifacts/restore.log" 2>&1
+        --tenant "release-c=$workspace/tenants/release-c.kubeconfig" --artifacts "$artifacts/traffic"
+    for mode in reply-revocation vip-reuse; do
+        python3 hack/e2e/service-policy.py --context "$context" --tenants release-a release-b "--$mode" |
+            tee "$artifacts/$mode.log"
+    done
+fi
+
+if [[ $suite != isolation ]]; then
+    for mode in graceful abrupt; do
+        python3 hack/e2e/kind-worker-lifecycle.py --context "$context" --platform-namespace "$platform" --mode "$mode" \
+            --tenant "release-a=$workspace/tenants/release-a.kubeconfig" --tenant "release-b=$workspace/tenants/release-b.kubeconfig" \
+            --tenant "release-c=$workspace/tenants/release-c.kubeconfig" --artifacts "$artifacts/worker-$mode"
+    done
+    bash hack/e2e/kind-vcluster-restore.sh "$context" release-c "$workspace/tenants/release-c.kubeconfig" > "$artifacts/restore.log" 2>&1
+fi
 kubectl --context "$context" -n "$platform" logs -l app=daemon --prefix --tail=-1 \
     | awk '/Kubernetes API usage/' > "$artifacts/node-api-usage.log"
 (

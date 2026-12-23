@@ -98,7 +98,7 @@ for conflict in podCIDR=10.247.0.0/16 hostAPIIPv4=192.0.2.99 vclusterExternalHos
     grep -Fq "conflicts with network.${conflict%%=*}" "$work/rejected"
 done
 
-# Test a local digest manifest and a fully pinned public release bundle.
+# Test local digest manifests and conflicting image settings.
 cat > "$work/images.json" <<EOF
 {"repository":"example/misokube","digests":{
     "daemon":"${MISOKUBE_DAEMON_IMAGE#*@}","orchestrator":"${MISOKUBE_ORCHESTRATOR_IMAGE#*@}",
@@ -123,7 +123,3 @@ MISOKUBE_IMAGES_FILE="$work/images.json" make render-helm > "$work/source.yaml"
 helm template misokube "$chart" --namespace misokube-system --include-crds \
     -f "$work/helm-values.yaml" > "$work/public.yaml"
 cmp "$work/source.yaml" "$work/public.yaml"
-
-python3 -B hack/install/check-release-bundle.py "$chart" "$work/images.json"
-python3 -B hack/install/test_publish_oci.py
-python3 -B hack/e2e/test_orchestrator_rollout.py

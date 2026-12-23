@@ -9,12 +9,19 @@ if [[ $# != 3 || ! $1 =~ ^(build|load)$ || ! $3 =~ ^[0-9a-f]{40}$ ]]; then
 fi
 directory=$2
 commit=$3
-components=(daemon orchestrator cni tenant-api)
+components=(cni daemon orchestrator tenant-api)
+
+checksums() {
+    local files=(source-commit) name
+    for name in "${components[@]}"; do files+=("./$name.tar"); done
+    sha256sum "${files[@]}"
+}
 
 if [[ $1 == load ]]; then
     cd -- "$directory"
     [[ $(cat source-commit) == "$commit" ]] || { echo 'Wrong image revision' >&2; exit 1; }
-    sha256sum --check --strict SHA256SUMS
+    # Require every component in the checksum list before loading any image.
+    checksums | cmp - SHA256SUMS
     for name in "${components[@]}"; do
         docker image load --input "$name.tar"
         docker image inspect "localhost/misokube/$name:ci-$commit" --format '{{.Id}}'
@@ -40,4 +47,4 @@ for name in "${components[@]}"; do
 done
 cd -- "$directory"
 printf '%s\n' "$commit" > source-commit
-sha256sum source-commit ./*.tar > SHA256SUMS
+checksums > SHA256SUMS
