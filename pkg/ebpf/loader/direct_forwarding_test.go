@@ -15,12 +15,12 @@ import (
 // Exercise the actual Service-aware programs with private, unpinned maps.
 // BPF_PROG_TEST_RUN supplies a loopback input device (ifindex 1) by default.
 type directFixture struct {
-	program          *ebpf.Program
-	packet           []byte
-	pods, identities *ebpf.Map
-	src, dst         uint32
-	source, dest     tcPodIDValue
-	identity         directIdentity
+	program                 *ebpf.Program
+	packet                  []byte
+	pods, identities, stats *ebpf.Map
+	src, dst                uint32
+	source, dest            tcPodIDValue
+	identity                directIdentity
 }
 
 func newDirectFixture(t testing.TB, hook, tenant string) *directFixture {
@@ -47,6 +47,7 @@ func newDirectFixture(t testing.TB, hook, tenant string) *directFixture {
 		}
 		t.Cleanup(func() { _ = node.Close() })
 		f.program, f.pods, outer = node.TcNodeIngress, node.TcPodIDs, node.TcDirectIds
+		f.stats = node.TcStats
 		f.source.VethIfindex, f.dest.VethIfindex = remote, 2
 	default:
 		t.Fatal("unknown hook", hook)

@@ -35,7 +35,7 @@ if [[ $mode == test ]]; then
     if grep -q '^nf_conntrack ' /proc/modules; then
         module_caps=(--cap-add SYS_ADMIN)
     fi
-    args=(-test.run '^TestIntegrationDirectForwarding$' -test.timeout 2m -test.v)
+    args=(-test.run '^TestIntegration(DirectForwarding|ReceiverDelivery)$' -test.timeout 2m -test.v)
     "${container[@]}" "${module_caps[@]}" "$image" /tests/loader.test "${args[@]}" | tee "$work/results"
 fi
 
@@ -53,7 +53,7 @@ case "$mode" in
     test)
         for suite in /tests/loader.test /tests/ebpfmanager.test; do
             run_map_tests "$suite" -test.v -test.run '^TestIntegration' \
-                -test.skip '^TestIntegrationDirectForwarding$' -test.timeout 2m
+                -test.skip '^TestIntegration(DirectForwarding|ReceiverDelivery)$' -test.timeout 2m
         done
         ;;
 esac
@@ -62,7 +62,8 @@ if [[ $mode == direct ]]; then
     grep -q '^--- PASS: TestDirectPolicyConcurrentRenewal ' "$work/results"
 elif grep -q '^--- SKIP:' "$work/results" ||
      ! grep -q '^--- PASS: TestIntegrationDirectForwarding ' "$work/results" ||
-     [[ $(grep -c '^--- PASS: TestIntegration' "$work/results") -lt 11 ]]; then
+     ! grep -q '^--- PASS: TestIntegrationReceiverDelivery ' "$work/results" ||
+     [[ $(grep -c '^--- PASS: TestIntegration' "$work/results") -lt 12 ]]; then
     echo 'Expected all loader and manager integration tests to execute.' >&2
     exit 1
 fi

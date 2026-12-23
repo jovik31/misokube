@@ -930,7 +930,10 @@ policy observations, timing and sanitized results together.
    inconclusive. Record client-only checks separately.
 3. **Locate the enforcing decision.** Correlate policy state, counters
    and receiving-side observations. A packet blocked at the sender cannot
-   demonstrate an independent receiver-side rejection. For a lease or
+   demonstrate an independent receiver-side rejection. The
+   [isolated receiver check](service-review-findings.md#independent-receiver-check)
+   exercises the program separately. Keep live worker and underlay
+   observations in the deployment record. For a lease or
    generation change, record when the deciding worker installed the new
    state or reached expiry.
 4. **Recheck after change.** Repeat affected cases when privileges, sync

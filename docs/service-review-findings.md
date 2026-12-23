@@ -33,6 +33,31 @@ selector-backed ClusterIP Services within the host and underlay trust boundary.
 [Acceptance cases](vcluster-service-specification.md#acceptance-checks) ·
 [Trust assumptions](vcluster-service-specification.md#deployment-trust-boundary)
 
+### Independent receiver check
+
+Run `bash hack/e2e/test-ebpf.sh` on a disposable Linux amd64 Docker host.
+[TestIntegrationReceiverDelivery](../pkg/ebpf/loader/receiver_integration_test.go)
+attaches the Service-aware node ingress program to loopback in a container
+with no external network. The test owns the only ingress filter and uses
+private maps. It marks the source as remote and the destination as local.
+No Pod filter can account for a denial in this setup.
+
+| Receiver map state | UDP observation | TCP observation | Ingress counters |
+| --- | --- | --- | --- |
+| Current identities, same tenant | Expected payload arrives | New connection delivers the expected payload | Packets observed, zero drops |
+| Current identities, different tenants | No datagram arrives | Dial and accept time out | Every observed packet drops |
+| Same tenant, expired source identity | No datagram arrives | Dial and accept time out | Every observed packet drops |
+
+The test restores a valid source and checks delivery on the same listener
+after each denial. A timeout without an ingress packet and a matching drop
+fails the test. The test logs the kernel program tag for comparison with
+`tc filter show dev misokube-vxlan0 ingress` on a worker.
+
+This checks the receiver decision for inner IPv4 packets. A matching tag
+does not establish the worker's map contents or prove that a particular
+denied packet reached its tunnel. Check live attachment, peer restrictions,
+cross-worker delivery and established connections separately.
+
 ### Automatic withdrawal and recovery
 
 In case S7 the client, Service and original backend stayed in place. The
@@ -299,7 +324,7 @@ claim.
 | Property | Evidence | Limits |
 | --- | --- | --- |
 | Tenant membership | Host registration and admission, unit tests of CNI binding after Pod label changes, live S12 for a Service label, and L2 admission checks. | Effective host permissions and admission exemptions depend on the deployment. The live cases cover only the tested changes. |
-| Cross-worker delivery | [Identity checks](threat-model.md#how-the-checks-compose), D1, S3, L2, routes and forwarding database checks. | The host and restricted underlay are trusted. A denial at the sender cannot demonstrate independent receiver rejection. The tests do not establish protection against every source impersonation, fragment or stale neighbor. |
+| Cross-worker delivery | [Identity checks](threat-model.md#how-the-checks-compose), [isolated receiver check](#independent-receiver-check), D1, S3, L2, routes and forwarding database checks. | The host and restricted underlay are trusted. A denial at the sender cannot demonstrate rejection at a deployed receiver. The tests do not establish protection against every source impersonation, fragment or stale neighbor. |
 | Shared and external paths | [Traffic coverage](threat-model.md#traffic-coverage), tenant DNS, host DNS opt-in, virtual API checks, and denial of host API and metrics access. | Host networking, external exposure and hairpin cases have limited coverage. Application authorization and side channels fall outside the network claim. |
 | Service revocation | [Automatic withdrawal](#automatic-withdrawal-and-recovery) and the [Cilium comparison](#comparison-with-cilium). | The held replies targeted the original client. Neither configuration showed cross-tenant delivery in the pilot. The difference concerns the lifetime of an allocation. The comparison cannot establish that other systems lack an equivalent mechanism. |
 | Churn and recovery | [Map layout](threat-model.md#what-protects-the-enforcement-state), [recovery behavior](vcluster-service-specification.md#reconciliation-and-recovery), L1–L4 and worker membership changes. | The runs do not establish behavior at capacity, full Tenant deletion and recreation, mixed-version recovery or IPv6 support. |
