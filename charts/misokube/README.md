@@ -422,6 +422,7 @@ hostctl delete "tenant/$PROBE" --timeout=1m
 | --- | --- |
 | Checksum or file mismatch | Stop before extraction. Request a fresh package and a separately verified pin from the distributor. |
 | Automatic setup fails | Read `kubectl --context "$HOST" -n misokube-system logs misokube-helm-setup`. Check the API address, Pod CIDR, existing credentials and CNI state. The CRD and namespace can exist even after preflight fails. |
+| Helm test gets a refused connection to port 6443 after a restart | Compare `network.kubernetesAPIIPv4` in the installed values with the [host API endpoints](#find-your-cluster-settings). A former control-plane IP can now belong to a worker. Verify the address against the API certificate, correct the site file and apply the same chart version with the existing settings. Rerun the Helm test and verify any existing vCluster syncers separately. |
 | Tenant remains unassigned | Check `kubectl --context "$HOST" top nodes` and worker eligibility. The Helm test can pass before node metrics are available. |
 | CNI installer fails | Check its logs, existing CNI configurations, mounted host paths, kernel BTF and image pull events. |
 | Worker stays ineligible | Check agent logs, API reachability, clocks and policy Leases. Keep readiness labels and taints under controller management. |
