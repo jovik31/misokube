@@ -93,11 +93,13 @@ hadolint-docker:
 kube-linter-docker:
 	docker run --rm -v "$$PWD":/repo $(KUBELINTER_IMG) lint /repo/config
 
-.PHONY: unit
-unit:
+.PHONY: unit unit-scripts
+unit: unit-scripts
 	$(GO) test -race -count=1 -skip '^TestIntegration' ./...
 	cd tenant-api/tenant-api && $(GO) test -race -count=1 -skip '^TestIntegration' ./...
-	python3 -B hack/install/test_public_release.py
-	python3 -B hack/install/test_verify_images.py
-	python3 -B -m unittest hack/e2e/test_vcluster_forwarding.py
-	python3 -B hack/e2e/test_worker_join.py
+
+unit-scripts:
+	python3 -B -m unittest discover -s hack/install -p 'test_*.py'
+	python3 -B -m unittest discover -s hack/e2e -p 'test_*.py'
+	bash hack/ci/test-select-suite.sh
+	bash hack/ci/test-artifacts.sh

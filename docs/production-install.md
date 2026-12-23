@@ -615,29 +615,63 @@ can run against vClusters you already provisioned with the Tenant API.
 
 ## Continuous integration
 
-Pushes and pull requests skip CI when every changed file is under `docs/`
-or has the `.md` extension. Changes that also touch other files run the
-usual checks. Merge queue checks and manual rehearsals always run.
+Use **CI** for validation and **Release rehearsal** for a release candidate.
+Both use the same test stages. Only a manual release request on `main` can
+publish to Docker Hub. Each full run tests isolation and recovery on independent
+clusters so either job can be retried on its own.
 
-The [CI workflow](../.github/workflows/ci.yml) calls separate workflows.
-The first four run in parallel. Each later stage requires the preceding
-checks to pass.
+```mermaid
+flowchart TD
+    CI[CI] --> Scope[Select modules and suite]
+    CI --> Lint[Lint]
+    CI --> Vet[Vet and generated clients]
+    Scope --> Security[Secrets and Go security]
+    Scope --> Unit[Unit tests and coverage]
+    Lint & Vet & Security & Unit --> Integration[IPAM and eBPF / Helm and installer]
+    Integration -->|Deployment required| Build[Build and scan four images]
+    Build -->|Smoke| Smoke[Two tenants]
+    Build -->|Full| Isolation[Isolation and revocation]
+    Build -->|Full| Recovery[Worker lifecycle and restore]
+    Isolation & Recovery -->|Manual release with publish on main| Compare[Compare public tags]
+    Compare -->|New images or chart| Publish[Protected publication]
+    Publish -->|New chart digest| Verify[Anonymous install on clean kind]
+```
 
-| Workflow | Checks |
+| Event | Automatic and requested checks |
 | --- | --- |
-| [Lint](../.github/workflows/lint.yml) | Go formatting, Staticcheck on handwritten packages, actionlint, Bash syntax, ShellCheck, Python compilation, Ruff, YAML parsing and duplicate keys, Clang for both eBPF variants and BuildKit Dockerfile checks |
-| [Vet](../.github/workflows/vet.yml) | Go vet, module verification, tidy checks in both modules, regeneration and drift checks for Kubernetes clients |
-| [Credential scan](../.github/workflows/credential-scan.yml) | Gitleaks on the source tree, introduced commits for Git events and checks for ignored credential paths |
-| [Unit](../.github/workflows/unit.yml) | Both Go modules with the race detector and coverage summaries, offline tests for publication, forwarding and worker joins |
-| [Integration](../.github/workflows/integration.yml) | IPAM persistence, live eBPF, strict Helm lint, negative inputs and parity with the direct installer for private and public images |
-| [Build](../.github/workflows/build.yml) | Four Linux amd64 archives, SHA-256 checksums and the commit used to build them |
-| [End to end](../.github/workflows/e2e.yml) | Load those archives and verify real tenant traffic on kind |
+| Feature branch push | Gitleaks only. Open a PR or dispatch **CI** for the test pipeline. |
+| Documentation-only PR or branch push | No automatic run when every change matches `docs/**` or `**/*.md`. |
+| PR limited to Go test sources or offline Python tests, optionally with docs | Stops after integration. |
+| Other PR, merge queue or push to `main` | Build and smoke. A PR changing suite selection, image transfer, release or lifecycle drivers runs the full suite. |
+| Manual **CI** or **Release rehearsal** | Build and full suite. Publication is off by default. |
 
-Branch pushes outside `main` run through integration. Pull requests,
-merge groups and pushes to `main` also build and run end-to-end tests.
-The default is the smoke suite. Pull requests changing the release driver,
-worker lifecycle, restore script or release workflow run the full suite.
-Manual rehearsals always run the full suite.
+[Suite selection](../hack/ci/select-suite.sh) uses both sides of PR renames.
+A PR confined to the core or Tenant API module runs that module's Go race
+and security jobs. Shared or unknown paths, merged revisions and manual runs
+check both modules. Vet, lint, secret detection, offline script tests and
+integration cover the whole repository. New PR revisions supersede older
+runs for the same PR. Releases serialize per ref.
+
+| Workflow | Responsibility |
+| --- | --- |
+| [CI](../.github/workflows/ci.yml) | Select the jobs, enforce dependencies and cancel superseded PR runs. |
+| [Lint](../.github/workflows/lint.yml) | Go formatting, Staticcheck, actionlint, Bash, ShellCheck, Python, Ruff, YAML, eBPF C and Dockerfiles. |
+| [Go verification](../.github/workflows/vet.yml) | Vet, module verification, tidy checks and Kubernetes client regeneration. |
+| [Security](../.github/workflows/security.yml) | Gitleaks checks ignored paths, the source tree and introduced commits on Git events. Run govulncheck and Gosec by module. |
+| [Unit](../.github/workflows/unit.yml) | Race tests, per-function coverage reports and offline installer, release and test harness checks. |
+| [Integration](../.github/workflows/integration.yml) | IPAM persistence and live eBPF in one job. Helm lint, installer parity and release bundle integrity in another. |
+| [Build](../.github/workflows/build.yml) | Build all four Linux amd64 images once and scan the exported archives with Trivy. |
+| [End to end](../.github/workflows/e2e.yml) | Install the integration chart and build archives after verifying the commit and checksums. Run smoke or both full jobs. |
+| [Release rehearsal](../.github/workflows/release-rehearsal.yml) | Request full CI and optionally promote a passing revision. |
+| [Publish](../.github/workflows/publish.yml) | Compare tested image IDs, publish missing images and optionally publish the pinned OCI chart. |
+| [Verify release](../.github/workflows/verify-release.yml) | Install the public digest without publisher credentials and check live networking and admission. |
+
+Gitleaks findings and failed scanner execution block CI. Existing dependency
+and code findings need triage. Reachable Go advisories, high-confidence
+high-severity Gosec findings and high or critical Trivy findings generate
+warnings. A green run can include these warnings. Review the security and
+build logs before publishing. Coverage is reported per module without a
+minimum threshold.
 
 The unit suite excludes tests named `TestIntegration*`. CI runs the
 kernel integration tests separately with `bash hack/e2e/test-ebpf.sh` and
@@ -666,8 +700,8 @@ and backend delivery, with successful same-tenant probes before and after.
 DNS probes separately check resolution and lack of cross-tenant replies.
 
 To reproduce the checks, use a clean commit and the tools listed above.
-The offline chart test also requires PyYAML. The lint workflow lists tool
-versions. Use new output directories.
+The offline script and chart checks require PyYAML 6.0.2.
+The lint workflow lists tool versions. Use new output directories.
 
 ```bash
 mkdir -p artifacts
@@ -676,6 +710,7 @@ make verify-modules vet unit
 go test -race -count=1 -run '^TestIntegration' ./internal/nodeipam
 bash hack/e2e/test-ebpf.sh
 bash hack/install/test-chart.sh artifacts/checked-chart
+python3 -B hack/install/check-release-bundle.py artifacts/checked-chart/misokube-*.tgz
 bash hack/e2e/kind-release.sh --smoke artifacts/ci-smoke
 ```
 
@@ -694,8 +729,11 @@ Service responses. Discard the lab after testing.
 bash hack/e2e/kind-hardening.sh --disposable misokube-lab
 ```
 
-The CI run provides `misokube-helm-<sha>` with the chart, source revision
-and checksums, and `misokube-smoke-<sha>` with traffic results when available.
+The `misokube-helm-<sha>` artifact contains the chart, revision and checksums.
+Smoke evidence is in `misokube-smoke-<sha>`. Full runs produce
+`misokube-isolation-<sha>` and `misokube-recovery-<sha>`. Reproduce either
+group with `--isolation` or `--recovery` in place of `--smoke`. Omitting
+the flag runs both groups sequentially in one disposable cluster.
 Use trusted runs and check `source-commit` and `sha256sum --check SHA256SUMS`
 before using a chart with your own pinned images. The chart artifact contains
 no published image references. For public deployments, download the matching

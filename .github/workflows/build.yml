@@ -16,6 +16,24 @@ jobs:
           persist-credentials: false
       - name: Export images from the tested revision
         run: bash hack/e2e/release-images.sh build "$RUNNER_TEMP/images" "$GITHUB_SHA"
+      - name: Scan the four exported images for high and critical vulnerabilities
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o trivy.tgz \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo 'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tgz' | sha256sum --check
+          tar -xzf trivy.tgz trivy
+          ./trivy image --download-db-only --no-progress
+          for image in images/*.tar; do
+            status=0
+            ./trivy image --input "$image" --scanners vuln --skip-db-update --no-progress \
+              --severity HIGH,CRITICAL --exit-code 3 || status=$?
+            case $status in
+              0) ;;
+              3) echo "::warning::Review Trivy findings for $image" ;;
+              *) exit "$status" ;;
+            esac
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: misokube-images-${{ github.sha }}

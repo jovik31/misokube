@@ -113,11 +113,11 @@ retain `bootstrap: external` when upgrading to the new chart. The
 [source-based workflow](docs/production-install.md#install-with-helm)
 also uses that mode.
 
-The [CI workflow](.github/workflows/ci.yml) skips documentation-only pushes
-and pull requests. For other changes it runs lint, vet, credential scans
-and unit tests before integration tests. Pull requests also build all four
-images and test them on three kind workers with real vClusters.
-[Run the checks locally or get the CI chart](docs/production-install.md#continuous-integration).
+[CI](.github/workflows/ci.yml) runs on pull requests, merges through the
+queue and pushes to `main`. Other branch pushes run only a credential scan.
+Documentation-only PRs and pushes skip both. Run **CI** manually for a full branch check.
+The separate **Release rehearsal** workflow is the only entry point for
+publication. [Test selection, job dependencies and local commands](docs/production-install.md#continuous-integration).
 
 - [Download a release and verify the images](docs/production-install.md#public-docker-hub-releases)
 - [Operator installation, Helm and kind release rehearsal](docs/production-install.md)

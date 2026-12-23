@@ -1,12 +1,25 @@
-name: Credential scan
+name: Security
 
-on: workflow_call
+on:
+  # Scan pushed commits even when the branch never gets a pull request.
+  push:
+    branches-ignore: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+  workflow_call:
+    inputs:
+      modules:
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 jobs:
-  scan:
+  secrets:
+    if: github.event.deleted != true
+    name: Gitleaks
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -52,3 +65,45 @@ jobs:
             range="refs/remotes/origin/$DEFAULT_BRANCH..$HEAD_SHA"
           fi
           "$RUNNER_TEMP/gitleaks" git --log-opts="--diff-merges=first-parent $range" "${options[@]}"
+
+  go:
+    # Non-main pushes only run Gitleaks. CI supplies the module matrix.
+    if: github.event_name != 'push' || github.ref == 'refs/heads/main'
+    name: Go security (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.modules) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-go
+      - name: Install pinned scanners
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          go install github.com/securego/gosec/v2/cmd/gosec@v2.31.0
+      - name: Reachable vulnerabilities
+        working-directory: ${{ matrix.module }}
+        run: |
+          status=0
+          govulncheck ./... || status=$?
+          case $status in
+            0) ;;
+            3) echo "::warning::govulncheck found reachable advisories. Review the scan log." ;;
+            *) exit "$status" ;;
+          esac
+      - name: High severity, high confidence source findings
+        working-directory: ${{ matrix.module }}
+        run: |
+          report="$RUNNER_TEMP/gosec.json"
+          # Gosec walks nested modules even when go list would stop.
+          flags=()
+          if [[ -d tenant-api/tenant-api ]]; then flags+=(-exclude-dir=tenant-api); fi
+          gosec "${flags[@]}" -exclude-generated -severity high -confidence high -no-fail -fmt=json -out="$report" ./...
+          jq -e '(.Stats.files > 0) and (."Golang errors" | length == 0) and (.Stats.found == (.Issues | length))' "$report"
+          jq -r '.Issues[] | [.rule_id, .file, .line, .details] | @tsv' "$report"
+          count=$(jq -er '.Stats.found' "$report")
+          if (( count )); then echo "::warning::Gosec reported $count findings. Review the scan log."; fi

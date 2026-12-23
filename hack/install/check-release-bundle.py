@@ -64,7 +64,7 @@ def check_automatic_bootstrap(rendered):
                         raise RuntimeError("Helm test requires read-only checks without Secret access")
 
 
-def check(chart, source_images, work):
+def check(chart, work):
     # Simulate the operator's source archive. Only bootstrap and installer
     # files are present, so a direct render must use the packaged manifests.
     source = work / "source"
@@ -88,9 +88,11 @@ def check(chart, source_images, work):
         metadata["source_commit"] = "1" * 40
         package = repack(package, bundle.METADATA, json.dumps(metadata).encode())
     commit = metadata["source_commit"]
-    release = json.loads(source_images.read_text())
-    release["repository"] = public_release.REPOSITORY
-    release["source_commit"] = commit
+    release = {
+        "repository": public_release.REPOSITORY,
+        "source_commit": commit,
+        "digests": {name: f"sha256:{i:064x}" for i, name in enumerate(bundle.dockerhub.COMPONENTS, 1)},
+    }
     refs = bundle.dockerhub.release_images(release)
     values = {"images": {name: refs[key] for name, key in bundle.COMPONENTS.items()}}
     original = {"source-commit": f"{commit}\n".encode(), "images.json": json.dumps(release).encode(),
@@ -109,8 +111,12 @@ def check(chart, source_images, work):
         return bundle.digest(sums.read_bytes())
 
     def run(mode, *, expect=None, **options):
-        env = dict(os.environ, MISOKUBE_IMAGES_FILE=str(manifest), CAPTURE=str(work), SOURCE=str(source))
-        env.pop("MISOKUBE_SOURCE_COMMIT", None)
+        env = dict(os.environ, MISOKUBE_IMAGES_FILE=str(manifest), CAPTURE=str(work), SOURCE=str(source),
+                   MISOKUBE_POD_CIDR="10.244.0.0/16", VCLUSTER_HOST_API_IP="10.80.1.10",
+                   VCLUSTER_EXTERNAL_HOST="vclusters.example.invalid")
+        for key in (*bundle.COMPONENTS.values(), "MISOKUBE_SOURCE_COMMIT", "MISOKUBE_HELM_CHART",
+                    "MISOKUBE_IMAGE_PULL_SECRET"):
+            env.pop(key, None)
         env["MISOKUBE_RELEASE_SHA256"] = bundle.digest(sums.read_bytes())
         env.update(options)
         args = ["bash", scripts / "production.sh", mode]
@@ -203,4 +209,4 @@ def check(chart, source_images, work):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
-        check(Path(sys.argv[1]), Path(sys.argv[2]), Path(directory))
+        check(Path(sys.argv[1]), Path(directory))
