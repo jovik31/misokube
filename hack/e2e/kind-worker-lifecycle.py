@@ -226,6 +226,11 @@ def lifecycle(original, expected, baseline, created, failures):
             if ipaddress.ip_address(item['pods'][name]['ip']) not in ipaddress.ip_network(cidr):
                 raise RuntimeError(f'{name} did not receive an IP from the joined worker Pod CIDR')
     measure_stage('joined', added, failures)
+    if os.environ.get('MISOKUBE_KUBE_PROXY_MODE') == 'nftables':
+        # Include the newly joined node while it has active Service traffic.
+        checker = Path(__file__).with_name('kind-nftables.py')
+        hooks = review.command(('python3', checker, '--name', cluster), timeout=90)
+        (artifacts / 'joined-nftables.log').write_text(hooks + '\n')
 
     moving_tenant = tenants[0]
     move_ns = f'{review.NS}-move'

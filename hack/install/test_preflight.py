@@ -23,23 +23,36 @@ case " $* " in
 esac
 """)
             kubectl.chmod(0o700)
-            for expected, config, allow in (
-                (None, 'mode: ""', True),
-                (None, "clusterCIDR: 10.244.0.0/16", True),
-                ("iptables", "mode: iptables", True),
-                ("nftables", 'iptables:\n  masqueradeBit: 14\nmode: "nftables" # native', True),
-                ("nftables", '{"mode":"nftables"}', True),
-                (None, "mode: nftables", False),
-                ("iptables", "mode: nftables", False),
-                ("nftables", "mode: iptables", False),
-                ("nftables", "mode: ''", False),
-                ("ipvs", "mode: ipvs", False),
-                (None, "mode: ipvs", False),
-                (None, "mode: nftables\nmode: iptables", False),
-                (None, "mode:\n  nftables", False),
-                (None, "mode: iptables#invalid", False),
-                (None, '{"mode":"nftables","mode":"iptables"}', False),
-                (None, "", False),
+            for expected, config, observed in (
+                (None, 'mode: ""', "iptables"),
+                (None, "mode: iptables", "iptables"),
+                (None, "mode: nftables", "nftables"),
+                ("auto", "mode: iptables\nnftables:\n  masqueradeBit: null", "iptables"),
+                ("auto", "mode: nftables", "nftables"),
+                ("", "mode: nftables", "nftables"),
+                (None, "clusterCIDR: 10.244.0.0/16", "iptables"),
+                ("iptables", "mode: iptables", "iptables"),
+                ("nftables", 'iptables:\n  masqueradeBit: 14\nmode: "nftables" # native', "nftables"),
+                ("nftables", '{"mode":"nftables"}', "nftables"),
+                ("nftables", "clusterCIDR: 10.244.0.0/16", None),
+                ("auto", "mode: auto", None),
+                ("auto", "mode: ipvs", None),
+                (None, "mode: [nftables]", None),
+                ("auto", '{"mode":false}', None),
+                ("auto", '{"mode":', None),
+                ("auto", "{}", None),
+                ("invalid", "mode: iptables", None),
+                ("iptables", "mode: nftables", None),
+                ("nftables", "mode: iptables", None),
+                ("nftables", "mode: ''", None),
+                ("ipvs", "mode: ipvs", None),
+                (None, "mode: ipvs", None),
+                (None, "mode: nftables\nmode: iptables", None),
+                (None, "mode:\n  nftables", None),
+                (None, "mode:nftables", None),
+                (None, "mode: iptables#invalid", None),
+                (None, '{"mode":"nftables","mode":"iptables"}', None),
+                (None, "", None),
             ):
                 with self.subTest(expected=expected, config=config):
                     env = {"PATH": work + os.pathsep + os.environ["PATH"],
@@ -48,6 +61,8 @@ esac
                         env["MISOKUBE_KUBE_PROXY_MODE"] = expected
                     result = subprocess.run(["bash", Path(__file__).with_name("preflight.sh"), "offline", "10.244.0.0/16"],
                                             text=True, capture_output=True, env=env)
-                    self.assertEqual(result.returncode == 0, allow, result.stderr)
-                    if not allow:
+                    self.assertEqual(result.returncode == 0, observed is not None, result.stderr)
+                    if observed is not None:
+                        self.assertIn(f"kube-proxy mode {observed}", result.stdout)
+                    else:
                         self.assertRegex(result.stderr, "kube-proxy|MISOKUBE_KUBE_PROXY_MODE")

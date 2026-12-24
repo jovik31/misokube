@@ -66,28 +66,13 @@ if [[ "$failed" == 1 ]]; then
     exit 1
 fi
 
+# Only the operator's provisioning API uses the loopback port-forward. Test
+# each virtual API from the runner through the worker's actual HTTPS NodePort.
 for tenant in "$@"; do
-    python3 - "$stage/$tenant.json" "$stage/$tenant.kubeconfig" <<'PY'
-import json
-from pathlib import Path
-import sys
-
-result = json.loads(Path(sys.argv[1]).read_text())
-Path(sys.argv[2]).write_text(result["kubeconfig"])
-print(f'{result["tenant"]} assigned {result["endpoint"]}')
-PY
-    connected=false
-    for ((attempt=0; attempt<12; attempt++)); do
-        if kubectl --kubeconfig "$stage/$tenant.kubeconfig" --request-timeout=3s \
-            get namespace kube-system -o name > "$stage/access.log" 2>&1; then
-            connected=true
-            break
-        fi
-        sleep 2
-    done
-    if [[ "$connected" != true ]]; then
-        cat "$stage/access.log" >&2
-        exit 1
-    fi
+    python3 "$root/hack/e2e/kind-nodeport.py" "$context" "$tenant" "$stage" >> "$stage/nodeport.jsonl"
     install -m 0600 "$stage/$tenant.kubeconfig" "$destination/$tenant.kubeconfig"
+    printf '%s passed external HTTPS NodePort access and anonymous denial\n' "$tenant"
 done
+if [[ -n ${MISOKUBE_NODEPORT_EVIDENCE:-} ]]; then
+    install -m 0600 "$stage/nodeport.jsonl" "$MISOKUBE_NODEPORT_EVIDENCE"
+fi

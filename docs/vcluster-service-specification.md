@@ -101,9 +101,10 @@ the worker handles.
 
 The supported Service path covers selector-backed IPv4 ClusterIP Services
 over TCP and UDP with local and remote backends. Kubernetes selects the
-backend and performs NAT. The release rehearsal used vCluster 0.37.8 on
-Kubernetes 1.36.4 with kube-proxy in iptables mode.
-[Kubernetes Service proxy behavior](https://kubernetes.io/docs/reference/networking/virtual-ips/#proxy-mode-iptables) ·
+backend and performs NAT. The release rehearsal exercises vCluster 0.37.8
+on Kubernetes 1.36.4 with both nftables and iptables kube-proxy. The same
+MisoKube guard follows Service DNAT in both modes.
+[Kubernetes Service proxy behavior](https://kubernetes.io/docs/reference/networking/virtual-ips/#proxy-mode-nftables) ·
 [Release rehearsal](../hack/e2e/kind-release.sh)
 
 The Tenant API provisions one vCluster per dedicated host Namespace. Enrollment

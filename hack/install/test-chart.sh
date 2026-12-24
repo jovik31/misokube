@@ -60,13 +60,15 @@ helm template misokube "$chart" --namespace misokube-system -f "$work/helm-value
     -f charts/misokube/site.example.yaml --set-string bootstrap=automatic > "$work/example.yaml"
 grep -q 'VCLUSTER_EXTERNAL_HOST: "tenants.example.org"' "$work/example.yaml"
 grep -q 'VCLUSTER_HOST_API_IP: "192.0.2.10"' "$work/example.yaml"
-helm template misokube "$chart" --namespace misokube-system -f "$work/helm-values.yaml" \
-    --set-string bootstrap=automatic,network.kubeProxyMode=nftables --is-upgrade > "$work/nftables.yaml"
-python3 - "$work/example.yaml" "$work/nftables.yaml" <<'PY'
+for proxy in iptables nftables; do
+    helm template misokube "$chart" --namespace misokube-system -f "$work/helm-values.yaml" \
+        --set-string "bootstrap=automatic,network.kubeProxyMode=$proxy" --is-upgrade > "$work/$proxy.yaml"
+done
+python3 - "$work/example.yaml" "$work/iptables.yaml" "$work/nftables.yaml" <<'PY'
 import sys
 import yaml
 
-for path, mode in zip(sys.argv[1:], ("iptables", "nftables")):
+for path, mode in zip(sys.argv[1:], ("auto", "iptables", "nftables")):
     with open(path) as manifest:
         hooks = {item["metadata"]["name"]: item["spec"]["containers"][0]["env"]
                  for item in yaml.safe_load_all(manifest) if item and item["kind"] == "Pod"}

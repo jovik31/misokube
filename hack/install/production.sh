@@ -13,9 +13,9 @@ case "$mode" in
     *) usage ;;
 esac
 
-case "${MISOKUBE_KUBE_PROXY_MODE:-iptables}" in
-    iptables|nftables) ;;
-    *) echo 'MISOKUBE_KUBE_PROXY_MODE must be iptables or nftables' >&2; exit 2 ;;
+case "${MISOKUBE_KUBE_PROXY_MODE:-auto}" in
+    auto|iptables|nftables) ;;
+    *) echo 'MISOKUBE_KUBE_PROXY_MODE must be auto, iptables or nftables' >&2; exit 2 ;;
 esac
 
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -98,7 +98,7 @@ if [[ "$mode" == render-helm || "$mode" == install-helm ]]; then
         --set-string "images.cni=$MISOKUBE_CNI_IMAGE"
         --set-string "images.tenantAPI=$MISOKUBE_TENANT_API_IMAGE"
         --set-string "network.clusterPodCIDR=$MISOKUBE_POD_CIDR"
-        --set-string "network.kubeProxyMode=${MISOKUBE_KUBE_PROXY_MODE:-iptables}"
+        --set-string "network.kubeProxyMode=${MISOKUBE_KUBE_PROXY_MODE:-auto}"
         --set-string "network.kubernetesAPIIPv4=$VCLUSTER_HOST_API_IP"
         --set-string "network.tenantKubeconfigHost=$VCLUSTER_EXTERNAL_HOST"
         --set-string "imagePullSecret=${MISOKUBE_IMAGE_PULL_SECRET:-}"

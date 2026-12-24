@@ -34,6 +34,8 @@ case "$1" in
                 .github/workflows/ci.yml|.github/workflows/e2e.yml|.github/workflows/release-rehearsal.yml|\
                 .github/workflows/publish.yml|.github/workflows/verify-release.yml|.github/actions/cluster-tools/*|\
                 hack/ci/select-suite.sh|hack/ci/load-chart.sh|hack/e2e/kind-release*.sh|hack/e2e/kind-worker-lifecycle.py|\
+                hack/e2e/kind-nodeport.py|hack/e2e/kind-proxy-config.py|hack/e2e/kind-nftables.py|\
+                hack/install/preflight.sh|internal/bootstrap/checks.go|charts/misokube/templates/bootstrap.yaml|\
                 hack/e2e/kind-vcluster-restore.sh|hack/e2e/vcluster-*.py|hack/e2e/service-policy.py|\
                 hack/e2e/release-images.sh|config/cluster/kind_cluster_release.yaml)
                     suite=full; owner=both; break ;;
