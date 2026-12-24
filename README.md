@@ -125,6 +125,7 @@ publication. [Test selection, job dependencies and local commands](docs/producti
 - [Service packet paths](docs/vcluster-service-specification.md#control-plane-and-packet-path)
 - [Acceptance tests](docs/vcluster-service-specification.md#acceptance-checks)
 - [Packet authorization and worker routing](docs/forwarding.md)
+- [Local nftables kube-proxy experiment and grant lookup timings](docs/nftables-kube-proxy.md)
 - [Service decisions and packet counters](docs/vcluster-service-specification.md#inspect-a-decision)
 
 NodeAgents write Service policy decisions and reconciliation summaries to their

@@ -18,7 +18,13 @@ import (
 )
 
 // CheckHost runs before installation with only the host API available.
-func CheckHost(ctx context.Context, client kubernetes.Interface, cidr string, fresh bool) error {
+func CheckHost(ctx context.Context, client kubernetes.Interface, cidr, proxyMode string, fresh bool) error {
+	if proxyMode == "" {
+		proxyMode = "iptables"
+	}
+	if proxyMode != "iptables" && proxyMode != "nftables" {
+		return fmt.Errorf("unsupported kube-proxy mode %q", proxyMode)
+	}
 	network, err := netip.ParsePrefix(cidr)
 	if err != nil || !network.Addr().Is4() || network != network.Masked() || network.Bits() == 0 {
 		return fmt.Errorf("invalid Pod network %q", cidr)
@@ -72,16 +78,20 @@ func CheckHost(ctx context.Context, client kubernetes.Interface, cidr string, fr
 	if err != nil {
 		return err
 	}
-	var config struct {
-		Mode        string
-		ClusterCIDR string
-	}
+	var config map[string]any
 	raw := proxy.Data["config.conf"]
-	if raw == "" || yaml.Unmarshal([]byte(raw), &config) != nil || (config.Mode != "" && config.Mode != "iptables") {
-		return fmt.Errorf("expected kube-proxy in iptables mode")
+	if yaml.UnmarshalStrict([]byte(raw), &config) != nil || config == nil {
+		return fmt.Errorf("cannot read kube-proxy config.conf")
 	}
-	if config.ClusterCIDR != "" && config.ClusterCIDR != cidr {
-		return fmt.Errorf("kube-proxy clusterCIDR %s differs from %s", config.ClusterCIDR, cidr)
+	actual := config["mode"]
+	if actual == nil || actual == "" {
+		actual = "iptables"
+	}
+	if actual != proxyMode {
+		return fmt.Errorf("expected kube-proxy mode %s, found %v", proxyMode, actual)
+	}
+	if cluster := config["clusterCIDR"]; cluster != nil && cluster != "" && cluster != cidr {
+		return fmt.Errorf("kube-proxy clusterCIDR %v differs from %s", cluster, cidr)
 	}
 	return nil
 }
@@ -189,13 +199,13 @@ func matches(id, ref string) bool {
 	return ok && strings.HasPrefix(digest, "sha256:") && (id == digest || strings.HasSuffix(id, "@"+digest))
 }
 
-func Run(ctx context.Context, client kubernetes.Interface, action, cidr string, images map[string]string) error {
+func Run(ctx context.Context, client kubernetes.Interface, action, cidr, proxyMode string, images map[string]string) error {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	if action != "install" && action != "upgrade" && action != "test" {
 		return fmt.Errorf("unsupported chart action %q", action)
 	}
-	if err := CheckHost(ctx, client, cidr, action == "install"); err != nil {
+	if err := CheckHost(ctx, client, cidr, proxyMode, action == "install"); err != nil {
 		return err
 	}
 	if action == "test" {

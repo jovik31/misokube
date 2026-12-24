@@ -59,7 +59,7 @@ func host() *fake.Clientset {
 func TestRefuseIncompatibleHostBeforeWriting(t *testing.T) {
 	ctx := t.Context()
 	const network = "10.244.0.0/16"
-	if err := CheckHost(ctx, host(), network, true); err != nil {
+	if err := CheckHost(ctx, host(), network, "", true); err != nil {
 		t.Fatal(err)
 	}
 	for label, fn := range map[string]func(*v1.Node){
@@ -83,7 +83,7 @@ func TestRefuseIncompatibleHostBeforeWriting(t *testing.T) {
 				t.Fatal(err)
 			}
 			c.ClearActions()
-			if err = Run(ctx, c, "install", network, nil); err == nil {
+			if err = Run(ctx, c, "install", network, "", nil); err == nil {
 				t.Fatal("incompatible host passed")
 			}
 			for _, action := range c.Actions() {
@@ -92,7 +92,7 @@ func TestRefuseIncompatibleHostBeforeWriting(t *testing.T) {
 				}
 			}
 			if label == "existing CNI" {
-				if err = CheckHost(ctx, c, network, false); err != nil {
+				if err = CheckHost(ctx, c, network, "", false); err != nil {
 					t.Fatal("upgrade should allow existing MisoKube networking", err)
 				}
 			}
@@ -108,16 +108,50 @@ func TestProxyAndServiceCIDR(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, raw := range []string{"mode: ipvs", "mode: nftables", "clusterCIDR: 192.168.0.0/16", ""} {
-		cfg.Data["config.conf"] = raw
+	for _, tt := range []struct {
+		config, expected string
+		allow            bool
+	}{
+		{"mode: iptables", "", true},
+		{"mode: \"\"", "iptables", true},
+		{"clusterCIDR: 10.244.0.0/16", "iptables", true},
+		{"mode: nftables\nclusterCIDR: 10.244.0.0/16", "nftables", true},
+		{"mode: ipvs", "", false},
+		{"mode: ipvs", "ipvs", false},
+		{"mode: nftables", "", false},
+		{"mode: nftables", "iptables", false},
+		{"mode: iptables", "nftables", false},
+		{"mode: \"\"", "nftables", false},
+		{"mode: nftables\nmode: iptables", "iptables", false},
+		{"clusterCIDR: 192.168.0.0/16", "", false},
+		{"mode: nftables\nclusterCIDR: 192.168.0.0/16", "nftables", false},
+		{"", "", false},
+	} {
+		cfg.Data["config.conf"] = tt.config
 		if _, err = maps.Update(ctx, cfg, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		if CheckHost(ctx, client, "10.244.0.0/16", true) == nil {
-			t.Fatalf("accepted kube-proxy config %q", raw)
+		err = CheckHost(ctx, client, "10.244.0.0/16", tt.expected, true)
+		if (err == nil) != tt.allow {
+			t.Errorf("config %q, expected mode %q, want allow=%t, got error %v", tt.config, tt.expected, tt.allow, err)
 		}
 	}
-	if CheckHost(ctx, host(), "10.0.0.0/8", true) == nil {
+	if CheckHost(ctx, host(), "10.0.0.0/8", "", true) == nil {
 		t.Fatal("accepted overlapping Service network")
+	}
+}
+
+func TestProxyMismatchStopsEveryChartAction(t *testing.T) {
+	for _, action := range []string{"install", "upgrade", "test"} {
+		client := host()
+		err := Run(t.Context(), client, action, "10.244.0.0/16", "nftables", nil)
+		if err == nil || !strings.Contains(err.Error(), "expected kube-proxy mode nftables") {
+			t.Errorf("%s skipped proxy check: %v", action, err)
+		}
+		for _, call := range client.Actions() {
+			if call.GetVerb() != "get" && call.GetVerb() != "list" {
+				t.Fatalf("%s wrote to the cluster before verifying the proxy: %s", action, call.GetVerb())
+			}
+		}
 	}
 }

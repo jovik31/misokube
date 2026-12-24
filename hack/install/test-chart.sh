@@ -13,7 +13,7 @@ output=$(cd -- "$1" && pwd)
 export MISOKUBE_POD_CIDR=10.244.0.0/16
 export VCLUSTER_HOST_API_IP=10.80.1.10
 export VCLUSTER_EXTERNAL_HOST=vclusters.example.invalid
-unset MISOKUBE_HELM_CHART MISOKUBE_IMAGES_FILE MISOKUBE_IMAGE_PULL_SECRET MISOKUBE_RELEASE_SHA256
+unset MISOKUBE_HELM_CHART MISOKUBE_IMAGES_FILE MISOKUBE_IMAGE_PULL_SECRET MISOKUBE_RELEASE_SHA256 MISOKUBE_KUBE_PROXY_MODE
 # Reject reserved names and namespace collisions before contacting the API.
 for tenant in system blue; do
     status=0
@@ -60,6 +60,21 @@ helm template misokube "$chart" --namespace misokube-system -f "$work/helm-value
     -f charts/misokube/site.example.yaml --set-string bootstrap=automatic > "$work/example.yaml"
 grep -q 'VCLUSTER_EXTERNAL_HOST: "tenants.example.org"' "$work/example.yaml"
 grep -q 'VCLUSTER_HOST_API_IP: "192.0.2.10"' "$work/example.yaml"
+helm template misokube "$chart" --namespace misokube-system -f "$work/helm-values.yaml" \
+    --set-string bootstrap=automatic,network.kubeProxyMode=nftables --is-upgrade > "$work/nftables.yaml"
+python3 - "$work/example.yaml" "$work/nftables.yaml" <<'PY'
+import sys
+import yaml
+
+for path, mode in zip(sys.argv[1:], ("iptables", "nftables")):
+    with open(path) as manifest:
+        hooks = {item["metadata"]["name"]: item["spec"]["containers"][0]["env"]
+                 for item in yaml.safe_load_all(manifest) if item and item["kind"] == "Pod"}
+    for action in ("setup", "test"):
+        env = hooks[f"misokube-helm-{action}"]
+        if [v["value"] for v in env if v["name"] == "MISOKUBE_KUBE_PROXY_MODE"] != [mode]:
+            sys.exit(f"Expected {mode} for {action} hook")
+PY
 for secret in "" "misokube-dockerhub"; do
     MISOKUBE_IMAGE_PULL_SECRET="$secret" make render-production > "$work/misokube.yaml"
     helm template misokube "$chart" --namespace misokube-system --include-crds \
@@ -84,6 +99,12 @@ reject() {
 }
 reject --namespace default
 reject --namespace misokube-system --set-string bootstrap=unknown
+reject --namespace misokube-system --set-string network.kubeProxyMode=ipvs
+if MISOKUBE_KUBE_PROXY_MODE=ipvs bash hack/install/production.sh render-helm 2> "$work/rejected"; then
+    echo 'Installer accepted an unsupported kube-proxy mode' >&2
+    exit 1
+fi
+grep -Fq 'MISOKUBE_KUBE_PROXY_MODE' "$work/rejected"
 reject --namespace misokube-system --set-string bootstrap=automatic,secrets.tenantAPIAuth=other
 for bad in images.daemon=example/daemon:latest network.kubernetesAPIIPv4=127.0.0.1 \
     network.clusterPodCIDR=invalid network.tenantKubeconfigHost=https://node:31202 imagePullSecret=invalid/name; do

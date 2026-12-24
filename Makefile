@@ -11,6 +11,9 @@ KIND_CLUSTER_NAME ?= misokube-cluster
 KIND_CONTEXT      ?= kind-$(KIND_CLUSTER_NAME)
 KIND_CONFIG       ?= config/cluster/kind_cluster_deployment.yaml
 
+KIND_NFTABLES_NAME ?= misokube-nftables
+NFTABLES_KUBECONFIG := $(LOCALBIN)/$(KIND_NFTABLES_NAME).kubeconfig
+
 KIND_NODE_IMG        ?= kind-node-nettool:v1.33.1
 KIND_NODE_DOCKERFILE ?= hack/e2e/kind-node/Dockerfile
 
@@ -260,6 +263,18 @@ kind-e2e: ## Create cluster if needed, build/load images, and deploy complete lo
 	$(MAKE) kind-cluster
 	$(MAKE) kind-deploy
 	bash hack/e2e/kind-metrics.sh "$(KIND_CONTEXT)"
+
+.PHONY: kind-nftables-e2e kind-nftables-check
+kind-nftables-e2e: | $(LOCALBIN) ## Create a fresh local lab with native nftables kube-proxy
+	kind create cluster --name "$(KIND_NFTABLES_NAME)" --kubeconfig "$(NFTABLES_KUBECONFIG)" \
+		--config config/cluster/kind_cluster_nftables.yaml
+	$(MAKE) kind-deploy KIND_CLUSTER_NAME="$(KIND_NFTABLES_NAME)" KIND_CONTEXT="kind-$(KIND_NFTABLES_NAME)" \
+		KUBECONFIG="$(NFTABLES_KUBECONFIG)"
+	$(MAKE) kind-nftables-check
+	KUBECONFIG="$(NFTABLES_KUBECONFIG)" bash hack/e2e/kind-metrics.sh "kind-$(KIND_NFTABLES_NAME)"
+
+kind-nftables-check: ## Check the lab proxy mode, Service map and guard hook order on every node
+	KUBECONFIG="$(NFTABLES_KUBECONFIG)" python3 hack/e2e/kind-nftables.py --name "$(KIND_NFTABLES_NAME)"
 
 .PHONY: kind-e2e-fixtures
 kind-e2e-fixtures: kind-cluster-check ## Deploy E2E tenants and Pods, then wait until they are ready

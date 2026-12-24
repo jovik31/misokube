@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON(inputs.full && '["isolation","recovery"]' || '["smoke"]') }}
+        suite: ${{ fromJSON(inputs.full && '["isolation","recovery","nftables-isolation"]' || '["smoke"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,6 +26,12 @@ jobs:
       - uses: ./.github/actions/cluster-tools
         with:
           prepare-kind: true
+      - name: Install native nftables checker dependency
+        if: matrix.suite == 'nftables-isolation'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/proxy-check"
+          "$RUNNER_TEMP/proxy-check/bin/pip" install PyYAML==6.0.2
+          echo "$RUNNER_TEMP/proxy-check/bin" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: misokube-images-${{ github.sha }}
@@ -38,12 +44,14 @@ jobs:
         env:
           MISOKUBE_TEST_IMAGES: ${{ runner.temp }}/images
           MISOKUBE_TEST_CHARTS: ${{ runner.temp }}/charts
-          SUITE: ${{ matrix.suite }}
+          MISOKUBE_KUBE_PROXY_MODE: ${{ matrix.suite == 'nftables-isolation' && 'nftables' || 'iptables' }}
+          SUITE: ${{ matrix.suite == 'nftables-isolation' && 'isolation' || matrix.suite }}
         run: |
           bash hack/e2e/kind-release.sh "--$SUITE" "$RUNNER_TEMP/misokube-rehearsal"
           if [[ $SUITE != smoke ]]; then
             (cd "$RUNNER_TEMP/misokube-rehearsal" && sha256sum --strict --check SHA256SUMS)
           fi
+      # Only the default iptables isolation run supplies the promotion candidate.
       - name: Record tested image IDs and chart for promotion
         if: matrix.suite == 'isolation'
         run: python3 -B hack/install/public_release.py stage

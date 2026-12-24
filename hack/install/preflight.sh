@@ -25,6 +25,7 @@ k get endpointslices --all-namespaces -o json > "$workspace/endpoint-slices"
 python3 - "$workspace" "$pod_cidr" <<'PY'
 import ipaddress
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -43,12 +44,47 @@ services, = ipv4_services
 if services.overlaps(cluster) or api_vip not in services:
     sys.exit(f"Service CIDR {services}, API Service {api_vip}, and Pod CIDR {cluster} are inconsistent")
 
+expected = os.environ.get("MISOKUBE_KUBE_PROXY_MODE") or "iptables"
+if expected not in ("iptables", "nftables"):
+    sys.exit("MISOKUBE_KUBE_PROXY_MODE must be iptables or nftables")
 proxy = json.loads((root / "kube-proxy").read_text())["data"].get("config.conf", "")
-if not proxy:
+if not proxy.strip():
     sys.exit("Cannot read the kube-proxy config.conf")
-mode = re.search(r"^mode:[ \t]*([^#\n]*)", proxy, re.MULTILINE)
-if mode and mode.group(1).strip().strip('"\x27') not in ("", "iptables"):
-    sys.exit("MisoKube Service forwarding requires kube-proxy iptables mode")
+
+# kubeadm emits block YAML with plain top-level keys. Only accept a
+# single-line mode so an indented continuation cannot look like the default.
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        sys.exit("Duplicate field in kube-proxy config.conf")
+    return fields
+
+if proxy.lstrip().startswith("{"):
+    config = json.loads(proxy, object_pairs_hook=unique_fields)
+else:
+    fields = []
+    for line in proxy.splitlines():
+        line = re.sub(r"(^|\s)#.*$", "", line).rstrip()
+        if not line or (not fields and line == "---"):
+            continue
+        if line.startswith((" ", "- ")) and fields and fields[-1][0] != "mode":
+            continue
+        field = re.fullmatch(r"([a-zA-Z0-9_-]+)[ \t]*:(.*)", line)
+        if not field:
+            sys.exit("Expected kubeadm block YAML in kube-proxy config.conf")
+        key, value = field.groups()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        fields.append((key, value))
+    config = unique_fields(fields)
+if not config:
+    sys.exit("Cannot read the kube-proxy config.conf")
+actual = config.get("mode")
+if actual is None or actual == "":
+    actual = "iptables"
+if actual != expected:
+    sys.exit(f"Expected kube-proxy mode {expected}, found {actual}")
 
 nodes = json.loads((root / "nodes").read_text())["items"]
 if not nodes:

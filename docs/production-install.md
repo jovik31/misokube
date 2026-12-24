@@ -63,6 +63,7 @@ three network settings below and choose one image source.
 | `MISOKUBE_CNI_IMAGE` | Registry image reference with `@sha256:` digest |
 | `MISOKUBE_TENANT_API_IMAGE` | Registry image reference with `@sha256:` digest |
 | `MISOKUBE_POD_CIDR` | Host cluster's IPv4 Pod CIDR |
+| `MISOKUBE_KUBE_PROXY_MODE` | Expected host kube-proxy mode. Defaults to `iptables`. The `nftables` option is experimental. |
 | `VCLUSTER_HOST_API_IP` | Host API's IPv4 address reachable from the syncer on TCP 6443 |
 | `VCLUSTER_EXTERNAL_HOST` | DNS name or IPv4 address clients use for virtual API NodePorts |
 | `MISOKUBE_IMAGE_PULL_SECRET` | Optional name of an existing registry Secret in `misokube-system` |
@@ -74,6 +75,27 @@ For private images, both installers attach the named pull Secret to
 the DaemonSet and both Deployments. This also covers the CNI init container.
 Use a registry account with pull access only. The variable holds a Secret
 name and should never contain a token. Leave it unset for public pulls.
+
+### Experimental nftables kube-proxy profile
+
+On a test cluster already running native nftables kube-proxy, export
+`MISOKUBE_KUBE_PROXY_MODE=nftables` before `make preflight-production`,
+`make install-production` or `make install-helm`. With automatic Helm
+bootstrap, add `kubeProxyMode: nftables` under `network` in the site values
+and keep it for upgrades. Use a matching chart and orchestrator built from
+this revision.
+
+These settings check the host's kube-proxy ConfigMap. They leave the
+running proxy unchanged. An omitted or empty host mode means `iptables`.
+A mismatched mode stops preflight. The direct installer reads kubeadm's
+standard block YAML or JSON. Automatic Helm checks run on installation,
+upgrade and `helm test`.
+
+The [local experiment](nftables-kube-proxy.md) covers the IPv4 Service path.
+Verify the actual proxy rules and hook priorities on every node, and test
+tenant isolation, grant withdrawal, DNS and external NodePort access before
+considering wider deployment. The existing production qualification covers
+iptables kube-proxy.
 
 ### Prepare a new installation
 
