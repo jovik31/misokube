@@ -3,6 +3,7 @@ package servicepolicy
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -20,6 +21,8 @@ const (
 	guardAuthorize  = "authorize"
 	guardDNAT       = "authorize_dnat"
 	guardReplies    = "authorize_reply"
+	requestGrants   = "request_grants"
+	replyGrants     = "reply_grants"
 	localReplyCheck = "local_reply_check"
 	localBackends   = "local_backends"
 	localClients    = "local_clients"
@@ -170,12 +173,14 @@ func (g *Guard) Replace(ctx context.Context, policy Policy) (map[string]struct{}
 	// both VIP checks, conntrack and the live output-interface guard, but
 	// its cost should not include one rule per tenant with Service grants.
 	tx.Add(&knftables.Rule{Chain: guardAuthorize, Rule: "ct direction original ct status dnat goto " + guardDNAT})
+	grants := make(map[netip.Addr][]int)
 	for i, policy := range policy.Services {
 		if len(policy.Sources) == 0 || len(policy.Backends) == 0 {
 			continue
 		}
-		g.addTenantPolicy(tx, i, policy)
+		g.addGrantSets(tx, i, policy, grants)
 	}
+	addGrantDispatch(tx, grants)
 	g.addDropAttribution(tx, policy.observed)
 	// Use goto throughout. An unmatched DNAT must reach a terminal denial
 	// even when the grant list is empty or the source allows legacy egress.
@@ -328,7 +333,7 @@ func addGenerationChain(tx *knftables.Transaction, chain string, mark uint32) {
 	tx.Add(&knftables.Rule{Chain: chain, Rule: "goto " + dropStaleGeneration})
 }
 
-func (g *Guard) addTenantPolicy(tx *knftables.Transaction, index int, policy TenantPolicy) {
+func (g *Guard) addGrantSets(tx *knftables.Transaction, index int, policy TenantPolicy, grants map[netip.Addr][]int) {
 	sources := fmt.Sprintf("sources_%d", index)
 	replySources := fmt.Sprintf("reply_sources_%d", index)
 	backends := fmt.Sprintf("backends_%d", index)
@@ -362,6 +367,12 @@ func (g *Guard) addTenantPolicy(tx *knftables.Transaction, index int, policy Ten
 		default:
 			continue
 		}
+		// Each policy is visited once, even when it has multiple ports or
+		// backends for this VIP. Index only tuples we actually publish.
+		indices := grants[backend.VIP]
+		if len(indices) == 0 || indices[len(indices)-1] != index {
+			grants[backend.VIP] = append(indices, index)
+		}
 		frontend := [3]string{backend.VIP.String(), protocol, strconv.Itoa(int(backend.Port))}
 		if !seenFrontends[frontend] {
 			tx.Add(&knftables.Element{Set: frontends, Key: frontend[:]})
@@ -369,21 +380,64 @@ func (g *Guard) addTenantPolicy(tx *knftables.Transaction, index int, policy Ten
 		}
 		tx.Add(&knftables.Element{Set: backends, Key: append(frontend[:], backend.IP.String(), strconv.Itoa(int(backend.TargetPort)))})
 	}
-	tx.Add(&knftables.Rule{
-		Chain: guardDNAT,
-		Rule: fmt.Sprintf("meta l4proto { tcp, udp } "+
-			"iif . ip saddr @%s ct original ip daddr . meta l4proto . ct original proto-dst . ip daddr . th dport @%s "+
-			"goto %s", sources, backends, authorizeRequest),
-	})
-	tx.Add(&knftables.Rule{
-		Chain: classifyDNAT,
-		Rule: fmt.Sprintf("meta l4proto { tcp, udp } iif . ip saddr @%s "+
-			"ct original ip daddr . meta l4proto . ct original proto-dst @%s goto %s", sources, frontends, dropBackend),
-	})
-	tx.Add(&knftables.Rule{
-		Chain: guardReplies,
-		Rule: fmt.Sprintf("meta l4proto { tcp, udp } ct original ip saddr @%s "+
-			"ct original ip daddr . meta l4proto . ct original proto-dst . ct reply ip saddr . ct reply proto-src @%s goto %s",
-			replySources, backends, guardGeneration),
-	})
+}
+
+// The original VIP selects candidate grants in both directions. It never
+// authorizes a packet. VIPs with the same grants share a pair of chains.
+func addGrantDispatch(tx *knftables.Transaction, grants map[netip.Addr][]int) {
+	if len(grants) == 0 {
+		return
+	}
+	tx.Add(&knftables.Map{Name: requestGrants, Type: "ipv4_addr : verdict"})
+	tx.Add(&knftables.Map{Name: replyGrants, Type: "ipv4_addr : verdict"})
+	tx.Add(&knftables.Rule{Chain: guardDNAT, Rule: "ct original ip daddr vmap @" + requestGrants})
+	tx.Add(&knftables.Rule{Chain: guardReplies, Rule: "ct original ip daddr vmap @" + replyGrants})
+
+	chains := make(map[string]int)
+	for _, vip := range slices.SortedFunc(maps.Keys(grants), netip.Addr.Compare) {
+		indices := grants[vip]
+		key := fmt.Sprint(indices)
+		id, exists := chains[key]
+		if !exists {
+			id = len(chains)
+			chains[key] = id
+		}
+		request, reply := fmt.Sprintf("request_%d", id), fmt.Sprintf("reply_%d", id)
+		if !exists {
+			addGrantChains(tx, request, reply, indices)
+		}
+		tx.Add(&knftables.Element{Map: requestGrants, Key: []string{vip.String()}, Value: []string{"goto " + request}})
+		tx.Add(&knftables.Element{Map: replyGrants, Key: []string{vip.String()}, Value: []string{"goto " + reply}})
+	}
+}
+
+func addGrantChains(tx *knftables.Transaction, request, reply string, indices []int) {
+	tx.Add(&knftables.Chain{Name: request})
+	tx.Add(&knftables.Chain{Name: reply})
+	// Keep each source set paired with its own backend set. Combining two
+	// grants for a shared VIP could authorize a source for the other backend.
+	for _, i := range indices {
+		tx.Add(&knftables.Rule{
+			Chain: request,
+			Rule: fmt.Sprintf("meta l4proto { tcp, udp } "+
+				"iif . ip saddr @sources_%d ct original ip daddr . meta l4proto . ct original proto-dst . ip daddr . th dport @backends_%d "+
+				"goto %s", i, i, authorizeRequest),
+		})
+		tx.Add(&knftables.Rule{
+			Chain: reply,
+			Rule: fmt.Sprintf("meta l4proto { tcp, udp } ct original ip saddr @reply_sources_%d "+
+				"ct original ip daddr . meta l4proto . ct original proto-dst . ct reply ip saddr . ct reply proto-src @backends_%d goto %s",
+				i, i, guardGeneration),
+		})
+	}
+	// Attribute a backend mismatch only after all candidate grants failed.
+	for _, i := range indices {
+		tx.Add(&knftables.Rule{
+			Chain: request,
+			Rule: fmt.Sprintf("meta l4proto { tcp, udp } iif . ip saddr @sources_%d "+
+				"ct original ip daddr . meta l4proto . ct original proto-dst @frontends_%d goto %s", i, i, dropBackend),
+		})
+	}
+	tx.Add(&knftables.Rule{Chain: request, Rule: "goto " + classifyDNAT})
+	tx.Add(&knftables.Rule{Chain: reply, Rule: "goto " + dropReplyGrant})
 }

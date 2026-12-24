@@ -27,10 +27,18 @@ Two checks apply to direct traffic.
   The map format, lease lookups and expiry checks stay the same.
 * The [worker guard](../internal/servicepolicy/guard.go) checks the source
   lease and separates replies before sending original, translated traffic
-  to the Service grant rules. A direct request skips that scan. The number
+  to the Service grant rules. A direct request skips those rules. The number
   of rules it visits in MisoKube's authorization chain is independent of
   the number of grants. This says nothing about total packet-processing
   time, host firewall rules, kube-proxy or the cost of a translated request.
+
+For translated requests and marked replies, the guard looks up the original
+ClusterIP in `request_grants` or `reply_grants`. Each verdict selects the
+candidate grants for that VIP. Each candidate checks its own source set and
+the complete original and translated tuples. A match still requires the
+current allocation generation and applicable interface checks. A missing
+entry or no matching grant leads to a drop. Empty snapshots omit both maps
+and keep the terminal drops. The index works with either kube-proxy mode.
 
 ## What happens on a worker
 
