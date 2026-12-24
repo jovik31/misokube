@@ -75,6 +75,22 @@ func TestDirectAuthorizationIndependentOfServiceGrants(t *testing.T) {
 			len(reply) != 4 || reply[2].Rule != "ct original ip daddr vmap @"+replyGrants {
 			t.Fatalf("expected one dispatch per direction for %d groups", n)
 		}
+		lastPolicy := snapshot.Services[n-1]
+		lastSource, lastVIP := lastPolicy.Sources[0], lastPolicy.Backends[0].VIP.String()
+		if nft.Table.Sets["sources_by_vip"].FindElement(fmt.Sprint(lastSource.IfIndex), lastSource.IP.String(), lastVIP) == nil ||
+			nft.Table.Sets["reply_sources_by_vip"].FindElement(lastSource.IP.String(), lastVIP) == nil {
+			t.Fatal("missing VIP-bound source keys")
+		}
+		if n > 1 {
+			firstVIP := snapshot.Services[0].Backends[0].VIP.String()
+			if nft.Table.Sets["sources_by_vip"].FindElement(fmt.Sprint(lastSource.IfIndex), lastSource.IP.String(), firstVIP) != nil ||
+				nft.Table.Sets["reply_sources_by_vip"].FindElement(lastSource.IP.String(), firstVIP) != nil {
+				t.Fatal("compaction granted a source access to a different VIP")
+			}
+			if nft.Table.Chains["request_1"] != nil || nft.Table.Chains["reply_1"] != nil {
+				t.Fatal("single-scope grants should share one pair of chains")
+			}
+		}
 		for _, name := range []string{requestGrants, replyGrants} {
 			entries, err := nft.ListElements(t.Context(), "map", name)
 			if err != nil || len(entries) != n {
@@ -87,7 +103,7 @@ func TestDirectAuthorizationIndependentOfServiceGrants(t *testing.T) {
 			}
 			chain := nft.Table.Chains[strings.TrimPrefix(entry.Value[0], "goto ")]
 			if chain == nil || len(chain.Rules) == 0 ||
-				!strings.Contains(chain.Rules[0].Rule, fmt.Sprintf("@backends_%d goto ", n-1)) {
+				!strings.Contains(chain.Rules[0].Rule, "@backends_by_vip goto ") {
 				t.Fatalf("%s did not directly select grant %d", name, n-1)
 			}
 		}
@@ -134,7 +150,7 @@ func TestGuardWithholdsOnlyTheExhaustedVIP(t *testing.T) {
 	}
 	for _, entry := range []struct{ kind, name string }{
 		{"map", generationMap}, {"map", requestGrants}, {"map", replyGrants},
-		{"set", localBackends}, {"set", "backends_0"},
+		{"set", localBackends}, {"set", "backends_by_vip"},
 	} {
 		elements, err := nft.ListElements(ctx, entry.kind, entry.name)
 		if err != nil || len(elements) != 1 || elements[0].Key[0] != active.String() {
@@ -184,10 +200,10 @@ func TestGuardInstallsTenantServicePolicy(t *testing.T) {
 	if _, err := guard.Replace(ctx, snapshot); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := nft.ListElements(ctx, "set", "sources_0"); err != nil || len(got) != 1 || !reflect.DeepEqual(got[0].Key, []string{"12", "10.244.0.5"}) {
+	if got, err := nft.ListElements(ctx, "set", "sources_by_vip"); err != nil || len(got) != 1 || !reflect.DeepEqual(got[0].Key, []string{"12", "10.244.0.5", blueVIP.String()}) {
 		t.Fatalf("source elements = %v, %v", got, err)
 	}
-	if got, err := nft.ListElements(ctx, "set", "reply_sources_0"); err != nil || len(got) != 1 || !reflect.DeepEqual(got[0].Key, []string{"10.244.0.5"}) {
+	if got, err := nft.ListElements(ctx, "set", "reply_sources_by_vip"); err != nil || len(got) != 1 || !reflect.DeepEqual(got[0].Key, []string{"10.244.0.5", blueVIP.String()}) {
 		t.Fatalf("reply source elements = %v, %v", got, err)
 	}
 	if got, err := nft.ListElements(ctx, "set", localClients); err != nil || len(got) != 1 ||
@@ -198,7 +214,7 @@ func TestGuardInstallsTenantServicePolicy(t *testing.T) {
 		!reflect.DeepEqual(got[0].Key, []string{"10.96.0.42", "10.244.1.5", "15", `"veth-backend"`}) {
 		t.Fatalf("local backend elements = %v, %v", got, err)
 	}
-	backends, err := nft.ListElements(ctx, "set", "backends_0")
+	backends, err := nft.ListElements(ctx, "set", "backends_by_vip")
 	if err != nil || len(backends) != 2 {
 		t.Fatalf("backend elements = %v, %v", backends, err)
 	}
@@ -232,10 +248,10 @@ func TestGuardInstallsTenantServicePolicy(t *testing.T) {
 		"ct direction reply return",
 		"10.96.0.42 : goto request_0",
 		"10.96.0.42 : goto reply_0",
-		"request_0 meta l4proto { tcp, udp } iif . ip saddr @sources_0 ct original ip daddr . meta l4proto . ct original proto-dst . ip daddr . th dport @backends_0 goto authorize_service_request",
+		"request_0 meta l4proto { tcp, udp } iif . ip saddr . ct original ip daddr @sources_by_vip ct original ip daddr . meta l4proto . ct original proto-dst . ip daddr . th dport @backends_by_vip goto authorize_service_request",
 		"authorize_service_request jump authorize_generation",
 		"authorize_service_request counter return",
-		"meta l4proto { tcp, udp } ct original ip saddr @reply_sources_0 ct original ip daddr . meta l4proto . ct original proto-dst . ct reply ip saddr . ct reply proto-src @backends_0 goto authorize_generation",
+		"meta l4proto { tcp, udp } ct original ip saddr . ct original ip daddr @reply_sources_by_vip ct original ip daddr . meta l4proto . ct original proto-dst . ct reply ip saddr . ct reply proto-src @backends_by_vip goto authorize_generation",
 		"ct original ip daddr vmap @service_generations",
 		"authorize_generation goto drop_missing_generation",
 		"10.96.0.42 : goto generation_1",
@@ -246,7 +262,7 @@ func TestGuardInstallsTenantServicePolicy(t *testing.T) {
 		"ct direction original ct original ip daddr 10.96.0.0/16 goto classify_vip_drop",
 		"ct direction original ct status dnat goto authorize_dnat",
 		"authorize_dnat goto classify_dnat_drop",
-		"iif . ip saddr @sources_0 ct original ip daddr . meta l4proto . ct original proto-dst @frontends_0 goto drop_unapproved_backend",
+		"iif . ip saddr . ct original ip daddr @sources_by_vip ct original ip daddr . meta l4proto . ct original proto-dst @frontends_by_vip goto drop_unapproved_backend",
 		"ct original ip daddr @tenant_service_vips iif . ip saddr vmap @source_tenant_checks",
 		"ct original ip daddr != @owned_vips_0 goto drop_tenant_mismatch",
 		"classify_dnat_drop ct original ip daddr @observed_service_vips goto drop_ungranted_vip",
@@ -264,7 +280,7 @@ func TestGuardInstallsTenantServicePolicy(t *testing.T) {
 	if _, err := guard.Replace(ctx, Policy{}); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"sources_0", "reply_sources_0", "backends_0"} {
+	for _, name := range []string{"sources_by_vip", "reply_sources_by_vip", "backends_by_vip"} {
 		if got, err := nft.ListElements(ctx, "set", name); err == nil {
 			t.Fatalf("withdrawn policy left %s: %v", name, got)
 		}
@@ -314,8 +330,32 @@ func TestGrantDispatchPreservesScopedPairs(t *testing.T) {
 		{Sources: []Source{a}, Backends: []Backend{shared, private, udp, second}},
 		{Sources: []Source{b}, Backends: []Backend{other}},
 	}}
+	// Exercise the same VIP going from one grant to two, then back to one.
+	// Neither representation may leave a stale caller in the other one.
+	exclusive := Policy{Sources: snapshot.Sources, Services: snapshot.Services[1:]}
+	checkExclusive := func() {
+		t.Helper()
+		if _, err := g.Replace(t.Context(), exclusive); err != nil {
+			t.Fatal(err)
+		}
+		if nft.Table.Sets["sources_by_vip"].FindElement("3", b.IP.String(), shared.VIP.String()) == nil ||
+			nft.Table.Sets["reply_sources_by_vip"].FindElement(b.IP.String(), shared.VIP.String()) == nil ||
+			nft.Table.Sets["sources_by_vip"].FindElement("2", a.IP.String(), shared.VIP.String()) != nil ||
+			nft.Table.Sets["reply_sources_by_vip"].FindElement(a.IP.String(), shared.VIP.String()) != nil {
+			t.Fatal("expected only the exclusive source in both directions")
+		}
+		for _, name := range []string{"sources_0", "reply_sources_0", "sources_1", "reply_sources_1"} {
+			if nft.Table.Sets[name] != nil {
+				t.Fatalf("stale scoped set %s after withdrawal", name)
+			}
+		}
+	}
+	checkExclusive()
 	if _, err := g.Replace(t.Context(), snapshot); err != nil {
 		t.Fatal(err)
+	}
+	if nft.Table.Sets["sources_by_vip"] != nil || nft.Table.Sets["reply_sources_by_vip"] != nil {
+		t.Fatal("overlap retained an exclusive source key")
 	}
 	for _, spec := range []struct {
 		index, prefix, source, deny string
@@ -356,4 +396,5 @@ func TestGrantDispatchPreservesScopedPairs(t *testing.T) {
 			}
 		}
 	}
+	checkExclusive()
 }

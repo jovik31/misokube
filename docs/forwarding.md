@@ -40,6 +40,14 @@ current allocation generation and applicable interface checks. A missing
 entry or no matching grant leads to a drop. Empty snapshots omit both maps
 and keep the terminal drops. The index works with either kube-proxy mode.
 
+When a group grants a single VIP and no other group grants that VIP, it
+shares four sets and a pair of chains with other groups of this kind.
+Both request and reply source keys include the original VIP. A source
+authorized for one VIP cannot combine with a backend from another.
+Overlapping grants keep their source and backend sets paired separately.
+Groups with multiple VIPs keep one source list per group to avoid copying
+every source for every VIP. See the [benchmark and lab](nftables-kube-proxy.md).
+
 ## What happens on a worker
 
 | Trigger | Work |

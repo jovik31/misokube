@@ -173,14 +173,7 @@ func (g *Guard) Replace(ctx context.Context, policy Policy) (map[string]struct{}
 	// both VIP checks, conntrack and the live output-interface guard, but
 	// its cost should not include one rule per tenant with Service grants.
 	tx.Add(&knftables.Rule{Chain: guardAuthorize, Rule: "ct direction original ct status dnat goto " + guardDNAT})
-	grants := make(map[netip.Addr][]int)
-	for i, policy := range policy.Services {
-		if len(policy.Sources) == 0 || len(policy.Backends) == 0 {
-			continue
-		}
-		g.addGrantSets(tx, i, policy, grants)
-	}
-	addGrantDispatch(tx, grants)
+	g.addGrants(tx, policy.Services)
 	g.addDropAttribution(tx, policy.observed)
 	// Use goto throughout. An unmatched DNAT must reach a terminal denial
 	// even when the grant list is empty or the source allows legacy egress.
@@ -333,23 +326,70 @@ func addGenerationChain(tx *knftables.Transaction, chain string, mark uint32) {
 	tx.Add(&knftables.Rule{Chain: chain, Rule: "goto " + dropStaleGeneration})
 }
 
-func (g *Guard) addGrantSets(tx *knftables.Transaction, index int, policy TenantPolicy, grants map[netip.Addr][]int) {
-	sources := fmt.Sprintf("sources_%d", index)
-	replySources := fmt.Sprintf("reply_sources_%d", index)
-	backends := fmt.Sprintf("backends_%d", index)
-	frontends := fmt.Sprintf("frontends_%d", index)
-	tx.Add(&knftables.Set{Name: sources, Type: "iface_index . ipv4_addr"})
-	tx.Add(&knftables.Set{Name: replySources, Type: "ipv4_addr"})
-	tx.Add(&knftables.Set{Name: backends, Type: "ipv4_addr . inet_proto . inet_service . ipv4_addr . inet_service"})
-	tx.Add(&knftables.Set{Name: frontends, Type: "ipv4_addr . inet_proto . inet_service"})
+// Single-VIP groups can share sets when no other grant includes their VIP.
+// Both source keys then include the original VIP. Multi-VIP groups retain
+// their own sets to avoid expanding a source × VIP product.
+const byVIP = "by_vip"
+
+func (g *Guard) addGrants(tx *knftables.Transaction, policies []TenantPolicy) {
+	owner := make(map[netip.Addr]int)
+	for i, policy := range policies {
+		if len(policy.Sources) == 0 {
+			continue
+		}
+		for _, b := range policy.Backends {
+			if prev, exists := owner[b.VIP]; exists && prev != i {
+				owner[b.VIP] = -1
+			} else {
+				owner[b.VIP] = i
+			}
+		}
+	}
+
+	grants := make(map[netip.Addr][]string)
+	created := make(map[string]bool)
+	for i, policy := range policies {
+		if len(policy.Sources) == 0 || len(policy.Backends) == 0 {
+			continue
+		}
+		id := strconv.Itoa(i)
+		vip := policy.Backends[0].VIP
+		if owner[vip] == i && !slices.ContainsFunc(policy.Backends, func(b Backend) bool { return b.VIP != vip }) {
+			id = byVIP
+		}
+		if !created[id] {
+			addGrantSets(tx, id)
+			created[id] = true
+		}
+		g.addGrantElements(tx, id, policy, grants)
+	}
+	addGrantDispatch(tx, grants)
+}
+
+func addGrantSets(tx *knftables.Transaction, id string) {
+	suffix := ""
+	if id == byVIP {
+		suffix = " . ipv4_addr"
+	}
+	tx.Add(&knftables.Set{Name: "sources_" + id, Type: "iface_index . ipv4_addr" + suffix})
+	tx.Add(&knftables.Set{Name: "reply_sources_" + id, Type: "ipv4_addr" + suffix})
+	tx.Add(&knftables.Set{Name: "backends_" + id, Type: "ipv4_addr . inet_proto . inet_service . ipv4_addr . inet_service"})
+	tx.Add(&knftables.Set{Name: "frontends_" + id, Type: "ipv4_addr . inet_proto . inet_service"})
+}
+
+func (g *Guard) addGrantElements(tx *knftables.Transaction, id string, policy TenantPolicy, grants map[netip.Addr][]string) {
 	seen := make(map[netip.Addr]struct{}, len(policy.Sources))
 	for _, source := range policy.Sources {
 		if source.IfIndex <= 0 || !source.IP.Is4() {
 			continue
 		}
-		tx.Add(&knftables.Element{Set: sources, Key: []string{strconv.Itoa(source.IfIndex), source.IP.String()}})
+		key := []string{strconv.Itoa(source.IfIndex), source.IP.String()}
+		if id == byVIP {
+			key = append(key, policy.Backends[0].VIP.String())
+		}
+		tx.Add(&knftables.Element{Set: "sources_" + id, Key: key})
 		if _, exists := seen[source.IP]; !exists {
-			tx.Add(&knftables.Element{Set: replySources, Key: []string{source.IP.String()}})
+			tx.Add(&knftables.Element{Set: "reply_sources_" + id, Key: key[1:]})
 			seen[source.IP] = struct{}{}
 		}
 	}
@@ -370,21 +410,21 @@ func (g *Guard) addGrantSets(tx *knftables.Transaction, index int, policy Tenant
 		// Each policy is visited once, even when it has multiple ports or
 		// backends for this VIP. Index only tuples we actually publish.
 		indices := grants[backend.VIP]
-		if len(indices) == 0 || indices[len(indices)-1] != index {
-			grants[backend.VIP] = append(indices, index)
+		if len(indices) == 0 || indices[len(indices)-1] != id {
+			grants[backend.VIP] = append(indices, id)
 		}
 		frontend := [3]string{backend.VIP.String(), protocol, strconv.Itoa(int(backend.Port))}
 		if !seenFrontends[frontend] {
-			tx.Add(&knftables.Element{Set: frontends, Key: frontend[:]})
+			tx.Add(&knftables.Element{Set: "frontends_" + id, Key: frontend[:]})
 			seenFrontends[frontend] = true
 		}
-		tx.Add(&knftables.Element{Set: backends, Key: append(frontend[:], backend.IP.String(), strconv.Itoa(int(backend.TargetPort)))})
+		tx.Add(&knftables.Element{Set: "backends_" + id, Key: append(frontend[:], backend.IP.String(), strconv.Itoa(int(backend.TargetPort)))})
 	}
 }
 
 // The original VIP selects candidate grants in both directions. It never
 // authorizes a packet. VIPs with the same grants share a pair of chains.
-func addGrantDispatch(tx *knftables.Transaction, grants map[netip.Addr][]int) {
+func addGrantDispatch(tx *knftables.Transaction, grants map[netip.Addr][]string) {
 	if len(grants) == 0 {
 		return
 	}
@@ -411,31 +451,35 @@ func addGrantDispatch(tx *knftables.Transaction, grants map[netip.Addr][]int) {
 	}
 }
 
-func addGrantChains(tx *knftables.Transaction, request, reply string, indices []int) {
+func addGrantChains(tx *knftables.Transaction, request, reply string, indices []string) {
 	tx.Add(&knftables.Chain{Name: request})
 	tx.Add(&knftables.Chain{Name: reply})
 	// Keep each source set paired with its own backend set. Combining two
 	// grants for a shared VIP could authorize a source for the other backend.
+	suffix := ""
+	if indices[0] == byVIP {
+		suffix = " . ct original ip daddr"
+	}
 	for _, i := range indices {
 		tx.Add(&knftables.Rule{
 			Chain: request,
 			Rule: fmt.Sprintf("meta l4proto { tcp, udp } "+
-				"iif . ip saddr @sources_%d ct original ip daddr . meta l4proto . ct original proto-dst . ip daddr . th dport @backends_%d "+
-				"goto %s", i, i, authorizeRequest),
+				"iif . ip saddr%s @sources_%s ct original ip daddr . meta l4proto . ct original proto-dst . ip daddr . th dport @backends_%s "+
+				"goto %s", suffix, i, i, authorizeRequest),
 		})
 		tx.Add(&knftables.Rule{
 			Chain: reply,
-			Rule: fmt.Sprintf("meta l4proto { tcp, udp } ct original ip saddr @reply_sources_%d "+
-				"ct original ip daddr . meta l4proto . ct original proto-dst . ct reply ip saddr . ct reply proto-src @backends_%d goto %s",
-				i, i, guardGeneration),
+			Rule: fmt.Sprintf("meta l4proto { tcp, udp } ct original ip saddr%s @reply_sources_%s "+
+				"ct original ip daddr . meta l4proto . ct original proto-dst . ct reply ip saddr . ct reply proto-src @backends_%s goto %s",
+				suffix, i, i, guardGeneration),
 		})
 	}
 	// Attribute a backend mismatch only after all candidate grants failed.
 	for _, i := range indices {
 		tx.Add(&knftables.Rule{
 			Chain: request,
-			Rule: fmt.Sprintf("meta l4proto { tcp, udp } iif . ip saddr @sources_%d "+
-				"ct original ip daddr . meta l4proto . ct original proto-dst @frontends_%d goto %s", i, i, dropBackend),
+			Rule: fmt.Sprintf("meta l4proto { tcp, udp } iif . ip saddr%s @sources_%s "+
+				"ct original ip daddr . meta l4proto . ct original proto-dst @frontends_%s goto %s", suffix, i, i, dropBackend),
 		})
 	}
 	tx.Add(&knftables.Rule{Chain: request, Rule: "goto " + classifyDNAT})
