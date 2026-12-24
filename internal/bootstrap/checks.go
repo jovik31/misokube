@@ -18,11 +18,12 @@ import (
 )
 
 // CheckHost runs before installation with only the host API available.
+// An unset or automatic expectation accepts either supported Linux proxy.
 func CheckHost(ctx context.Context, client kubernetes.Interface, cidr, proxyMode string, fresh bool) error {
 	if proxyMode == "" {
-		proxyMode = "iptables"
+		proxyMode = "auto"
 	}
-	if proxyMode != "iptables" && proxyMode != "nftables" {
+	if proxyMode != "auto" && proxyMode != "iptables" && proxyMode != "nftables" {
 		return fmt.Errorf("unsupported kube-proxy mode %q", proxyMode)
 	}
 	network, err := netip.ParsePrefix(cidr)
@@ -80,14 +81,17 @@ func CheckHost(ctx context.Context, client kubernetes.Interface, cidr, proxyMode
 	}
 	var config map[string]any
 	raw := proxy.Data["config.conf"]
-	if yaml.UnmarshalStrict([]byte(raw), &config) != nil || config == nil {
+	if yaml.UnmarshalStrict([]byte(raw), &config) != nil || len(config) == 0 {
 		return fmt.Errorf("cannot read kube-proxy config.conf")
 	}
 	actual := config["mode"]
 	if actual == nil || actual == "" {
 		actual = "iptables"
 	}
-	if actual != proxyMode {
+	if actual != "iptables" && actual != "nftables" {
+		return fmt.Errorf("unsupported host kube-proxy mode %v", actual)
+	}
+	if proxyMode != "auto" && actual != proxyMode {
 		return fmt.Errorf("expected kube-proxy mode %s, found %v", proxyMode, actual)
 	}
 	if cluster := config["clusterCIDR"]; cluster != nil && cluster != "" && cluster != cidr {

@@ -14,7 +14,7 @@ the default Tenant. The automatic chart has a separate lifecycle.
 The production manifest targets a fresh Linux amd64 host cluster or an upgrade
 of MisoKube already installed in `misokube-system`. The legacy install in
 `default` needs a migration before switching namespaces. Use a supported host
-Kubernetes release with iptables kube-proxy, the MisoKube CNI as primary CNI,
+Kubernetes release with nftables or iptables kube-proxy, the MisoKube CNI as primary CNI,
 working node metrics, and a default StorageClass for vCluster claims. Start
 with a working control plane and an unconfigured primary CNI. Run the preflight
 against the intended context. It checks node architecture, Pod and Service
@@ -63,7 +63,7 @@ three network settings below and choose one image source.
 | `MISOKUBE_CNI_IMAGE` | Registry image reference with `@sha256:` digest |
 | `MISOKUBE_TENANT_API_IMAGE` | Registry image reference with `@sha256:` digest |
 | `MISOKUBE_POD_CIDR` | Host cluster's IPv4 Pod CIDR |
-| `MISOKUBE_KUBE_PROXY_MODE` | Expected host kube-proxy mode. Defaults to `iptables`. The `nftables` option is experimental. |
+| `MISOKUBE_KUBE_PROXY_MODE` | Installer expectation. Defaults to `auto`. Pin `nftables` or `iptables` to require that host mode. |
 | `VCLUSTER_HOST_API_IP` | Host API's IPv4 address reachable from the syncer on TCP 6443 |
 | `VCLUSTER_EXTERNAL_HOST` | DNS name or IPv4 address clients use for virtual API NodePorts |
 | `MISOKUBE_IMAGE_PULL_SECRET` | Optional name of an existing registry Secret in `misokube-system` |
@@ -76,26 +76,39 @@ the DaemonSet and both Deployments. This also covers the CNI init container.
 Use a registry account with pull access only. The variable holds a Secret
 name and should never contain a token. Leave it unset for public pulls.
 
-### Experimental nftables kube-proxy profile
+### Kube-proxy mode
 
-On a test cluster already running native nftables kube-proxy, export
-`MISOKUBE_KUBE_PROXY_MODE=nftables` before `make preflight-production`,
-`make install-production` or `make install-helm`. With automatic Helm
-bootstrap, add `kubeProxyMode: nftables` under `network` in the site values
-and keep it for upgrades. Use a matching chart and orchestrator built from
-this revision.
+Use native nftables for new Kubernetes 1.36.4 hosts. This is the default
+in the bundled kind profiles. The host administrator chooses the proxy
+when creating a cluster. To create a new kind cluster with the previous
+mode, run `MISOKUBE_KUBE_PROXY_MODE=iptables make kind-cluster`. The
+creation command leaves a cluster of the same name untouched.
 
-These settings check the host's kube-proxy ConfigMap. They leave the
-running proxy unchanged. An omitted or empty host mode means `iptables`.
-A mismatched mode stops preflight. The direct installer reads kubeadm's
-standard block YAML or JSON. Automatic Helm checks run on installation,
-upgrade and `helm test`.
+On an existing cluster the installer reads the kube-proxy ConfigMap and
+leaves the proxy unchanged. Use a matching chart, installer and orchestrator.
+The published `0.2.0-rc.2` chart still requires iptables.
 
-The [local experiment](nftables-kube-proxy.md) covers the IPv4 Service path.
-Verify the actual proxy rules and hook priorities on every node, and test
-tenant isolation, grant withdrawal, DNS and external NodePort access before
-considering wider deployment. The existing production qualification covers
-iptables kube-proxy.
+| Existing host | Direct installer environment | Helm `network.kubeProxyMode` |
+|---|---|---|
+| Accept either supported mode | Unset or `MISOKUBE_KUBE_PROXY_MODE=auto` | Omit the field or use `auto` |
+| Require native nftables | `MISOKUBE_KUBE_PROXY_MODE=nftables` | `nftables` |
+| Require iptables | `MISOKUBE_KUBE_PROXY_MODE=iptables` | `iptables` |
+
+An omitted or empty mode in Kubernetes' own proxy configuration means
+iptables. An explicit mismatch or unsupported proxy fails preflight.
+The direct installer reads kubeadm block YAML or JSON. Automatic Helm
+checks run at install, upgrade and `helm test`. Existing site files
+without a proxy field continue to work. A pin keeps enforcing the selected
+mode on subsequent upgrades.
+
+Native nftables requires Linux 5.13 or newer. Keep the iptables tools for
+MisoKube's outbound masquerade rule. By default native kube-proxy exposes
+NodePorts on primary node addresses and leaves firewall access to the
+operator. Check the [Kubernetes migration guidance](https://kubernetes.io/docs/reference/networking/virtual-ips/#migrating-from-iptables-mode-to-nftables).
+Use a routable primary address or load balancer for `tenantKubeconfigHost`
+and restrict the HTTPS NodePort to authorized client networks. Verify TLS
+and access from those networks. The [kind tests](nftables-kube-proxy.md)
+exercise a client outside the nodes on the Docker host.
 
 ### Prepare a new installation
 
@@ -564,7 +577,7 @@ tenant principal. [vCluster backup scope](https://www.vcluster.com/docs/vcluster
 ## Rehearse on kind with a local registry
 
 Run the release rehearsal from a clean Git checkout with Docker Buildx, kind,
-kubectl, Helm, OpenSSL and Python 3 available. Pass a new artifact directory.
+kubectl, Helm, OpenSSL and Python 3 with PyYAML available. Pass a new artifact directory.
 The [tool installer](../.github/actions/cluster-tools/action.yml) pins client
 versions used by CI. The [release workflow](../.github/workflows/release-rehearsal.yml) uses a disposable
 [three-worker kind cluster](../config/cluster/kind_cluster_release.yaml).
@@ -582,6 +595,7 @@ headroom on a disposable host.
 ```bash
 mkdir -p artifacts
 bash hack/e2e/kind-release.sh artifacts/release-rehearsal
+MISOKUBE_KUBE_PROXY_MODE=iptables bash hack/e2e/kind-release.sh artifacts/release-iptables
 ```
 
 The script uses a disposable BuildKit builder and a Git archive of the
@@ -639,8 +653,9 @@ can run against vClusters you already provisioned with the Tenant API.
 
 Use **CI** for validation and **Release rehearsal** for a release candidate.
 Both use the same test stages. Only a manual release request on `main` can
-publish to Docker Hub. Each full run tests isolation and recovery on independent
-clusters so either job can be retried on its own.
+publish to Docker Hub. Each full run tests isolation and recovery on separate
+clusters for both proxy modes. Only the nftables isolation job stages the
+candidate. Publication depends on all four jobs passing.
 
 ```mermaid
 flowchart TD
@@ -651,9 +666,9 @@ flowchart TD
     Scope --> Unit[Unit tests and coverage]
     Lint & Vet & Security & Unit --> Integration[IPAM and eBPF / Helm and installer]
     Integration -->|Deployment required| Build[Build and scan four images]
-    Build -->|Smoke| Smoke[Two tenants]
-    Build -->|Full| Isolation[Isolation and revocation]
-    Build -->|Full| Recovery[Worker lifecycle and restore]
+    Build -->|Smoke| Smoke[Two tenants on nftables]
+    Build -->|Full| Isolation[Isolation and revocation on both modes]
+    Build -->|Full| Recovery[Worker lifecycle and restore on both modes]
     Isolation & Recovery -->|Manual release with publish on main| Compare[Compare public tags]
     Compare -->|New images or chart| Publish[Protected publication]
     Publish -->|New chart digest| Verify[Anonymous install on clean kind]
@@ -759,7 +774,10 @@ bash hack/e2e/kind-hardening.sh --disposable misokube-lab
 
 The `misokube-helm-<sha>` artifact contains the chart, revision and checksums.
 Smoke evidence is in `misokube-smoke-<sha>`. Full runs produce
-`misokube-isolation-<sha>` and `misokube-recovery-<sha>`. Reproduce either
+`misokube-nftables-isolation-<sha>` and `misokube-nftables-recovery-<sha>`.
+The iptables jobs retain `misokube-isolation-<sha>` and
+`misokube-recovery-<sha>`. Each records the selected mode in `proxy-mode`
+and sanitized HTTPS access results in `nodeport.jsonl`. Reproduce either
 group with `--isolation` or `--recovery` in place of `--smoke`. Omitting
 the flag runs both groups sequentially in one disposable cluster.
 Use trusted runs and check `source-commit` and `sha256sum --check SHA256SUMS`

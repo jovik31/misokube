@@ -2,7 +2,10 @@
 
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -12,21 +15,108 @@ import yaml
 SPEC = importlib.util.spec_from_file_location("proxy", Path(__file__).with_name("kind-nftables.py"))
 proxy = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(proxy)
+ROOT = Path(__file__).resolve().parents[2]
+CONFIG = ROOT / "config" / "cluster"
+
+
+class KindProvisioningTest(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.work = Path(work.name)
+        self.env = {"PATH": f"{self.work}:{os.environ['PATH']}", "TMPDIR": work.name}
+        # Record the rendered profile while the temporary file still exists.
+        for tool in ("kind", "docker"):
+            stub = self.work / tool
+            stub.write_text("""#!/bin/bash
+set -eu
+echo "${0##*/} $*" >> "$TMPDIR/calls"
+case "${0##*/} $1 $2" in
+    'kind get clusters') echo "${EXISTING:-}" ;;
+    'kind create cluster')
+        while [[ $1 != --config ]]; do shift; done
+        cp "$2" "$TMPDIR/profile" ;;
+    'docker build -f') ;;
+    *) exit 99 ;;
+esac
+""")
+            stub.chmod(0o755)
+
+    def make(self, *args, **env):
+        return subprocess.run(["make", *args], env={**self.env, **env}, cwd=ROOT,
+                              text=True, capture_output=True, timeout=10)
+
+    def test_local_profiles_keep_tools_and_match_release(self):
+        release = yaml.safe_load((CONFIG / "kind_cluster_release.yaml").read_text())
+        image = release["nodes"][0]["image"]
+        self.assertRegex(image, r"^kindest/node:v1\.36\.4@sha256:[0-9a-f]{64}$")
+        dockerfile = (ROOT / "hack/e2e/kind-node/Dockerfile").read_text()
+        self.assertEqual(dockerfile.splitlines()[0], f"FROM {image}")
+        for tool in ("nftables", "iptables", "conntrack", "tcpdump", "bpftool"):
+            self.assertIn(tool, dockerfile.split())
+        for name, workers in (("deployment", 2), ("scale", 3), ("nftables", 2)):
+            with self.subTest(profile=name):
+                profile = yaml.safe_load((CONFIG / f"kind_cluster_{name}.yaml").read_text())
+                self.assertEqual(profile["networking"], {"disableDefaultCNI": True, "kubeProxyMode": "nftables"})
+                expected_image = image if name == "nftables" else "kind-node-nettool:v1.36.4"
+                self.assertEqual(profile["nodes"], [
+                    {"role": role, "image": expected_image} for role in ["control-plane"] + ["worker"] * workers
+                ])
+
+    def test_default_and_explicit_fallback(self):
+        for args, mode in (([], "nftables"), (["MISOKUBE_KUBE_PROXY_MODE=iptables"], "iptables")):
+            result = self.make("kind-cluster", *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            profile = yaml.safe_load((self.work / "profile").read_text())
+            self.assertEqual(profile["networking"]["kubeProxyMode"], mode)
+            self.assertTrue(profile["networking"]["disableDefaultCNI"])
+        calls = (self.work / "calls").read_text()
+        self.assertIn("-t kind-node-nettool:v1.36.4 ", calls)
+        self.assertNotIn("--image", calls)
+
+    def test_custom_profile_and_image(self):
+        custom = self.work / "custom cluster.yaml"
+        original = "kind: Cluster\nnodes: [{role: control-plane, image: custom:v2}]\nnetworking: {kubeProxyMode: iptables}\n"
+        custom.write_text(original)
+        result = self.make("kind-cluster", KIND_CONFIG=str(custom))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.work / "profile").read_text(), original)
+        self.assertNotIn("--image", (self.work / "calls").read_text())
+        result = self.make("kind-cluster", KIND_CONFIG=str(custom), KIND_NODE_IMG="lab:override",
+                           MISOKUBE_KUBE_PROXY_MODE="nftables")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(custom.read_text(), original)
+        expected = yaml.safe_load(original)
+        expected["networking"]["kubeProxyMode"] = "nftables"
+        self.assertEqual(yaml.safe_load((self.work / "profile").read_text()), expected)
+        calls = (self.work / "calls").read_text()
+        self.assertIn("--image lab:override", calls)
+        self.assertIn("-t lab:override ", calls)
+
+    def test_existing_cluster_is_left_alone(self):
+        result = self.make("kind-cluster", EXISTING="other\nmisokube-cluster", MISOKUBE_KUBE_PROXY_MODE="iptables")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.work / "calls").read_text(), "kind get clusters\n")
+
+    def test_invalid_mode_never_builds_creates_or_deletes(self):
+        for target in ("kind-cluster", "kind-cluster-reset", "kind-e2e-test"):
+            result = self.make(target, MISOKUBE_KUBE_PROXY_MODE="ipvs")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("MISOKUBE_KUBE_PROXY_MODE", result.stderr)
+        self.assertEqual((self.work / "calls").read_text(), "kind get clusters\n")
+
+    def test_release_render_changes_only_mode(self):
+        profile = CONFIG / "kind_cluster_release.yaml"
+        expected = yaml.safe_load(profile.read_text())
+        for mode in ("nftables", "iptables"):
+            result = subprocess.run(["python3", "hack/e2e/kind-proxy-config.py", profile],
+                                    cwd=ROOT, env={**self.env, "MISOKUBE_KUBE_PROXY_MODE": mode},
+                                    text=True, capture_output=True, check=True, timeout=10)
+            expected["networking"]["kubeProxyMode"] = mode
+            self.assertEqual(yaml.safe_load(result.stdout), expected)
 
 
 class NftablesLabTest(unittest.TestCase):
-    def test_nftables_uses_release_image_with_local_topology(self):
-        config = Path(__file__).resolve().parents[2] / "config" / "cluster"
-        baseline = yaml.safe_load((config / "kind_cluster_deployment.yaml").read_text())
-        lab = yaml.safe_load((config / "kind_cluster_nftables.yaml").read_text())
-        self.assertEqual(baseline["networking"]["kubeProxyMode"], "iptables")
-        release = yaml.safe_load((config / "kind_cluster_release.yaml").read_text())
-        for node in baseline["nodes"]:
-            node["image"] = release["nodes"][0]["image"]
-        baseline["name"] = "misokube-nftables"
-        baseline["networking"]["kubeProxyMode"] = "nftables"
-        self.assertEqual(lab, baseline)
-
     def setUp(self):
         self.nodes = ["lab-control-plane", "lab-worker", "lab-worker2"]
         self.commands = {

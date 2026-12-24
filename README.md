@@ -88,7 +88,12 @@ and select the host kubeconfig context. The [release rehearsal](https://github.c
 verified `0.2.0-rc.2` on kind.
 
 MisoKube supplies the primary CNI. Start with a Linux amd64 Kubernetes
-cluster prepared for IPv4, iptables kube-proxy and a first CNI installation.
+cluster prepared for IPv4 and a first CNI installation.
+The published `0.2.0-rc.2` example below requires iptables kube-proxy.
+New Kubernetes 1.36.4 clusters created from this checkout default to
+**nftables**. Use `MISOKUBE_KUBE_PROXY_MODE=iptables make kind-cluster`
+for compatibility. The current installer detects either mode and leaves
+existing clusters unchanged. [Choosing a proxy mode](docs/production-install.md#kube-proxy-mode)
 Provision storage and metrics for the vClusters. An existing primary CNI
 requires a separate migration plan.
 
@@ -125,7 +130,7 @@ publication. [Test selection, job dependencies and local commands](docs/producti
 - [Service packet paths](docs/vcluster-service-specification.md#control-plane-and-packet-path)
 - [Acceptance tests](docs/vcluster-service-specification.md#acceptance-checks)
 - [Packet authorization and worker routing](docs/forwarding.md)
-- [Local nftables kube-proxy experiment and grant lookup timings](docs/nftables-kube-proxy.md)
+- [Proxy modes, isolation tests and grant lookup timings](docs/nftables-kube-proxy.md)
 - [Service decisions and packet counters](docs/vcluster-service-specification.md#inspect-a-decision)
 
 NodeAgents write Service policy decisions and reconciliation summaries to their

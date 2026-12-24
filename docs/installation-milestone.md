@@ -18,7 +18,7 @@ helm install misokube oci://registry-1.docker.io/jovik31/misokube \
 helm test misokube --kube-context "$HOST" -n misokube-system --logs
 ```
 
-The host still needs compatible Linux kernels, an unconfigured primary CNI, IPv4 Pod ranges and iptables kube-proxy. Arrange storage and metrics for tenant provisioning. Prevent enrollment until the checks pass.
+For this rc.2 release, the host needs compatible Linux kernels, an unconfigured primary CNI, IPv4 Pod ranges and iptables kube-proxy. Arrange storage and metrics for tenant provisioning. Prevent enrollment until the checks pass.
 
 ## Delivery plan
 

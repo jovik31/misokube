@@ -33,6 +33,11 @@ both="[$core,$api]"
 expect workflow_dispatch full "$both"
 expect push smoke "$both"
 expect merge_group smoke "$both"
+for path in hack/e2e/kind-nodeport.py hack/e2e/kind-proxy-config.py hack/e2e/kind-nftables.py; do
+    touch "$path"
+    expect pull_request full "$both"
+    git rm -q -f "$path"
+done
 touch internal/core_test.go README.md
 expect pull_request integration "[$core]"
 git mv internal/core_test.go tenant-api/tenant-api/api_test.go

@@ -1,4 +1,4 @@
-FROM kindest/node:v1.33.1@sha256:050072256b9a903bd914c0b2866828150cb229cea0efe5892e2b644d5dd3b34f
+FROM kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
 
 # Install debugging tools
 RUN apt-get update && \
@@ -8,6 +8,7 @@ RUN apt-get update && \
         traceroute \
         iproute2 \
         iptables \
+        nftables \
         ethtool \
         conntrack \
         dnsutils \

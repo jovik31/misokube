@@ -2,7 +2,7 @@
 
 ## Quick start for the automatic chart
 
-Start with a **fresh IPv4 cluster waiting for its first CNI**. You need a labeled control plane, two Linux amd64 workers, kernel BTF and iptables kube-proxy. Review the host requirements in step 1 before installing. The platform namespace must allow privileged workloads. On a restrictive host, have an administrator prepare that namespace first. The chart never relaxes a host security policy.
+Start with a **fresh IPv4 cluster waiting for its first CNI**. You need a labeled control plane, two Linux amd64 workers, kernel BTF and kube-proxy. This chart supports native nftables and iptables. The older public `0.2.0-rc.2` example requires iptables. Review the host requirements in step 1 before installing. The platform namespace must allow privileged workloads. On a restrictive host, have an administrator prepare that namespace first. The chart never relaxes a host security policy.
 
 Use a published OCI chart with automatic setup. It includes the four image digests. You need Helm and a host administrator kubeconfig. The commands below use kubectl to find your cluster settings. You can also get the same information from your cluster administrator.
 
@@ -163,18 +163,19 @@ hostctl get crd tenants.misokube.com --ignore-not-found
 ### Conditions for a first install
 
 - Confirm a labeled control plane and at least two Linux amd64 workers. Nodes may show `NotReady` while waiting for the first CNI. Investigate other causes first. Stop if MisoKube resources already exist.
-- Each node needs one distinct IPv4 Pod range within the cluster Pod CIDR. Keep the IPv4 Service CIDR separate. Confirm iptables kube-proxy, ServiceCIDR and ValidatingAdmissionPolicy support.
+- Each node needs one distinct IPv4 Pod range within the cluster Pod CIDR. Keep the IPv4 Service CIDR separate. Confirm kube-proxy, ServiceCIDR and ValidatingAdmissionPolicy support.
 - On each node check `x86_64`, readable `/sys/kernel/btf/vmlinux`, eBPF and TC support, VXLAN, nftables, IP forwarding and `/opt/cni/bin`. Check `/etc/cni/net.d` for a competing network. Preserve existing configuration.
 - Allow UDP 4789 only between trusted nodes. Check tunnel MTU, API access on TCP 6443, host ports 8443 for the webhook and 8080 for the Tenant API. Restrict virtual API NodePorts to authorized clients.
 - Reserve packet mark bits 28 and 29 and conntrack mark bits 16–30. Verify registry reachability and synchronized clocks. Confirm effective Baseline or Restricted Pod Security for tenant workloads.
 
-**Experimental proxy profile.** For a test host already running native
-nftables kube-proxy, check that `helm show values` lists `network.kubeProxyMode`.
-Set this value to `nftables` in `site.yaml` and retain it on upgrades.
-Automatic setup and `helm test` compare the selected mode to the host
-ConfigMap. They leave the proxy configuration unchanged. The default and
-production-qualified mode is `iptables`. Check live Service translation,
-isolation and virtual API NodePort access separately.
+**Proxy mode.** Prefer native nftables for new Kubernetes 1.36.4 hosts.
+Check the chosen package with `helm show values`. When it lists
+`network.kubeProxyMode: auto`, you can omit the setting in `site.yaml`.
+Automatic setup, upgrades and `helm test` accept either nftables or iptables
+in the host kube-proxy ConfigMap. Set `network.kubeProxyMode` to `iptables`
+or `nftables` to require an exact match. The chart leaves kube-proxy unchanged.
+Use the worker's primary IPv4 or a load balancer that reaches the HTTPS
+NodePort. Verify routing and firewall access from the tenant network.
 
 > **Plan for add-ons.** Only `default`, `kube-system`, `kube-public`, `kube-node-lease` and `misokube-system` receive the infrastructure tenant automatically. Review storage, metrics and monitoring placements before rollout. The stock `local-path-storage` namespace has no automatic exemption.
 
@@ -436,7 +437,7 @@ hostctl delete "tenant/$PROBE" --timeout=1m
 | Worker stays ineligible | Check agent logs, API reachability, clocks and policy Leases. Keep readiness labels and taints under controller management. |
 | Admission timeout | Verify the webhook CA, certificate DNS name, Service endpoints and API server reachability to the backend on TCP 8443. |
 | Pod IP fails | Check placement, both worker labels, VXLAN connectivity, MTU and forwarding rules. |
-| Only Service or DNS fails | Inspect the ready EndpointSlice and iptables kube-proxy. If the VIP works, check CoreDNS and the client resolver. |
+| Only Service or DNS fails | Inspect the ready EndpointSlice and the active kube-proxy rules. If the VIP works, check CoreDNS and the client resolver. |
 
 ```bash
 hostctl -n "$NS" get events --sort-by=.lastTimestamp
