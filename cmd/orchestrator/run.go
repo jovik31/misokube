@@ -46,7 +46,8 @@ func run(
 			"daemon": os.Getenv("DAEMON_IMAGE"), "cni": os.Getenv("CNI_IMAGE"),
 			"orchestrator": os.Getenv("ORCHESTRATOR_IMAGE"), "tenant-api": os.Getenv("TENANT_API_IMAGE"),
 		}
-		if err := bootstrap.Run(ctx, kubeClient, cfg.chartAction, os.Getenv("CLUSTER_POD_CIDR"), images); err != nil {
+		if err := bootstrap.Run(ctx, kubeClient, cfg.chartAction, os.Getenv("CLUSTER_POD_CIDR"),
+			os.Getenv("MISOKUBE_KUBE_PROXY_MODE"), images); err != nil {
 			return err
 		}
 		logger.Info("Helm platform checks passed", "action", cfg.chartAction)

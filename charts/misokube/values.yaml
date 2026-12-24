@@ -11,6 +11,8 @@ bootstrap: automatic
 imagePullSecret: ""
 
 network:
+  # Required host proxy mode. The nftables profile is experimental.
+  kubeProxyMode: iptables
   # Cluster-wide IPv4 range for Pods. See kube-proxy's clusterCIDR.
   clusterPodCIDR: ""
   # IPv4 address of the host Kubernetes API on TCP 6443, without the port.

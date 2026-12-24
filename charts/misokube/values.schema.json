@@ -25,6 +25,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "kubeProxyMode": { "enum": ["iptables", "nftables"] },
         "clusterPodCIDR": {
           "description": "Cluster-wide IPv4 Pod CIDR from the host network configuration.",
           "anyOf": [{ "const": "" }, { "$ref": "#/definitions/podNetwork" }]

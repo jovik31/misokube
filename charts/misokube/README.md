@@ -168,6 +168,14 @@ hostctl get crd tenants.misokube.com --ignore-not-found
 - Allow UDP 4789 only between trusted nodes. Check tunnel MTU, API access on TCP 6443, host ports 8443 for the webhook and 8080 for the Tenant API. Restrict virtual API NodePorts to authorized clients.
 - Reserve packet mark bits 28 and 29 and conntrack mark bits 16–30. Verify registry reachability and synchronized clocks. Confirm effective Baseline or Restricted Pod Security for tenant workloads.
 
+**Experimental proxy profile.** For a test host already running native
+nftables kube-proxy, check that `helm show values` lists `network.kubeProxyMode`.
+Set this value to `nftables` in `site.yaml` and retain it on upgrades.
+Automatic setup and `helm test` compare the selected mode to the host
+ConfigMap. They leave the proxy configuration unchanged. The default and
+production-qualified mode is `iptables`. Check live Service translation,
+isolation and virtual API NodePort access separately.
+
 > **Plan for add-ons.** Only `default`, `kube-system`, `kube-public`, `kube-node-lease` and `misokube-system` receive the infrastructure tenant automatically. Review storage, metrics and monitoring placements before rollout. The stock `local-path-storage` namespace has no automatic exemption.
 
 ## 2. Verify and preview the release

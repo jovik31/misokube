@@ -183,6 +183,8 @@ spec:
           value: "6443"
         - name: CLUSTER_POD_CIDR
           value: {{ $network.clusterPodCIDR | quote }}
+        - name: MISOKUBE_KUBE_PROXY_MODE
+          value: {{ $.Values.network.kubeProxyMode | default "iptables" | quote }}
         {{- if $test }}
         - name: DAEMON_IMAGE
           value: {{ $.Values.images.daemon | quote }}
