@@ -265,9 +265,9 @@ kind-e2e: ## Create cluster if needed, build/load images, and deploy complete lo
 	bash hack/e2e/kind-metrics.sh "$(KIND_CONTEXT)"
 
 .PHONY: kind-nftables-e2e kind-nftables-check
-kind-nftables-e2e: kind-node-image | $(LOCALBIN) ## Create a fresh local lab with native nftables kube-proxy
+kind-nftables-e2e: | $(LOCALBIN) ## Create a fresh local lab with native nftables kube-proxy
 	kind create cluster --name "$(KIND_NFTABLES_NAME)" --kubeconfig "$(NFTABLES_KUBECONFIG)" \
-		--config config/cluster/kind_cluster_nftables.yaml --image "$(KIND_NODE_IMG)"
+		--config config/cluster/kind_cluster_nftables.yaml
 	$(MAKE) kind-deploy KIND_CLUSTER_NAME="$(KIND_NFTABLES_NAME)" KIND_CONTEXT="kind-$(KIND_NFTABLES_NAME)" \
 		KUBECONFIG="$(NFTABLES_KUBECONFIG)"
 	$(MAKE) kind-nftables-check

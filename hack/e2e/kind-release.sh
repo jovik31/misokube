@@ -11,6 +11,14 @@ if [[ $# != 1 || -z "$1" || "$1" == -* ]]; then
     exit 2
 fi
 
+# The same expectation goes to the direct preflight and both Helm hooks.
+export MISOKUBE_KUBE_PROXY_MODE=${MISOKUBE_KUBE_PROXY_MODE:-iptables}
+case "$MISOKUBE_KUBE_PROXY_MODE" in
+    iptables) ;;
+    nftables) python3 -c 'import yaml' ;;
+    *) echo 'MISOKUBE_KUBE_PROXY_MODE must be iptables or nftables' >&2; exit 2 ;;
+esac
+
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 source_commit=$(git -C "$root" rev-parse HEAD)
 if [[ -n $(git -C "$root" status --porcelain) ]]; then
@@ -58,7 +66,10 @@ if [[ -z ${MISOKUBE_TEST_IMAGES:-} ]]; then
 fi
 bash hack/e2e/release-images.sh load "$images" "$source_commit"
 
-kind create cluster --config config/cluster/kind_cluster_release.yaml --name "$cluster" --kubeconfig "$KUBECONFIG"
+sed "s/^  kubeProxyMode: iptables$/  kubeProxyMode: $MISOKUBE_KUBE_PROXY_MODE/" \
+    config/cluster/kind_cluster_release.yaml > "$workspace/kind.yaml"
+grep -Fxq "  kubeProxyMode: $MISOKUBE_KUBE_PROXY_MODE" "$workspace/kind.yaml"
+kind create cluster --config "$workspace/kind.yaml" --name "$cluster" --kubeconfig "$KUBECONFIG"
 k get nodes -o wide > "$artifacts/nodes-before-cni.txt"
 k -n kube-system get pods -l k8s-app=kube-dns -o wide > "$artifacts/dns-before-cni.txt"
 for node in $(kind get nodes --name "$cluster"); do
@@ -83,6 +94,7 @@ done
 # The rehearsal uses local image pins. The published OCI chart embeds its pins.
 cat > "$workspace/site.yaml" <<EOF
 network:
+  kubeProxyMode: "$MISOKUBE_KUBE_PROXY_MODE"
   clusterPodCIDR: "$MISOKUBE_POD_CIDR"
   kubernetesAPIIPv4: "$api_ipv4"
   tenantKubeconfigHost: "$external_ipv4"
@@ -95,6 +107,9 @@ EOF
 helm --kube-context "$context" install misokube "${charts[0]}" --namespace "$platform" \
     --create-namespace -f "$workspace/site.yaml" --wait --timeout 5m
 helm --kube-context "$context" test misokube --namespace "$platform" --logs --timeout 3m
+if [[ $MISOKUBE_KUBE_PROXY_MODE == nftables ]]; then
+    python3 hack/e2e/kind-nftables.py --name "$cluster" | tee "$artifacts/nftables.log"
+fi
 k -n "$platform" get secret tenant-api-tls -o 'jsonpath={.data.ca\.crt}' | base64 -d > "$workspace/ca.crt"
 k -n "$platform" get secret tenant-api-auth -o 'jsonpath={.data.token}' | base64 -d > "$workspace/token"
 test -s "$workspace/ca.crt" && test -s "$workspace/token" || exit 1

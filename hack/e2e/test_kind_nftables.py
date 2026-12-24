@@ -15,11 +15,14 @@ SPEC.loader.exec_module(proxy)
 
 
 class NftablesLabTest(unittest.TestCase):
-    def test_only_cluster_name_and_proxy_mode_change(self):
+    def test_nftables_uses_release_image_with_local_topology(self):
         config = Path(__file__).resolve().parents[2] / "config" / "cluster"
         baseline = yaml.safe_load((config / "kind_cluster_deployment.yaml").read_text())
         lab = yaml.safe_load((config / "kind_cluster_nftables.yaml").read_text())
         self.assertEqual(baseline["networking"]["kubeProxyMode"], "iptables")
+        release = yaml.safe_load((config / "kind_cluster_release.yaml").read_text())
+        for node in baseline["nodes"]:
+            node["image"] = release["nodes"][0]["image"]
         baseline["name"] = "misokube-nftables"
         baseline["networking"]["kubeProxyMode"] = "nftables"
         self.assertEqual(lab, baseline)
