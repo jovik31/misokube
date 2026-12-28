@@ -208,7 +208,8 @@ and kernel state used to maintain them.
 
 The evaluated scope is ordinary, unfragmented unicast IPv4 TCP and UDP
 between managed workloads in registered vClusters, on the same worker or
-across workers, with the Service-aware programs and iptables kube-proxy.
+across workers, with the Service-aware programs and either native nftables
+or iptables kube-proxy on Kubernetes 1.36.4.
 The model also considers what a
 compromised workload could send beyond that evidence. The
 [traffic coverage table](#traffic-coverage) identifies the gaps.
@@ -373,7 +374,7 @@ service account, reading logs or connecting to a running container.
 | --- | --- |
 | Host authority stays with the platform | Tenants receive only their virtual kubeconfig. Keep the HTTPS Tenant API provisioning token and host credentials with operators. Check effective host RBAC, including impersonation, workload creation, EndpointSlices, Node metadata and admission configuration. The provisioner can manage sensitive objects inside enrolled Namespaces. |
 | Registration and workload restrictions are enforced | Use a dedicated host Namespace per vCluster. Verify the Namespace, Service, native API Pod and worker eligibility policies, their Deny bindings, the Pod CREATE and UPDATE webhook, its CA and effective host Pod Security Admission. Check exemptions for the syncer and target Namespace. Review existing Pods and tolerations before enrollment. |
-| Workers retain exclusive control of enforcement | Use the MisoKube CNI and Service-aware traffic control (TC) programs on every participating Linux worker, with iptables kube-proxy. Keep host networking, host mounts, BPF administration, the CNI socket and host network administration outside tenant control. Verify no competing rules overwrite reserved marks or detach hooks. |
+| Workers retain exclusive control of enforcement | Use the MisoKube CNI and Service-aware traffic control (TC) programs on every participating Linux worker, with either nftables or iptables kube-proxy. Keep host networking, host mounts, BPF administration, the CNI socket and host network administration outside tenant control. Verify no competing rules overwrite reserved marks or detach hooks. |
 | Underlay and platform ingress are restricted | Allow VXLAN only between participating workers with source anti-spoofing enforced by infrastructure. Limit virtual API NodePorts to authorized client networks and enforce API authentication. Fence lost workers before deleting their Node records or reusing addresses. |
 
 [Tenant resolution](../pkg/tenantmeta/metadata.go) requires the host Namespace
@@ -734,7 +735,7 @@ does not complete this review. Use isolated test tenants first.
 | --- | --- | --- |
 | G1 · Release and target · R19, R21–R22 | Independently confirm the host API, cluster identifier, installer revision, chart, build provenance and resolved image IDs. Match every participating node to the approved release, including the CNI binary and loaded BPF programs. | Stop the rollout. Quarantine any untrusted privileged build and investigate its access. |
 | G2 · Host authority · R01–R06, R11, R14–R15 | Inventory effective rights for tenant users, syncers, service accounts and support staff. Compare policies, bindings, webhook trust and exemptions to the reviewed configuration. Verify allowed and rejected admissions through the actual projection path. | Withhold tenant access. Investigate existing objects created while controls were missing. |
-| G3 · Worker integrity · R06–R10, R17–R19, R29 | Confirm primary CNI, Pod and VXLAN TC hooks, kernel support, iptables kube-proxy, nftables guard, mark ownership, persistent state and protected sockets. Match Pod and Node UIDs, current Leases and readiness. Verify uniqueness of worker identities, routes and CIDRs. | Exclude affected machines. Fence any lost or untrusted worker externally before address or identity reuse. |
+| G3 · Worker integrity · R06–R10, R17–R19, R29 | Confirm primary CNI, Pod and VXLAN TC hooks, kernel support, [kube-proxy mode](production-install.md#kube-proxy-mode) and live Service translation before the nftables guard, mark ownership, persistent state and protected sockets. Match Pod and Node UIDs, current Leases and readiness. Verify uniqueness of worker identities, routes and CIDRs. | Exclude affected machines. Fence any lost or untrusted worker externally before address or identity reuse. |
 | G4 · Perimeter and exceptions · R08–R09, R13–R15, R25, R31–R34 | Record actual switch and firewall enforcement, authorized VXLAN peers, ingress sources, MTU, virtual API ports, DNS opt-ins, upstreams and other listeners. Account for secondary interfaces, tunnels, proxies and management paths. | Close or independently isolate unreviewed paths. A reachable untrusted overlay invalidates the worker trust assumption. |
 | G5 · Tenant and credentials · R01–R05, R14, R20, R22, R25 | Map an accountable owner to the Tenant, host Namespace UID, release, storage, authorized workers, virtual API and credential issuer. Verify tenant users can operate only their intended virtual scope. Demonstrate revocation. | Pause handoff. Reissue misdirected credentials and check earlier actions and copies. |
 | G6 · Data lifecycle · R19–R20, R24 | Identify volume and snapshot owners, retention, authorized readers, encryption, backup scope and restore approvals. Rehearse restore and removal in isolation, including old credential rejection. | Keep retained data and names unavailable to new owners. Require a separate storage decision. |

@@ -1,18 +1,23 @@
-# Indexed Service authorization and experimental nftables kube-proxy
+# Indexed Service authorization with nftables and iptables kube-proxy
 
-The experimental [kind profile](../config/cluster/kind_cluster_nftables.yaml)
-uses one control plane and two workers with the release rehearsal's pinned
-Kubernetes image.
-Kubernetes still selects the Service backend and performs DNAT. MisoKube
-checks the original VIP and actual backend in its own nftables table.
-The authorization index works with both proxy modes. The default stays
-iptables. For an existing native nftables test cluster, select
-`network.kubeProxyMode: nftables` in Helm or export
-`MISOKUBE_KUBE_PROXY_MODE=nftables` for the
-[direct installer](production-install.md#experimental-nftables-kube-proxy-profile).
-Both paths verify the configured mode and leave kube-proxy running as configured.
-The [production security conditions](threat-model.md#deployment-gates) still
-apply to the qualified iptables configuration.
+New MisoKube kind clusters use Kubernetes 1.36.4 and native nftables
+kube-proxy by default. Existing iptables installations can stay on
+iptables. The [installer and Helm hooks](production-install.md#kube-proxy-mode)
+detect either mode unless you pin one. They leave the host proxy untouched.
+
+In both modes Kubernetes selects the Service backend and performs DNAT.
+MisoKube checks the original VIP and actual backend in its own nftables
+table. Both modes use the same authorization index and the same
+[deployment gates](threat-model.md#deployment-gates).
+
+For the ordinary local cluster choose one command. Use distinct names
+if you want both clusters. Profiles passed with `KIND_CONFIG` retain their
+proxy mode unless you choose an explicit override.
+
+```sh
+make kind-cluster
+MISOKUBE_KUBE_PROXY_MODE=iptables make kind-cluster KIND_CLUSTER_NAME=misokube-iptables
+```
 
 ## Create the local cluster
 
@@ -61,12 +66,25 @@ kind delete cluster --name misokube-nftables --kubeconfig "$PWD/bin/misokube-nft
 
 ## Release rehearsal
 
-Full CI runs the isolation suite under both proxy modes. Only the default
-iptables run supplies artifacts for promotion. To run the native nftables
-suite from a clean checkout, give the script a new artifact directory.
+Full CI runs isolation and recovery for each proxy mode on Kubernetes
+1.36.4. Recovery includes a Helm upgrade with no proxy field in the site
+file, a check that kube-proxy configuration stayed unchanged, graceful
+and abrupt worker removal, and vCluster restore. The nftables job also
+checks hook order on joined workers. The nftables isolation job stages
+the candidate for promotion after a manual release request.
+
+Each run checks the provisioned vCluster API via the first worker's
+primary IPv4 and assigned HTTPS NodePort. The client runs on the Docker
+host outside the kind nodes. It verifies the certificate, reads a namespace
+using tenant credentials and checks that an anonymous read is denied.
+The provisioning API uses a separate loopback port-forward. This test
+does not exercise a site's external load balancer or perimeter firewall.
+
+Run either suite from a clean checkout with a new artifact directory.
 
 ```sh
-MISOKUBE_KUBE_PROXY_MODE=nftables bash hack/e2e/kind-release.sh --isolation /tmp/misokube-nftables-results
+bash hack/e2e/kind-release.sh --recovery /tmp/misokube-nft-recovery
+MISOKUBE_KUBE_PROXY_MODE=iptables bash hack/e2e/kind-release.sh --isolation /tmp/misokube-ipt-isolation
 ```
 
 ## Initial local benchmark

@@ -14,8 +14,13 @@ KIND_CONFIG       ?= config/cluster/kind_cluster_deployment.yaml
 KIND_NFTABLES_NAME ?= misokube-nftables
 NFTABLES_KUBECONFIG := $(LOCALBIN)/$(KIND_NFTABLES_NAME).kubeconfig
 
-KIND_NODE_IMG        ?= kind-node-nettool:v1.33.1
+KIND_NODE_IMG        ?= kind-node-nettool:v1.36.4
 KIND_NODE_DOCKERFILE ?= hack/e2e/kind-node/Dockerfile
+
+# Preserve per-node images from a custom KIND_CONFIG unless explicitly overridden.
+ifneq ($(origin KIND_NODE_IMG),file)
+KIND_IMAGE_FLAG := --image "$(KIND_NODE_IMG)"
+endif
 
 # Local runtime image tags. These must match config/cluster/local_daemon.yaml.
 DAEMON_COMPONENT       ?= daemon
@@ -169,21 +174,27 @@ install-helm: ## Preflight, bootstrap and install or upgrade MisoKube in PRODUCT
 
 ##@ kind cluster
 
+build_kind_node = $(DOCKER) build -f "$(KIND_NODE_DOCKERFILE)" -t "$(KIND_NODE_IMG)" "$(dir $(KIND_NODE_DOCKERFILE))"
+
 .PHONY: kind-node-image
 kind-node-image: ## Build the custom kind node image with networking/eBPF tools
-	$(DOCKER) build \
-		-f "$(KIND_NODE_DOCKERFILE)" \
-		-t "$(KIND_NODE_IMG)" "$(dir $(KIND_NODE_DOCKERFILE))"
+	$(build_kind_node)
 
 .PHONY: kind-cluster
-kind-cluster: kind-node-image ## Create the main MisoKube kind cluster if it does not already exist
-	@if kind get clusters | grep -qx '$(KIND_CLUSTER_NAME)'; then \
-		echo "kind cluster $(KIND_CLUSTER_NAME) already exists"; \
-	else \
-		kind create cluster \
-			--name $(KIND_CLUSTER_NAME) \
-			--config $(KIND_CONFIG); \
-	fi
+kind-cluster: ## Create a local cluster with nftables by default or MISOKUBE_KUBE_PROXY_MODE=iptables
+	@set -eu; \
+	clusters=$$(kind get clusters); \
+	if grep -Fxq -- "$(KIND_CLUSTER_NAME)" <<< "$$clusters"; then \
+		echo "kind cluster $(KIND_CLUSTER_NAME) already exists, leaving it unchanged"; \
+		exit 0; \
+	fi; \
+	profile="$(KIND_CONFIG)"; \
+	if [[ -n "$${MISOKUBE_KUBE_PROXY_MODE:-}" ]]; then \
+		profile=$$(mktemp); trap 'rm -f -- "$$profile"' EXIT; \
+		python3 hack/e2e/kind-proxy-config.py "$(KIND_CONFIG)" > "$$profile"; \
+	fi; \
+	$(build_kind_node); \
+	kind create cluster --name "$(KIND_CLUSTER_NAME)" --config "$$profile" $(KIND_IMAGE_FLAG)
 
 .PHONY: kind-cluster-check
 kind-cluster-check: ## Fail if the main MisoKube kind cluster does not exist
@@ -203,8 +214,15 @@ kind-release-registry: kind-cluster-check ## Attach the local Docker registry to
 kind-cluster-delete: ## Delete the main MisoKube kind cluster
 	kind delete cluster --name $(KIND_CLUSTER_NAME)
 
+# Reject a bad override before either explicit recreation target deletes anything.
+.PHONY: kind-validate-proxy-mode
+kind-validate-proxy-mode:
+	@if [[ -n "$${MISOKUBE_KUBE_PROXY_MODE:-}" ]]; then \
+		python3 hack/e2e/kind-proxy-config.py "$(KIND_CONFIG)" >/dev/null; \
+	fi
+
 .PHONY: kind-cluster-reset
-kind-cluster-reset: ## Recreate the main MisoKube kind cluster
+kind-cluster-reset: kind-validate-proxy-mode ## Recreate the main MisoKube kind cluster
 	-$(MAKE) kind-cluster-delete
 	$(MAKE) kind-cluster
 
@@ -326,7 +344,7 @@ kind-vcluster-scale-test: kind-cluster-check ## Run Service traffic and churn ac
 	PYTHONDONTWRITEBYTECODE=1 python3 hack/e2e/vcluster-scale.py --context "$(KIND_CONTEXT)" $(VCLUSTER_SCALE_FLAGS)
 
 .PHONY: kind-e2e-test
-kind-e2e-test: ## Recreate kind, deploy MisoKube, and run the host-native connectivity suite
+kind-e2e-test: kind-validate-proxy-mode ## Recreate kind, deploy MisoKube, and run the host-native connectivity suite
 	-$(MAKE) kind-cluster-delete
 	$(MAKE) kind-e2e
 	$(MAKE) kind-e2e-fixtures

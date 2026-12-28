@@ -11,11 +11,11 @@ if [[ $# != 1 || -z "$1" || "$1" == -* ]]; then
     exit 2
 fi
 
-# The same expectation goes to the direct preflight and both Helm hooks.
-export MISOKUBE_KUBE_PROXY_MODE=${MISOKUBE_KUBE_PROXY_MODE:-iptables}
+# This script provisions a new host. The installer also supports detecting
+# either mode on an existing host, but kind needs a concrete choice here.
+export MISOKUBE_KUBE_PROXY_MODE=${MISOKUBE_KUBE_PROXY_MODE:-nftables}
 case "$MISOKUBE_KUBE_PROXY_MODE" in
-    iptables) ;;
-    nftables) python3 -c 'import yaml' ;;
+    iptables|nftables) ;;
     *) echo 'MISOKUBE_KUBE_PROXY_MODE must be iptables or nftables' >&2; exit 2 ;;
 esac
 
@@ -45,9 +45,11 @@ cleanup() {
 trap cleanup EXIT
 
 printf '%s\n' "$source_commit" > "$artifacts/source-commit"
+printf '%s\n' "$MISOKUBE_KUBE_PROXY_MODE" > "$artifacts/proxy-mode"
 mkdir "$workspace/source"
 git -C "$root" archive "$source_commit" | tar -xf - -C "$workspace/source"
 cd -- "$workspace/source"
+python3 hack/e2e/kind-proxy-config.py config/cluster/kind_cluster_release.yaml > "$workspace/kind.yaml"
 
 # CI installs the exact package checked by integration. A standalone
 # rehearsal can still package the clean source archive itself.
@@ -66,9 +68,6 @@ if [[ -z ${MISOKUBE_TEST_IMAGES:-} ]]; then
 fi
 bash hack/e2e/release-images.sh load "$images" "$source_commit"
 
-sed "s/^  kubeProxyMode: iptables$/  kubeProxyMode: $MISOKUBE_KUBE_PROXY_MODE/" \
-    config/cluster/kind_cluster_release.yaml > "$workspace/kind.yaml"
-grep -Fxq "  kubeProxyMode: $MISOKUBE_KUBE_PROXY_MODE" "$workspace/kind.yaml"
 kind create cluster --config "$workspace/kind.yaml" --name "$cluster" --kubeconfig "$KUBECONFIG"
 k get nodes -o wide > "$artifacts/nodes-before-cni.txt"
 k -n kube-system get pods -l k8s-app=kube-dns -o wide > "$artifacts/dns-before-cni.txt"
@@ -81,6 +80,9 @@ export MISOKUBE_POD_CIDR=10.244.0.0/16
 api_ipv4=$(k -n default get endpointslice -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[0].endpoints[0].addresses[0]}')
 external_ipv4=$(k get node "$cluster-worker" -o 'jsonpath={.status.addresses[?(@.type=="InternalIP")].address}')
 bash hack/install/preflight.sh "$context" "$MISOKUBE_POD_CIDR"
+proxy_config() { k -n kube-system get configmap kube-proxy -o 'jsonpath={.data.config\.conf}'; }
+proxy_config > "$workspace/proxy-before"
+test -s "$workspace/proxy-before"
 
 for image in daemon orchestrator cni tenant-api; do
     tag="localhost:5005/misokube/$image:$cluster"
@@ -94,7 +96,6 @@ done
 # The rehearsal uses local image pins. The published OCI chart embeds its pins.
 cat > "$workspace/site.yaml" <<EOF
 network:
-  kubeProxyMode: "$MISOKUBE_KUBE_PROXY_MODE"
   clusterPodCIDR: "$MISOKUBE_POD_CIDR"
   kubernetesAPIIPv4: "$api_ipv4"
   tenantKubeconfigHost: "$external_ipv4"
@@ -105,8 +106,15 @@ images:
   tenantAPI: "$(cat "$artifacts/tenant-api.ref")"
 EOF
 helm --kube-context "$context" install misokube "${charts[0]}" --namespace "$platform" \
-    --create-namespace -f "$workspace/site.yaml" --wait --timeout 5m
+    --create-namespace -f "$workspace/site.yaml" --set-string "network.kubeProxyMode=$MISOKUBE_KUBE_PROXY_MODE" --wait --timeout 5m
+if [[ $suite == recovery || $suite == full ]]; then
+    # Older site files omit kubeProxyMode. Exercise the default upgrade and
+    # test hooks with that input on each backend, without inheriting the pin.
+    helm --kube-context "$context" upgrade misokube "${charts[0]}" --namespace "$platform" \
+        --reset-values -f "$workspace/site.yaml" --wait --timeout 5m
+fi
 helm --kube-context "$context" test misokube --namespace "$platform" --logs --timeout 3m
+proxy_config | cmp "$workspace/proxy-before" -
 if [[ $MISOKUBE_KUBE_PROXY_MODE == nftables ]]; then
     python3 hack/e2e/kind-nftables.py --name "$cluster" | tee "$artifacts/nftables.log"
 fi
@@ -121,7 +129,9 @@ MISOKUBE_DAEMON_IMAGE="$(cat "$artifacts/daemon.ref")" MISOKUBE_ORCHESTRATOR_IMA
     bash hack/install/verify-production.sh "$context"
 tenants=(release-a release-b)
 if [[ $suite != smoke ]]; then tenants+=(release-c); fi
-bash hack/e2e/kind-release-provision.sh "$context" "$platform" "$workspace/ca.crt" "$workspace/token" "$workspace/tenants" "${tenants[@]}"
+MISOKUBE_NODEPORT_EVIDENCE="$artifacts/nodeport.jsonl" \
+    bash hack/e2e/kind-release-provision.sh "$context" "$platform" "$workspace/ca.crt" "$workspace/token" "$workspace/tenants" "${tenants[@]}"
+test -s "$artifacts/nodeport.jsonl"
 helm --kube-context "$context" --namespace misokube-release-a list --output json > "$artifacts/vcluster-release.json"
 
 # Full local mode runs all scenarios. CI runs the two groups independently.
@@ -153,5 +163,7 @@ kubectl --context "$context" -n "$platform" logs -l app=daemon --prefix --tail=-
     | awk '/Kubernetes API usage/' > "$artifacts/node-api-usage.log"
 (
     cd -- "$artifacts"
-    sha256sum source-commit ./*.tgz ./*.ref > SHA256SUMS
+    evidence=(source-commit proxy-mode nodeport.jsonl ./*.tgz ./*.ref)
+    if [[ $MISOKUBE_KUBE_PROXY_MODE == nftables ]]; then evidence+=(nftables.log); fi
+    sha256sum "${evidence[@]}" > SHA256SUMS
 )

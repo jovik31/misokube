@@ -44,15 +44,15 @@ services, = ipv4_services
 if services.overlaps(cluster) or api_vip not in services:
     sys.exit(f"Service CIDR {services}, API Service {api_vip}, and Pod CIDR {cluster} are inconsistent")
 
-expected = os.environ.get("MISOKUBE_KUBE_PROXY_MODE") or "iptables"
-if expected not in ("iptables", "nftables"):
-    sys.exit("MISOKUBE_KUBE_PROXY_MODE must be iptables or nftables")
+expected = os.environ.get("MISOKUBE_KUBE_PROXY_MODE") or "auto"
+if expected not in ("auto", "iptables", "nftables"):
+    sys.exit("MISOKUBE_KUBE_PROXY_MODE must be auto, iptables or nftables")
 proxy = json.loads((root / "kube-proxy").read_text())["data"].get("config.conf", "")
-if not proxy.strip():
+if not isinstance(proxy, str) or not proxy.strip():
     sys.exit("Cannot read the kube-proxy config.conf")
 
-# kubeadm emits block YAML with plain top-level keys. Only accept a
-# single-line mode so an indented continuation cannot look like the default.
+# kubeadm emits block YAML with plain top-level keys. Require single-line
+# mode and clusterCIDR values so continuations cannot look like omissions.
 def unique_fields(pairs):
     fields = dict(pairs)
     if len(fields) != len(pairs):
@@ -60,21 +60,26 @@ def unique_fields(pairs):
     return fields
 
 if proxy.lstrip().startswith("{"):
-    config = json.loads(proxy, object_pairs_hook=unique_fields)
+    try:
+        config = json.loads(proxy, object_pairs_hook=unique_fields)
+    except json.JSONDecodeError:
+        sys.exit("Invalid JSON in kube-proxy config.conf")
 else:
     fields = []
     for line in proxy.splitlines():
         line = re.sub(r"(^|\s)#.*$", "", line).rstrip()
         if not line or (not fields and line == "---"):
             continue
-        if line.startswith((" ", "- ")) and fields and fields[-1][0] != "mode":
+        if line.startswith((" ", "- ")) and fields and fields[-1][0] not in ("mode", "clusterCIDR"):
             continue
-        field = re.fullmatch(r"([a-zA-Z0-9_-]+)[ \t]*:(.*)", line)
+        field = re.fullmatch(r"([a-zA-Z0-9_-]+)[ \t]*:(?=[ \t]|$)(.*)", line)
         if not field:
             sys.exit("Expected kubeadm block YAML in kube-proxy config.conf")
         key, value = field.groups()
         value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+        if value in ("~", "null", "Null", "NULL"):
+            value = None
+        elif len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
             value = value[1:-1]
         fields.append((key, value))
     config = unique_fields(fields)
@@ -83,8 +88,13 @@ if not config:
 actual = config.get("mode")
 if actual is None or actual == "":
     actual = "iptables"
-if actual != expected:
+if actual not in ("iptables", "nftables"):
+    sys.exit(f"Unsupported host kube-proxy mode {actual!r}")
+if expected != "auto" and actual != expected:
     sys.exit(f"Expected kube-proxy mode {expected}, found {actual}")
+proxy_cidr = config.get("clusterCIDR")
+if proxy_cidr not in (None, "", str(cluster)):
+    sys.exit(f"kube-proxy clusterCIDR {proxy_cidr!r} differs from {cluster}")
 
 nodes = json.loads((root / "nodes").read_text())["items"]
 if not nodes:
@@ -199,5 +209,5 @@ for slice_ in objects("endpoint-slices"):
                 not ports or any(port.get("protocol", "TCP") != "TCP" or port.get("port") != 8443 for port in ports)):
             sys.exit(f"EndpointSlice {namespace}/{metadata['name']} has an unverified ready vCluster API backend")
 
-print(f"Cluster API preflight passed for {len(nodes)} Linux amd64 nodes and Pod CIDR {cluster}")
+print(f"Cluster API preflight passed for {len(nodes)} Linux amd64 nodes, Pod CIDR {cluster} and kube-proxy mode {actual}")
 PY

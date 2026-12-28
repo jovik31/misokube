@@ -113,12 +113,22 @@ func TestProxyAndServiceCIDR(t *testing.T) {
 		allow            bool
 	}{
 		{"mode: iptables", "", true},
+		{"mode: nftables", "", true},
+		{"mode: iptables", "auto", true},
+		{"mode: nftables", "auto", true},
+		{"mode: \"\"", "auto", true},
 		{"mode: \"\"", "iptables", true},
 		{"clusterCIDR: 10.244.0.0/16", "iptables", true},
+		{"clusterCIDR: 10.244.0.0/16", "nftables", false},
 		{"mode: nftables\nclusterCIDR: 10.244.0.0/16", "nftables", true},
 		{"mode: ipvs", "", false},
 		{"mode: ipvs", "ipvs", false},
-		{"mode: nftables", "", false},
+		{"mode: ipvs", "auto", false},
+		{"mode: auto", "auto", false},
+		{"mode: [nftables]", "auto", false},
+		{"mode: nftables\nmode: iptables", "auto", false},
+		{"mode: nftables", "invalid", false},
+		{"{}", "auto", false},
 		{"mode: nftables", "iptables", false},
 		{"mode: iptables", "nftables", false},
 		{"mode: \"\"", "nftables", false},
@@ -131,9 +141,11 @@ func TestProxyAndServiceCIDR(t *testing.T) {
 		if _, err = maps.Update(ctx, cfg, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		err = CheckHost(ctx, client, "10.244.0.0/16", tt.expected, true)
-		if (err == nil) != tt.allow {
-			t.Errorf("config %q, expected mode %q, want allow=%t, got error %v", tt.config, tt.expected, tt.allow, err)
+		for _, fresh := range []bool{true, false} {
+			err = CheckHost(ctx, client, "10.244.0.0/16", tt.expected, fresh)
+			if (err == nil) != tt.allow {
+				t.Errorf("config %q, expected mode %q, fresh=%t, want allow=%t, got error %v", tt.config, tt.expected, fresh, tt.allow, err)
+			}
 		}
 	}
 	if CheckHost(ctx, host(), "10.0.0.0/8", "", true) == nil {

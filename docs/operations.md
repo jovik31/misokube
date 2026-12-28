@@ -87,6 +87,11 @@ hostctl get nodes -l "misokube.com/tenant.$TENANT=true"
 
 ## Compatibility
 
+New Kubernetes 1.36.4 kind clusters from this checkout default to native
+nftables. The [installer](production-install.md#kube-proxy-mode) accepts
+both iptables and nftables. Upgrading MisoKube leaves the host proxy in place.
+Verify the virtual API HTTPS NodePort from the intended client network.
+
 The table summarizes the [rc.2 rehearsal](https://github.com/jovik31/misokube/actions/runs/51124957702) and local checks on that chart.
 
 | Environment | Kubernetes and tools | OS and kernel | Evidence |
@@ -94,4 +99,4 @@ The table summarizes the [rc.2 rehearsal](https://github.com/jovik31/misokube/ac
 | GitHub Actions, one control plane and three kind workers | Kubernetes 1.36.4, kind 0.33.0, Helm 4.3.1, kubectl 1.36.7 | Ubuntu 24.04 runner, Linux amd64, shared host kernel | Full release suite, publish, anonymous pull and clean install passed. Runner kernel patch level is unpinned. |
 | Local Docker on WSL2, three kind workers | Kubernetes 1.36.4, kind 0.29.0, Helm 4.3.1 | Debian 13 node containers, shared `6.6.87.2-microsoft-standard-WSL2` kernel, amd64 | Public chart install, worker traffic, tenant provisioning, PVC binding and tenant API access passed. |
 
-The tested profile uses IPv4, iptables kube-proxy and MisoKube as the first CNI. The Tenant API bundles vCluster 0.37.8. The local lab used Metrics Server 0.8.0 with kind's self-signed kubelet exception and node-local storage. Use verified kubelet TLS and a suitable backup-capable storage provider for shared deployments. Other Kubernetes versions, kernels, architectures and vCluster versions need separate validation.
+The rc.2 profile uses IPv4, iptables kube-proxy and MisoKube as the first CNI. The Tenant API bundles vCluster 0.37.8. The local lab used Metrics Server 0.8.0 with kind's self-signed kubelet exception and node-local storage. Use verified kubelet TLS and a suitable backup-capable storage provider for shared deployments. Other Kubernetes versions, kernels, architectures and vCluster versions need separate validation.

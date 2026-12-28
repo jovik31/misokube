@@ -101,9 +101,10 @@ the worker handles.
 
 The supported Service path covers selector-backed IPv4 ClusterIP Services
 over TCP and UDP with local and remote backends. Kubernetes selects the
-backend and performs NAT. The release rehearsal used vCluster 0.37.8 on
-Kubernetes 1.36.4 with kube-proxy in iptables mode.
-[Kubernetes Service proxy behavior](https://kubernetes.io/docs/reference/networking/virtual-ips/#proxy-mode-iptables) ·
+backend and performs NAT. The release rehearsal exercises vCluster 0.37.8
+on Kubernetes 1.36.4 with both nftables and iptables kube-proxy. The same
+MisoKube guard follows Service DNAT in both modes.
+[Kubernetes Service proxy behavior](https://kubernetes.io/docs/reference/networking/virtual-ips/#proxy-mode-nftables) ·
 [Release rehearsal](../hack/e2e/kind-release.sh)
 
 The Tenant API provisions one vCluster per dedicated host Namespace. Enrollment
@@ -676,6 +677,12 @@ exhaustion. They run separately from the live traffic checks.
 | L2 | Interrupt one worker's API connection and delete a disposable Service | First verify that host admission accepts an ordinary Pod and denies reserved API labels and policy tolerations, including an update. Observe removal of the deleted and unchanged VIPs in under 30 seconds and a local readiness refusal for stale policy. Verify denied TCP and UDP Service and direct probes, healthy controls, sender postrouting and no receiver payload. Confirm heartbeat loss, taint installation and an unschedulable Pod constrained to the worker. After reconnection the same Pod becomes Ready, current paths recover and the deleted VIP stays denied. |
 | L3 | Keep the remote worker stopped until the scheduling taint appears, then start it | Confirm that the taint clears, both previously bound remote Pods keep their UIDs, the virtual APIs respond and remote Service TCP and UDP recover. |
 | L4 | Delete a temporary registered host Namespace | Confirm direct same-tenant traffic stops while the backend container is still running. |
+
+L1 checks the client worker's VIP grant and waits for the backend worker
+to publish both the VIP and the Pod's source lease. It also checks that
+the backend worker withdraws both entries before the IP is reused. These
+workers reconcile independently. Each traffic assertion runs once, including
+the denial probes immediately after the client grant is withdrawn.
 
 The focused Go test
 `TestCompileRejectsStaleControllerEndpointAfterPodIPReuse` supplies the exact

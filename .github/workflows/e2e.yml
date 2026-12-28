@@ -18,7 +18,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON(inputs.full && '["isolation","recovery","nftables-isolation"]' || '["smoke"]') }}
+        # Preserve the iptables job and artifact names for existing consumers.
+        suite: ${{ fromJSON(inputs.full && '["isolation","recovery","nftables-isolation","nftables-recovery"]' || '["smoke"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,8 +27,7 @@ jobs:
       - uses: ./.github/actions/cluster-tools
         with:
           prepare-kind: true
-      - name: Install native nftables checker dependency
-        if: matrix.suite == 'nftables-isolation'
+      - name: Install kind profile and proxy checker dependency
         run: |
           python3 -m venv "$RUNNER_TEMP/proxy-check"
           "$RUNNER_TEMP/proxy-check/bin/pip" install PyYAML==6.0.2
@@ -44,19 +44,23 @@ jobs:
         env:
           MISOKUBE_TEST_IMAGES: ${{ runner.temp }}/images
           MISOKUBE_TEST_CHARTS: ${{ runner.temp }}/charts
-          MISOKUBE_KUBE_PROXY_MODE: ${{ matrix.suite == 'nftables-isolation' && 'nftables' || 'iptables' }}
-          SUITE: ${{ matrix.suite == 'nftables-isolation' && 'isolation' || matrix.suite }}
+          SUITE: ${{ matrix.suite }}
         run: |
-          bash hack/e2e/kind-release.sh "--$SUITE" "$RUNNER_TEMP/misokube-rehearsal"
+          case "$SUITE" in
+            smoke) ;; # Exercise the new-cluster default.
+            isolation|recovery) export MISOKUBE_KUBE_PROXY_MODE=iptables ;;
+            nftables-*) export MISOKUBE_KUBE_PROXY_MODE=nftables ;;
+          esac
+          bash hack/e2e/kind-release.sh "--${SUITE#nftables-}" "$RUNNER_TEMP/misokube-rehearsal"
           if [[ $SUITE != smoke ]]; then
             (cd "$RUNNER_TEMP/misokube-rehearsal" && sha256sum --strict --check SHA256SUMS)
           fi
-      # Only the default iptables isolation run supplies the promotion candidate.
+      # Only the default nftables isolation run supplies the promotion candidate.
       - name: Record tested image IDs and chart for promotion
-        if: matrix.suite == 'isolation'
+        if: matrix.suite == 'nftables-isolation'
         run: python3 -B hack/install/public_release.py stage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.suite == 'isolation' && github.event_name == 'workflow_dispatch' && github.event.inputs.publish == 'true'
+        if: matrix.suite == 'nftables-isolation' && github.event_name == 'workflow_dispatch' && github.event.inputs.publish == 'true'
         with:
           name: tested-images
           path: ${{ runner.temp }}/candidate
@@ -78,6 +82,9 @@ jobs:
           name: misokube-smoke-${{ github.sha }}
           path: |
             ${{ runner.temp }}/misokube-rehearsal/source-commit
+            ${{ runner.temp }}/misokube-rehearsal/proxy-mode
+            ${{ runner.temp }}/misokube-rehearsal/nodeport.jsonl
+            ${{ runner.temp }}/misokube-rehearsal/nftables.log
             ${{ runner.temp }}/misokube-rehearsal/acceptance/results.json
           if-no-files-found: warn
           overwrite: true
