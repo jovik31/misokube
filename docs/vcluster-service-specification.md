@@ -678,6 +678,12 @@ exhaustion. They run separately from the live traffic checks.
 | L3 | Keep the remote worker stopped until the scheduling taint appears, then start it | Confirm that the taint clears, both previously bound remote Pods keep their UIDs, the virtual APIs respond and remote Service TCP and UDP recover. |
 | L4 | Delete a temporary registered host Namespace | Confirm direct same-tenant traffic stops while the backend container is still running. |
 
+L1 checks the client worker's VIP grant and waits for the backend worker
+to publish both the VIP and the Pod's source lease. It also checks that
+the backend worker withdraws both entries before the IP is reused. These
+workers reconcile independently. Each traffic assertion runs once, including
+the denial probes immediately after the client grant is withdrawn.
+
 The focused Go test
 `TestCompileRejectsStaleControllerEndpointAfterPodIPReuse` supplies the exact
 stale controller snapshot and verifies rejection until the EndpointSlice target

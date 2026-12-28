@@ -361,7 +361,7 @@ def check_app(source, owner, backend, address, tag, allowed, port=8080, *, clien
         details.append(f"{source}/{client} → {owner}/{backend} {address}:{port} {protocol} "
                        f"reply={reply_ok} delivered={reached}")
         if (allowed and not (reply_ok and reached)) or (not allowed and (output != "no reply" or reached)):
-            raise RuntimeError("; ".join(details) + f"; client={output}")
+            raise RuntimeError(f"{tag}: " + "; ".join(details) + f"; client={output}")
     return details
 
 
@@ -694,6 +694,18 @@ def virtual_api_isolation():
     return details
 
 
+def wait_for_backend_policy(worker, address, backend_ip, *, present):
+    # The client VIP grant and the backend worker's local Pod lease are
+    # published independently. Observe withdrawal before accepting the same
+    # IP again. Poll kernel state only, never retry a traffic assertion.
+    def converged():
+        services, sources = worker_policy_entries(worker)
+        return (address in services) == present and (backend_ip in sources) == present
+
+    action = "publish" if present else "withdraw"
+    wait_for(f"{worker} to {action} VIP {address} and backend lease {backend_ip}", converged)
+
+
 def backend_ip_reuse_at(placement, worker):
     name = f"reused-{placement}"
     apply("blue", [pod(name, worker, program=STREAM_ECHO), service(name, name)])
@@ -706,6 +718,7 @@ def backend_ip_reuse_at(placement, worker):
         return service_generation(WORKERS[0], address)
 
     original_generation = wait_for("read original Service generation", generation)
+    wait_for_backend_policy(worker, address, before["status"]["podIP"], present=True)
     check_app("blue", "blue", name, address, f"L1-{placement}-before", True)
     client = find_host("blue", "pods", "client")["metadata"]["name"]
     token = f"{RUN}-held-{placement}"
@@ -744,6 +757,7 @@ def replace_backend(placement, worker, name, address, before, service_uid, origi
     if early_ip == old_ip:
         raise RuntimeError(f"{placement} Pod address was reused before the policy lease expired")
     kube("blue", "-n", NS, "delete", "pod", early, "--wait=false")
+    wait_for_backend_policy(worker, address, old_ip, present=False)
     # The quarantine includes the 45-second kernel lease, an in-flight API
     # read, and scheduled reconciliation on both sides of the wait.
     time.sleep(max(0, 68 - (time.monotonic() - retired_at)))
@@ -762,6 +776,7 @@ def replace_backend(placement, worker, name, address, before, service_uid, origi
     current_generation = generation()
     if old_ip == new_ip and current_generation <= original_generation:
         raise RuntimeError(f"{placement} reused backend IP without rotating the Service generation")
+    wait_for_backend_policy(worker, address, new_ip, present=True)
     details = [f"{placement} early allocation used {early_ip} while {old_ip} was reserved",
                f"{placement} backend UID {before['metadata']['uid']} → {after['metadata']['uid']}, "
                f"IP {old_ip} → {new_ip}, generation {original_generation} → {current_generation}",
