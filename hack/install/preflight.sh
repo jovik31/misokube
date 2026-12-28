@@ -51,8 +51,8 @@ proxy = json.loads((root / "kube-proxy").read_text())["data"].get("config.conf",
 if not isinstance(proxy, str) or not proxy.strip():
     sys.exit("Cannot read the kube-proxy config.conf")
 
-# kubeadm emits block YAML with plain top-level keys. Only accept a
-# single-line mode so an indented continuation cannot look like the default.
+# kubeadm emits block YAML with plain top-level keys. Require single-line
+# mode and clusterCIDR values so continuations cannot look like omissions.
 def unique_fields(pairs):
     fields = dict(pairs)
     if len(fields) != len(pairs):
@@ -70,14 +70,16 @@ else:
         line = re.sub(r"(^|\s)#.*$", "", line).rstrip()
         if not line or (not fields and line == "---"):
             continue
-        if line.startswith((" ", "- ")) and fields and fields[-1][0] != "mode":
+        if line.startswith((" ", "- ")) and fields and fields[-1][0] not in ("mode", "clusterCIDR"):
             continue
         field = re.fullmatch(r"([a-zA-Z0-9_-]+)[ \t]*:(?=[ \t]|$)(.*)", line)
         if not field:
             sys.exit("Expected kubeadm block YAML in kube-proxy config.conf")
         key, value = field.groups()
         value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+        if value in ("~", "null", "Null", "NULL"):
+            value = None
+        elif len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
             value = value[1:-1]
         fields.append((key, value))
     config = unique_fields(fields)
@@ -90,6 +92,9 @@ if actual not in ("iptables", "nftables"):
     sys.exit(f"Unsupported host kube-proxy mode {actual!r}")
 if expected != "auto" and actual != expected:
     sys.exit(f"Expected kube-proxy mode {expected}, found {actual}")
+proxy_cidr = config.get("clusterCIDR")
+if proxy_cidr not in (None, "", str(cluster)):
+    sys.exit(f"kube-proxy clusterCIDR {proxy_cidr!r} differs from {cluster}")
 
 nodes = json.loads((root / "nodes").read_text())["items"]
 if not nodes:

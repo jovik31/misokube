@@ -95,11 +95,13 @@ The published `0.2.0-rc.2` chart still requires iptables.
 | Require iptables | `MISOKUBE_KUBE_PROXY_MODE=iptables` | `iptables` |
 
 An omitted or empty mode in Kubernetes' own proxy configuration means
-iptables. An explicit mismatch or unsupported proxy fails preflight.
-The direct installer reads kubeadm block YAML or JSON. Automatic Helm
-checks run at install, upgrade and `helm test`. Existing site files
-without a proxy field continue to work. A pin keeps enforcing the selected
-mode on subsequent upgrades.
+iptables. An explicit mode mismatch or unsupported proxy fails preflight.
+If kube-proxy specifies a nonempty `clusterCIDR`, it must match the host
+Pod CIDR. The direct installer reads kubeadm block YAML or JSON. Automatic
+Helm checks run at install, upgrade and `helm test`. Existing site files
+without a proxy field continue to work. To enforce a specific mode on
+every upgrade, keep the pin in your Helm values file and pass it each
+time, or set `MISOKUBE_KUBE_PROXY_MODE` on each installer invocation.
 
 Native nftables requires Linux 5.13 or newer. Keep the iptables tools for
 MisoKube's outbound masquerade rule. By default native kube-proxy exposes
