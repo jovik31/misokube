@@ -35,7 +35,7 @@ case "$1" in
                 .github/workflows/publish.yml|.github/workflows/verify-release.yml|.github/actions/cluster-tools/*|\
                 hack/ci/select-suite.sh|hack/ci/load-chart.sh|hack/e2e/kind-release*.sh|hack/e2e/kind-worker-lifecycle.py|\
                 hack/e2e/kind-nodeport.py|hack/e2e/kind-proxy-config.py|hack/e2e/kind-nftables.py|\
-                hack/e2e/kind-ebpf.py|hack/e2e/kind-runtime.py|\
+                hack/e2e/kind-ebpf.py|hack/e2e/kind-runtime.py|hack/e2e/kind-agent-recovery.py|internal/webhook/registration.go|\
                 hack/install/preflight.sh|internal/bootstrap/checks.go|charts/misokube/templates/bootstrap.yaml|\
                 hack/e2e/kind-vcluster-restore.sh|hack/e2e/vcluster-*.py|hack/e2e/service-policy.py|\
                 hack/e2e/release-images.sh|config/cluster/kind_cluster_release.yaml)

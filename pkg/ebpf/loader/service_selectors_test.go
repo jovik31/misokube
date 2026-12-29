@@ -34,6 +34,65 @@ func TestServiceSelectorABI(t *testing.T) {
 	}
 }
 
+func TestClientAffinityABI(t *testing.T) {
+	spec, err := loadTcFirewallService()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, want := spec.Maps[serviceAffinityName], serviceAffinity.spec
+	if got == nil || got.Type != want.Type || got.MaxEntries != want.MaxEntries ||
+		got.Flags != want.Flags || got.KeySize != want.KeySize || got.ValueSize != want.ValueSize ||
+		binary.Size(tcFirewallServiceAffinityKey{}) != int(want.KeySize) ||
+		binary.Size(tcFirewallServiceAffinityBinding{}) != int(want.ValueSize) {
+		t.Fatalf("client affinity cache is incompatible: got %v, want %v", got, want)
+	}
+}
+
+func TestClientAffinityRows(t *testing.T) {
+	frontend := ServiceFrontend{
+		VIP: netip.MustParseAddr("10.96.2.3"), Protocol: unix.IPPROTO_TCP, Port: 443, Group: 7, Count: 2,
+		AffinityID: 0x1122334455667788, AffinityTimeoutSeconds: 86400,
+		BackendIDs: []uint64{0xaabbccdd12345678, 0xeeff000012345678},
+	}
+	rows, err := serviceSelectorRows([]ServiceFrontend{frontend}, nil)
+	if err != nil || len(rows) != 6 {
+		t.Fatalf("got %d rows, error %v", len(rows), err)
+	}
+	key := selectorKey{IP: frontend.VIP.As4(), Port: frontend.Port, Protocol: frontend.Protocol}
+	if rows[key].Count != 86400<<12|2 {
+		t.Fatal("invalid timeout and count encoding")
+	}
+	key.Kind = selectorAllocation
+	if rows[key] != (selectorValue{0x55667788, 0x11223344}) {
+		t.Fatal("incorrect allocation identity")
+	}
+	for i, high := range []uint32{0xaabbccdd, 0xeeff0000} {
+		slot := uint32(i + 1)
+		key.Kind, key.Group, key.IfIndex = selectorSlotBackend, slot, 0
+		if rows[key] != (selectorValue{0x12345678, high}) {
+			t.Fatalf("wrong backend at slot %d", slot)
+		}
+		key.Kind, key.Group, key.IfIndex = selectorBackendSlot, 0x12345678, high
+		if rows[key].Count != slot {
+			t.Fatalf("backend lost reverse mapping to slot %d", slot)
+		}
+	}
+	for _, mutate := range []func(*ServiceFrontend){
+		func(f *ServiceFrontend) { f.AffinityTimeoutSeconds = 86401 },
+		func(f *ServiceFrontend) { f.AffinityTimeoutSeconds = 0 },
+		func(f *ServiceFrontend) { f.AffinityID = 0 },
+		func(f *ServiceFrontend) { f.BackendIDs = []uint64{1} },
+		func(f *ServiceFrontend) { f.BackendIDs = []uint64{1, 0} },
+		func(f *ServiceFrontend) { f.BackendIDs = []uint64{1, 1} },
+	} {
+		bad := frontend
+		mutate(&bad)
+		if _, err := serviceSelectorRows([]ServiceFrontend{bad}, nil); err == nil {
+			t.Fatalf("invalid affinity accepted: %+v", bad)
+		}
+	}
+}
+
 func TestServiceSelectorRows(t *testing.T) {
 	disabled, err := serviceSelectorRows(nil, nil)
 	if disabled != nil || err != nil {
@@ -45,8 +104,8 @@ func TestServiceSelectorRows(t *testing.T) {
 	}
 	ip := netip.MustParseAddr("10.244.1.5")
 	vip := netip.MustParseAddr("10.96.2.3")
-	tcp := ServiceFrontend{vip, unix.IPPROTO_TCP, 443, 7, ServiceSlotMax}
-	udp := ServiceFrontend{vip, unix.IPPROTO_UDP, 443, 9, 1}
+	tcp := ServiceFrontend{VIP: vip, Protocol: unix.IPPROTO_TCP, Port: 443, Group: 7, Count: ServiceSlotMax}
+	udp := ServiceFrontend{VIP: vip, Protocol: unix.IPPROTO_UDP, Port: 443, Group: 9, Count: 1}
 	client := ServiceMember{ip, 12, 7}
 	rows, err := serviceSelectorRows([]ServiceFrontend{tcp, udp}, []ServiceMember{client, {ip, 12, 9}})
 	if err != nil {
@@ -64,12 +123,19 @@ func TestServiceSelectorRows(t *testing.T) {
 			t.Errorf("missing member for group %d", frontend.Group)
 		}
 	}
-	for _, invalid := range []ServiceFrontend{
-		{ip, 1, 53, 1, 1}, {ip, 6, 0, 1, 1}, {ip, 6, 53, 0, 1},
-		{ip, 6, 53, 1, 0}, {ip, 6, 53, 1, ServiceSlotMax + 1},
-		{netip.IPv4Unspecified(), 6, 53, 1, 1}, {netip.IPv6Loopback(), 6, 53, 1, 1},
-		tcp, {vip, unix.IPPROTO_TCP, 443, 9, 1},
+	for _, mutate := range []func(*ServiceFrontend){
+		func(f *ServiceFrontend) { f.Protocol = 1 },
+		func(f *ServiceFrontend) { f.Port = 0 },
+		func(f *ServiceFrontend) { f.Group = 0 },
+		func(f *ServiceFrontend) { f.Count = 0 },
+		func(f *ServiceFrontend) { f.Count = ServiceSlotMax + 1 },
+		func(f *ServiceFrontend) { f.VIP = netip.IPv4Unspecified() },
+		func(f *ServiceFrontend) { f.VIP = netip.IPv6Loopback() },
+		func(f *ServiceFrontend) { *f = tcp },
+		func(f *ServiceFrontend) { f.Protocol = unix.IPPROTO_TCP },
 	} {
+		invalid := udp
+		mutate(&invalid)
 		if _, err := serviceSelectorRows([]ServiceFrontend{tcp, invalid}, []ServiceMember{client}); err == nil {
 			t.Errorf("accepted invalid or duplicate frontend %+v", invalid)
 		}
@@ -93,7 +159,7 @@ func TestServiceSelectorCapacity(t *testing.T) {
 	vip := netip.MustParseAddr("10.96.2.3")
 	frontends := make([]ServiceFrontend, selectorCapacity-1)
 	for i := range frontends {
-		frontends[i] = ServiceFrontend{vip, unix.IPPROTO_TCP, uint16(i + 1), 9, 1}
+		frontends[i] = ServiceFrontend{VIP: vip, Protocol: unix.IPPROTO_TCP, Port: uint16(i + 1), Group: 9, Count: 1}
 	}
 	clients := []ServiceMember{
 		{netip.MustParseAddr("10.244.1.5"), 12, 9},
@@ -105,5 +171,11 @@ func TestServiceSelectorCapacity(t *testing.T) {
 	}
 	if rows, err := serviceSelectorRows(frontends, clients); err == nil || rows != nil {
 		t.Fatalf("over capacity got %d rows, error %v", len(rows), err)
+	}
+	frontends[0].AffinityTimeoutSeconds = 1
+	frontends[0].AffinityID = 10
+	frontends[0].BackendIDs = []uint64{20}
+	if rows, err := serviceSelectorRows(frontends, clients[:1]); err == nil || rows != nil {
+		t.Fatal("affinity metadata did not count toward the snapshot limit")
 	}
 }

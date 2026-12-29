@@ -1,9 +1,15 @@
 # Tenant-aware Services without kube-proxy
 
-This experimental mode targets fresh Linux amd64 IPv4 clusters. The
-NodeAgent supplies Service selection, NAT and policy. The existing
-`nftables` and `iptables` kube-proxy modes remain available. Automatic
-detection still requires one of those two modes.
+This experimental mode targets fresh Linux amd64 IPv4 clusters. With
+`kubeProxyMode: "none"`, the MisoKube NodeAgent owns Service routing.
+TC eBPF checks tenant access and selects a backend for managed Pods.
+The NodeAgent programs nftables directly for NAT, host and NodePort
+routing, and per-packet authorization. Linux conntrack tracks each
+translation and reverses it for replies. These kernel facilities are
+still required when kube-proxy is absent.
+
+Automatic detection still requires kube-proxy in `nftables` or
+`iptables` mode. Enable the experimental mode explicitly.
 
 ## Try it locally
 
@@ -53,8 +59,9 @@ The kind installer reads that endpoint from the Kubernetes EndpointSlice.
 2. On the host side of a Pod veth, TC eBPF checks the source IP, interface
    and attached tenant. It looks up the VIP, protocol and port, then
    verifies that the source belongs to the corresponding group. The
-   packet hash selects a one-based backend slot. TC clears any slot
-   supplied by a Pod before selection.
+   packet hash selects a one-based backend slot unless a valid ClientIP
+   binding selects an eligible backend. TC clears any slot supplied by
+   a Pod before selection.
 3. On the first packet, the MisoKube nftables prerouting NAT chain at
    priority -100 maps the original tuple and slot to a backend address
    and port. Linux conntrack retains the choice and reverses the translation
@@ -83,17 +90,36 @@ their own lease, backend verification and allocation generations.
 | Host network | Kubernetes API, CoreDNS, MisoKube webhook, Tenant API and the host-networked Metrics Server. |
 | External client | Registered vCluster HTTPS NodePort on the primary node IPv4 InternalIP with cluster-wide external traffic policy. Restrict ingress to authorized networks. |
 
-The supported paths use unfragmented IPv4. ClientIP session affinity,
-general NodePort and LoadBalancer Services, external IPs, SCTP, IPv6
-and topology-aware preferences are outside this first implementation.
-Services requesting ClientIP affinity receive no translation. Headless
-Services continue to use direct Pod routing.
+The supported paths use unfragmented IPv4. General NodePort and
+LoadBalancer Services, external IPs, SCTP, IPv6 and topology-aware
+preferences are outside this implementation. Headless Services continue
+to use direct Pod routing.
+
+### ClientIP session affinity
+
+For selector-backed tenant ClusterIP Services, set `sessionAffinity: ClientIP`.
+The idle timeout defaults to 10,800 seconds. Set
+`sessionAffinityConfig.clientIP.timeoutSeconds` to a value from 1 to 86,400
+to override it. Infrastructure and NodePort paths do not support affinity.
+
+Each worker caches up to 65,536 bindings in the pinned `tc_svc_affinity`
+LRU map. The key includes the client IP and veth index, VIP, protocol, port
+and an identity derived from the tenant and Service address allocation.
+TC checks the source grant and resolves the cached backend against the
+current eligible Pods on every hit. A slot reorder or agent restart can
+preserve the selection. Eviction, timeout, a new attachment, a new
+allocation or backend removal can change it. Conntrack continues to
+handle existing flows subject to current authorization.
+
+### Capacity
 
 Reserve packet mark bits 16–27 for the transient slot in addition to
 bits 28–29 used by forwarding. Reserve conntrack mark bits 15–31.
-The selector map holds up to 65,536 frontend and membership entries
-combined, with up to 4,095 slots per frontend. A publication error
-fences the worker. Keep the existing Pod, routing and policy limits in mind.
+The selector map holds up to 65,536 entries with up to 4,095 slots per
+frontend. Count one entry per frontend and per source membership.
+Each affinity frontend adds one allocation entry and two entries per
+backend. A publication error fences the worker. Keep the existing Pod,
+routing and policy limits in mind.
 
 ## Verification and recovery
 
@@ -108,20 +134,33 @@ bash hack/e2e/test-service-proxy.sh
 
 The isolated socket test uses synthetic Kubernetes objects, real CNI veths,
 TC programs, nftables and conntrack. It checks TCP and UDP, hairpin routing,
-tenant denial, protocol withdrawal, delayed replies, VIP reuse, unsupported
-affinity, local-only routing, the host API and a registered HTTPS NodePort.
+tenant denial, protocol withdrawal, delayed replies, VIP reuse, ClientIP
+affinity, local-only routing, the host API and HTTPS NodePort reuse.
 
 `make kind-ebpf-service-test` checks every kind node for absent kube-proxy
 workloads and rules, active selector maps, NAT and filter priorities, TLS to
 the API VIP and TCP and UDP DNS. It checks Service isolation from two
-tenants. For each transport it sends 32 fresh flows to a two-worker
-Service and 32 to a local-only Service. Backend logs must account for
-every token exactly once, with no delivery to the wrong worker or tenant.
+tenants. For each transport it sends 32 fresh flows to each of three
+Services with cluster-wide, local-only and ClientIP routing. Backend logs
+must account for every token exactly once, with no delivery to the wrong
+worker or tenant.
 
 In a disposable lab, `make kind-ebpf-restart-test` also rolls the daemon
 DaemonSet and repeats the distribution and isolation checks with the same
-Pod UIDs. Full CI runs this variant, grant revocation and VIP reuse.
-These tests use host-native tenants. They do not provision vClusters.
+Pod UIDs and checks that each ClientIP selection survived. Full CI runs
+this variant, grant revocation and VIP reuse with host-native tenants.
+
+For the Helm installation and two real vClusters, use a clean checkout
+with Helm and Docker Buildx in addition to the tools above. The release
+test creates its own kind host and deletes it on exit.
+
+```bash
+MISOKUBE_KUBE_PROXY_MODE=none bash hack/e2e/kind-release.sh --services "$(mktemp -d)/results"
+```
+
+This is the `ebpf-services` job in full CI. It checks external API access,
+control-plane agent recovery and 17 Service, DNS and direct traffic
+scenarios across two tenants. Worker lifecycle and scale tests are separate.
 
 `make kind-connectivity-test` also checks general Internet access. The
 HTTP probe requires a reachable upstream resolver for `example.com`.
@@ -130,15 +169,29 @@ The guard denies that unregistered DNAT path. If needed, use a reachable
 upstream for this test domain in the disposable lab's CoreDNS configuration.
 Keep the guard enabled.
 
-On a test worker inspect `nft -t list table ip misokube_service` and
+On a test worker inspect `nft list table ip misokube_service` and
 `bpftool map show pinned /sys/fs/bpf/misokube/tc/tc_svc_select`.
 Compare the `pod_dnat` and `authorize_service_request` counters with the
 drop counters and NodeAgent policy decisions. Check that the direct API
 endpoint remains reachable if the worker has been fenced.
 
-The control-plane NodeAgent supplies the admission webhook's Service
-route. If that agent disappears and its host lease expires, fail-closed
-admission can prevent Kubernetes from recreating the agent. Recovery
-from this failure is unqualified. Keep this mode in disposable labs.
+The control-plane NodeAgent supplies the webhook's Service route. When
+its host lease expires, ordinary Pod writes fail closed. In the protected
+`misokube-system` Namespace the [admission configuration](production-install.md#upgrade-and-recover)
+allows the trusted DaemonSet controller to recreate the proxy-free agent.
+The legacy install in `default` lacks this recovery exception.
+
+To repeat the outage alone on a disposable proxy-free Helm lab, run
+`python3 hack/e2e/kind-agent-recovery.py --disposable misokube-lab` with
+the lab's actual kind name and kubeconfig. It temporarily excludes the
+control-plane node from the DaemonSet, waits past the 45-second host
+lease and checks that both an ordinary Pod and a user-submitted copy of
+the NodeAgent fail admission. It restores the scheduling configuration
+and requires a new ready agent and successful admission with the original
+webhook configuration. CoreDNS replicas on the affected node can lose
+readiness during lease expiry. The test also waits for those replicas
+and the host's TCP and UDP DNS routes to recover. Keep this mode in
+disposable labs.
+
 To remove the lab, confirm the cluster name and run
 `make kind-cluster-delete` with the same environment.

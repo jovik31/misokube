@@ -3,10 +3,14 @@ package webhook
 import (
 	"bytes"
 	"context"
+	"os"
+	"slices"
+	"strings"
 	"testing"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/kubernetes/fake"
 )
 
@@ -145,6 +149,77 @@ func TestRecoveryConditionFollowsWebhookRegistration(t *testing.T) {
 		}
 		if len(hook.MatchConditions) != 1 || hook.MatchConditions[0].Expression != requirePodAdmission {
 			t.Fatalf("%s: missing or additional admission exception", step.namespace)
+		}
+	}
+}
+
+// Recovery depends on a separate API-server policy continuing to protect
+// controller templates while Pod admission cannot reach its Service.
+func TestRecoveryControllersCoveredByPlatformPolicy(t *testing.T) {
+	file, err := os.Open("../../config/admission/platform.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	decoder := yaml.NewYAMLOrJSONDecoder(file, 4096)
+	var policy admissionregistrationv1.ValidatingAdmissionPolicy
+	var binding admissionregistrationv1.ValidatingAdmissionPolicyBinding
+	if err := decoder.Decode(&policy); err != nil {
+		t.Fatal(err)
+	}
+	if err := decoder.Decode(&binding); err != nil {
+		t.Fatal(err)
+	}
+	if policy.Name != "misokube-platform-workloads" || policy.Spec.FailurePolicy == nil ||
+		*policy.Spec.FailurePolicy != admissionregistrationv1.Fail ||
+		binding.Spec.PolicyName != policy.Name || binding.Spec.MatchResources != nil ||
+		!slices.Contains(binding.Spec.ValidationActions, admissionregistrationv1.Deny) {
+		t.Fatal("the platform workload policy must deny untrusted writes independently of the webhook")
+	}
+	const namespace = "request.namespace == 'misokube-system'"
+	if len(policy.Spec.MatchConditions) != 1 || policy.Spec.MatchConditions[0].Expression != namespace ||
+		!strings.Contains(requirePodAdmission, namespace) {
+		t.Fatal("recovery must be restricted to the protected platform Namespace")
+	}
+	if !slices.ContainsFunc(policy.Spec.Validations, func(rule admissionregistrationv1.Validation) bool {
+		return strings.Contains(rule.Expression, "variables.controller ||") &&
+			strings.Contains(rule.Expression, "name('misokube-platform-workloads').check('update').allowed()")
+	}) || !slices.ContainsFunc(policy.Spec.Validations, func(rule admissionregistrationv1.Validation) bool {
+		return strings.Contains(rule.Expression, "namespaceObject") &&
+			strings.Contains(rule.Expression, "'misokube.com/tenant'") &&
+			strings.Contains(rule.Expression, "'misokube.io/tenant'")
+	}) {
+		t.Fatal("platform admission must protect templates and deny Pod-supplied tenant identities")
+	}
+	match := policy.Spec.MatchConstraints
+	if match == nil || match.NamespaceSelector != nil || match.ObjectSelector != nil || len(match.ExcludeResourceRules) != 0 {
+		t.Fatal("the platform policy must cover all recovery workloads")
+	}
+	for _, resource := range []string{"deployments", "replicasets", "daemonsets", "pods"} {
+		group := "apps"
+		if resource == "pods" {
+			group = ""
+		}
+		for _, op := range []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update} {
+			if !slices.ContainsFunc(match.ResourceRules, func(r admissionregistrationv1.NamedRuleWithOperations) bool {
+				return len(r.ResourceNames) == 0 && slices.Contains(r.APIGroups, group) &&
+					slices.Contains(r.APIVersions, "v1") && slices.Contains(r.Resources, resource) &&
+					slices.Contains(r.Operations, op) && r.Scope != nil && *r.Scope == admissionregistrationv1.NamespacedScope
+			}) {
+				t.Errorf("missing platform admission for %s %s", op, resource)
+			}
+		}
+	}
+	controller := ""
+	for _, variable := range policy.Spec.Variables {
+		if variable.Name == "controller" {
+			controller = variable.Expression
+		}
+	}
+	for _, name := range []string{"replicaset-controller", "daemon-set-controller"} {
+		account := "'system:serviceaccount:kube-system:" + name + "'"
+		if !strings.Contains(controller, account) || !strings.Contains(requirePodAdmission, account) {
+			t.Errorf("controller identity differs across platform policy and webhook for %s", name)
 		}
 	}
 }

@@ -3,6 +3,7 @@
 package servicepolicy
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -148,35 +149,8 @@ func TestIntegrationPodProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer red.Close()
-	checkUDP := func(c net.Conn, allow bool) net.Addr {
-		t.Helper()
-		if _, err := io.WriteString(c, "udp"); err != nil {
-			t.Fatal(err)
-		}
-		udp.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
-		var data [8]byte
-		n, peer, err := udp.ReadFrom(data[:])
-		if !allow {
-			if !errors.Is(err, os.ErrDeadlineExceeded) {
-				t.Fatalf("unexpected UDP delivery: %q, %v", data[:n], err)
-			}
-			return nil
-		}
-		if err != nil || string(data[:n]) != "udp" {
-			t.Fatalf("UDP request: %q, %v", data[:n], err)
-		}
-		if _, err := udp.WriteTo([]byte("reply"), peer); err != nil {
-			t.Fatal(err)
-		}
-		c.SetReadDeadline(time.Now().Add(time.Second))
-		n, err = c.Read(data[:])
-		if err != nil || string(data[:n]) != "reply" {
-			t.Fatalf("UDP reply: %q, %v", data[:n], err)
-		}
-		return peer
-	}
-	bluePeer := checkUDP(blue, true)
-	checkUDP(red, false)
+	bluePeer := checkProxyUDP(t, blue, udp, true)
+	checkProxyUDP(t, red, udp, false)
 
 	// Both transports use port 90. Withdraw UDP while keeping TCP live,
 	// then restore it on the same socket before changing the whole Service.
@@ -192,41 +166,43 @@ func TestIntegrationPodProxy(t *testing.T) {
 	if n, err := blue.Read(late[:]); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("withdrawn UDP reply delivered %q, %v", late[:n], err)
 	}
-	checkUDP(blue, false)
+	checkProxyUDP(t, blue, udp, false)
 	checkProxyTCP(t, clients[0], vip, tcp)
 	f.service.Spec.Ports, f.slice.Ports = ports, endpointPorts
 	refresh()
-	checkUDP(blue, true)
+	checkProxyUDP(t, blue, udp, true)
 	t.Log("verified protocol-specific withdrawal and recovery on the same VIP and port")
 
 	f.service.Spec.SessionAffinity = corev1.ServiceAffinityClientIP
+	f.service.Spec.SessionAffinityConfig = &corev1.SessionAffinityConfig{ClientIP: &corev1.ClientIPConfig{TimeoutSeconds: ptr.To(int32(0))}}
 	refresh()
 	expectProxyTCPDenied(t, clients[0], vip)
-	checkUDP(blue, false)
+	checkProxyUDP(t, blue, udp, false)
 	f.service.Spec.SessionAffinity = corev1.ServiceAffinityNone
+	f.service.Spec.SessionAffinityConfig = nil
 	refresh()
-	checkUDP(blue, true)
+	checkProxyUDP(t, blue, udp, true)
 	checkProxyTCP(t, clients[0], vip, tcp)
-	t.Log("unsupported ClientIP affinity blocks new and established flows until removed")
+	t.Log("invalid ClientIP timeout blocks new and established flows until removed")
 
-	checkProxyLocality(t, clients[0], &input, refresh, tcp)
+	checkProxyAffinityAndLocality(t, clients[0], clients[1], &input, refresh, tcp, udp)
 	input.slices = nil
 	refresh()
-	checkUDP(blue, false)
+	checkProxyUDP(t, blue, udp, false)
 	input.slices = []*discoveryv1.EndpointSlice{f.slice}
 	refresh()
-	checkUDP(blue, true)
+	checkProxyUDP(t, blue, udp, true)
 	// Even an identical new Service cannot inherit the old connection.
 	f.service.UID = "recreated"
 	f.slice.OwnerReferences[0].UID = f.service.UID
 	refresh()
-	checkUDP(blue, false)
+	checkProxyUDP(t, blue, udp, false)
 	fresh, err := proxyDial(clients[0], "udp4", vip)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer fresh.Close()
-	checkUDP(fresh, true)
+	checkProxyUDP(t, fresh, udp, true)
 	checkHostListeners(t, guard, node, clients[0], clients[2], w.last)
 }
 
@@ -271,7 +247,35 @@ func checkProxyTCP(t *testing.T, clientNS ns.NetNS, address string, listener net
 	t.Logf("TCP client %s reached %s via %s", client.LocalAddr(), server.LocalAddr(), client.RemoteAddr())
 }
 
-func checkProxyLocality(t *testing.T, client ns.NetNS, input *policyInputs, refresh func(), local net.Listener) {
+func checkProxyUDP(t *testing.T, c net.Conn, udp net.PacketConn, allow bool) net.Addr {
+	t.Helper()
+	if _, err := io.WriteString(c, "udp"); err != nil {
+		t.Fatal(err)
+	}
+	udp.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	var data [8]byte
+	n, peer, err := udp.ReadFrom(data[:])
+	if !allow {
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("unexpected UDP delivery: %q, %v", data[:n], err)
+		}
+		return nil
+	}
+	if err != nil || string(data[:n]) != "udp" {
+		t.Fatalf("UDP request: %q, %v", data[:n], err)
+	}
+	if _, err := udp.WriteTo([]byte("reply"), peer); err != nil {
+		t.Fatal(err)
+	}
+	c.SetReadDeadline(time.Now().Add(time.Second))
+	n, err = c.Read(data[:])
+	if err != nil || string(data[:n]) != "reply" {
+		t.Fatalf("UDP reply: %q, %v", data[:n], err)
+	}
+	return peer
+}
+
+func checkProxyAffinityAndLocality(t *testing.T, client, foreign ns.NetNS, input *policyInputs, refresh func(), local net.Listener, localUDP net.PacketConn) {
 	t.Helper()
 	// Model an off-node route with a separate, reachable peer outside the
 	// managed veth group. Only the original backend has a local CNI binding.
@@ -286,32 +290,70 @@ func checkProxyLocality(t *testing.T, client ns.NetNS, input *policyInputs, refr
 		t.Fatal(err)
 	}
 	var remote net.Listener
+	var remoteUDP net.PacketConn
 	if err := peer.Do(func(ns.NetNS) error {
 		var err error
 		remote, err = net.Listen("tcp4", ip.String()+":9090")
+		if err == nil {
+			remoteUDP, err = net.ListenPacket("udp4", ip.String()+":9090")
+		}
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
 	defer remote.Close()
+	defer remoteUDP.Close()
 	svc := input.services[0]
 	vip := svc.Spec.ClusterIP + ":90"
+	// Keep UDP sockets open so each new connection uses a different source
+	// port. Each TCP exchange likewise opens a fresh connection.
+	var sockets []net.Conn
+	defer func() {
+		for _, conn := range sockets {
+			conn.Close()
+		}
+	}()
+	probe := func(tcp net.Listener, udp net.PacketConn) {
+		t.Helper()
+		checkProxyTCP(t, client, vip, tcp)
+		conn, err := proxyDial(client, "udp4", vip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sockets = append(sockets, conn)
+		checkProxyUDP(t, conn, udp, true)
+	}
 	pods, slices := input.pods, input.slices
 	pod := pods[2].DeepCopy()
 	pod.Name, pod.UID, pod.Spec.NodeName, pod.Status.PodIP = "other", "other", "remote", ip.String()
 	slice := slices[0].DeepCopy()
+	slice.Name = "remote"
 	ep := &slice.Endpoints[0]
 	ep.Addresses[0], ep.TargetRef.Name, ep.TargetRef.UID = pod.Status.PodIP, pod.Name, pod.UID
+	svc.Spec.SessionAffinity = corev1.ServiceAffinityClientIP
 	input.pods, input.slices = append(pods, pod), []*discoveryv1.EndpointSlice{slice}
 	refresh()
-	checkProxyTCP(t, client, vip, remote)
+	probe(remote, remoteUDP)
+	// The new local backend sorts first. The remote affinity binding
+	// must follow its endpoint from slot one to slot two on both transports.
+	input.slices = append(input.slices, slices[0])
+	refresh()
+	for range 6 {
+		probe(remote, remoteUDP)
+	}
+	expectProxyTCPDenied(t, foreign, vip)
+	t.Log("verified ClientIP across TCP and UDP source-port changes and backend reordering")
 	svc.Spec.InternalTrafficPolicy = ptr.To(corev1.ServiceInternalTrafficPolicyLocal)
+	refresh()
+	probe(local, localUDP)
+	input.slices = input.slices[:1]
 	refresh()
 	expectProxyTCPDenied(t, client, vip)
 	input.pods, input.slices = pods, slices
 	refresh()
-	checkProxyTCP(t, client, vip, local)
+	probe(local, localUDP)
 	svc.Spec.InternalTrafficPolicy = nil
+	svc.Spec.SessionAffinity = corev1.ServiceAffinityNone
 	refresh()
 	t.Log("verified Local policy rejects a reachable nonlocal backend and accepts a local binding")
 }
@@ -385,6 +427,18 @@ func checkHostListeners(t *testing.T, guard *Guard, node netlink.Link, managed, 
 	if _, err := guard.Replace(t.Context(), policy); err != nil {
 		t.Fatal(err)
 	}
+	// Listing the populated table sorts concatenated keys. Some nft versions
+	// abort here for long keys even when installation and forwarding succeed.
+	if len(policy.host) < 2 {
+		t.Fatal("expected multiple host grants for nft table listing")
+	}
+	for _, mode := range []string{"-n", "-j"} {
+		dump, err := exec.Command("nft", mode, "list", "table", "ip", guardTable).CombinedOutput()
+		if err != nil || !bytes.Contains(dump, []byte(hostGrants)) ||
+			!bytes.Contains(dump, []byte("host_mark_18000")) || !bytes.Contains(dump, []byte("host_mark_80010000")) {
+			t.Fatalf("nft %s list table failed or omitted host grants: %v\n%s", mode, err, dump)
+		}
+	}
 	expectProxyTCPDenied(t, managed, "192.0.2.1:31443")
 	expectProxyTCPDenied(t, managed, secondWorker)
 	t.Log("managed Pod denied the local and second worker's vCluster HTTPS NodePorts")
@@ -429,5 +483,20 @@ func checkHostListeners(t *testing.T, guard *Guard, node netlink.Link, managed, 
 	var data [4]byte
 	if n, err := server.Read(data[:]); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("withdrawn NodePort delivered %q, %v", data[:n], err)
+	}
+	// Reuse the exact frontend and backend tuples with a new allocation.
+	// A fresh flow should work while an old reply fails its mark check.
+	np.addresses[0].UID = "replacement"
+	policy.host = compileHostProxy(guard.serviceCIDR, np)
+	if _, err := guard.Replace(t.Context(), policy); err != nil {
+		t.Fatal(err)
+	}
+	checkProxyTCP(t, external, "192.0.2.1:31443", listener)
+	if _, err := io.WriteString(server, "late"); err != nil {
+		t.Fatal(err)
+	}
+	client.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	if n, err := client.Read(data[:]); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("reallocated NodePort accepted a stale reply %q, %v", data[:n], err)
 	}
 }

@@ -170,17 +170,24 @@ E2E_RUN_LABEL = "misokube.com/service-e2e-run"
 BACKEND_LABEL = "misokube.com/service-e2e-backend"
 BACKENDS = ("local", "remote")
 PROTOCOLS = ("TCP", "UDP")
+POOLS = {
+    "cluster": {"internalTrafficPolicy": "Cluster"},
+    "local": {"internalTrafficPolicy": "Local"},
+    "affinity": {"sessionAffinity": "ClientIP", "sessionAffinityConfig": {"clientIP": {"timeoutSeconds": 600}}},
+}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--context", required=True)
     parser.add_argument("--namespace-prefix", default="misokube-service-e2e")
+    parser.add_argument("--platform-namespace", default="default",
+                        help="Namespace of the daemon DaemonSet for --restart-agents")
     parser.add_argument("--tenants", nargs=2, metavar=("TENANT_A", "TENANT_B"), default=("tenant-a", "tenant-b"),
                         help="two existing tenants assigned to the same test workers")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--ebpf", action="store_true",
-                       help="also check two-worker backend distribution and internal traffic policy")
+                       help="also check two-worker distribution, local traffic policy and ClientIP affinity")
     parser.add_argument("--restart-agents", action="store_true",
                         help="in a disposable kind lab, roll the daemon and repeat backend checks")
     modes.add_argument("--reply-revocation", action="store_true",
@@ -536,17 +543,19 @@ def main():
                     "spec": {**spec, "clusterIP": "None"},
                 })
     if args.ebpf:
-        for policy in ("Cluster", "Local"):
+        for policy, options in POOLS.items():
             fixtures.append({
                 "apiVersion": "v1", "kind": "Service",
-                "metadata": {"namespace": apps, "name": f"pool-{policy.lower()}"},
-                "spec": {"selector": {BACKEND_LABEL: "true"}, "internalTrafficPolicy": policy,
+                "metadata": {"namespace": apps, "name": f"pool-{policy}"},
+                "spec": {"selector": {BACKEND_LABEL: "true"}, **options,
                          "ports": [{"name": p.lower(), "protocol": p, "port": 8080, "targetPort": 18080}
                                    for p in PROTOCOLS]},
             })
 
+    affinity = {}
+
     def check_pool(policy):
-        service = f"pool-{policy.lower()}"
+        service = f"pool-{policy}"
         vip = get("service", service, "-n", apps)["spec"]["clusterIP"]
         endpoints = get("endpointslice", "-n", apps, "-l", f"kubernetes.io/service-name={service}")["items"]
         ready = {ep["targetRef"]["name"]: ep["nodeName"] for item in endpoints
@@ -569,8 +578,13 @@ def main():
             if sorted(t for tokens in received.values() for t in tokens) != sorted(f"{marker}{i}" for i in range(count)):
                 raise RuntimeError(f"unexpected {service} {protocol} delivery: {received}")
             distribution = {pod: len(tokens) for pod, tokens in received.items()}
-            expected = {"local"} if policy == "Local" else set(BACKENDS)
-            if {pod for pod, flows in distribution.items() if flows} != expected:
+            actual = {pod for pod, flows in distribution.items() if flows}
+            expected = {"local"} if policy == "local" else set(BACKENDS)
+            if policy == "affinity":
+                if len(actual) != 1:
+                    raise RuntimeError(f"ClientIP did not pin {protocol} to one backend: {distribution}")
+                expected = affinity.setdefault(protocol, actual)
+            if actual != expected:
                 raise RuntimeError(f"unexpected {service} {protocol} distribution: {distribution}")
             print(f"{service} {protocol} delivered {distribution} and blocked the other tenant", flush=True)
 
@@ -626,7 +640,7 @@ def main():
             for backend in BACKENDS:
                 check_backend(namespace, owner, outsider, backend)
         if args.ebpf:
-            for policy in ("Cluster", "Local"):
+            for policy in POOLS:
                 check_pool(policy)
             if args.restart_agents:
                 def fixture_uids():
@@ -634,12 +648,12 @@ def main():
                             for namespace, _ in namespaces for pod in get("pods", "-n", namespace)["items"]}
 
                 before = fixture_uids()
-                kube("-n", "default", "rollout", "restart", "daemonset/daemon", timeout=10)
-                kube("-n", "default", "rollout", "status", "daemonset/daemon", "--timeout=180s", timeout=190)
+                kube("-n", args.platform_namespace, "rollout", "restart", "daemonset/daemon", timeout=10)
+                kube("-n", args.platform_namespace, "rollout", "status", "daemonset/daemon", "--timeout=180s", timeout=190)
                 if before != fixture_uids():
                     raise RuntimeError("fixture Pods changed during NodeAgent restart")
                 print(f"NodeAgents restarted with {len(before)} unchanged fixture Pod UIDs", flush=True)
-                for policy in ("Cluster", "Local"):
+                for policy in POOLS:
                     check_pool(policy)
     finally:
         if args.reply_revocation:

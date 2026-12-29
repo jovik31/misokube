@@ -494,6 +494,12 @@ func newTCFirewall(ifaceName, tenant string, serviceReplies bool) (*TCFirewall, 
 			return nil, err
 		}
 		defer selectors.Close()
+		affinity, err := serviceAffinity.open(true)
+		if err != nil {
+			return nil, err
+		}
+		defer affinity.Close()
+		opts.MapReplacements[serviceAffinityName] = affinity
 	}
 
 	if err := loadTcFirewallObjectsWithTenant(

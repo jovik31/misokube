@@ -34,15 +34,16 @@ type Source struct {
 
 // Backend binds an original Service tuple to a permitted translated endpoint.
 type Backend struct {
-	VIP          netip.Addr
-	Protocol     corev1.Protocol
-	Port         uint16
-	IP           netip.Addr
-	TargetPort   uint16
-	PodUID       types.UID
-	localIfIndex int
-	localIfName  string
-	allocation   allocationIdentity
+	VIP             netip.Addr
+	Protocol        corev1.Protocol
+	Port            uint16
+	IP              netip.Addr
+	TargetPort      uint16
+	PodUID          types.UID
+	localIfIndex    int
+	localIfName     string
+	allocation      allocationIdentity
+	affinitySeconds uint32
 }
 
 // TenantPolicy pairs local sources with the Service backends they may reach.

@@ -13,7 +13,10 @@ import (
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/knftables"
@@ -102,8 +105,21 @@ func TestProxyPublishesOnlyVerifiedGroups(t *testing.T) {
 	}
 	f.service.Spec.SessionAffinity = corev1.ServiceAffinityClientIP
 	apply()
-	if len(current.frontends) != 3 || w.decisions[name].reason != "unsupported_session_affinity" {
-		t.Fatal("ignored affinity requirement")
+	if len(current.frontends) != 4 || w.decisions[name].reason != "granted" ||
+		current.frontends[0].AffinityTimeoutSeconds != uint32(corev1.DefaultClientIPServiceAffinitySeconds) {
+		t.Fatal("verified local backend missing default ClientIP affinity")
+	}
+	f.service.Spec.SessionAffinityConfig = &corev1.SessionAffinityConfig{ClientIP: &corev1.ClientIPConfig{}}
+	for _, seconds := range []int32{1, 86400, 0, -1, 86401} {
+		f.service.Spec.SessionAffinityConfig.ClientIP.TimeoutSeconds = &seconds
+		apply()
+		if seconds > 0 && seconds <= 86400 {
+			if len(current.frontends) != 4 || current.frontends[0].AffinityTimeoutSeconds != uint32(seconds) {
+				t.Fatalf("timeout %d was not applied", seconds)
+			}
+		} else if len(current.frontends) != 3 || w.decisions[name].reason != "unsupported_session_affinity" {
+			t.Fatalf("invalid timeout %d did not withhold the Service", seconds)
+		}
 	}
 
 	g.checkSelectors = func() error { return errors.New("lost pin") }
@@ -113,6 +129,123 @@ func TestProxyPublishesOnlyVerifiedGroups(t *testing.T) {
 	if current.frontends == nil || len(current.frontends) != 0 || len(current.members) != 0 || len(nft.Table.Maps[serviceSlots].Elements) != 0 ||
 		len(nft.Table.Maps[hostDNAT+"_targets"].Elements) != 0 {
 		t.Fatal("fence did not publish an active, empty selection snapshot")
+	}
+}
+
+func TestProxyAffinityTracksAllocationAndBackendIdentity(t *testing.T) {
+	g, nft, current := proxyGuard(t)
+	f := newPolicyFixture()
+	f.service.Spec.SessionAffinity = corev1.ServiceAffinityClientIP
+	address := &networkingv1.IPAddress{ObjectMeta: metav1.ObjectMeta{Name: f.service.Spec.ClusterIP, UID: "address"},
+		Spec: networkingv1.IPAddressSpec{ParentRef: &networkingv1.ParentReference{Resource: "services", Namespace: f.service.Namespace, Name: f.service.Name}}}
+	input := policyInputs{tenants: f.tenants, namespaces: f.namespaces, pods: f.pods,
+		services: []*corev1.Service{f.service}, slices: []*discoveryv1.EndpointSlice{f.slice}, addresses: []*networkingv1.IPAddress{address}}
+	w, err := newWatcher(klog.Background(), g.serviceCIDR, nil, nil, func() []LocalPod { return f.locals }, g, func([]netip.Addr) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.proxy = true
+	apply := func(count int) loader.ServiceFrontend {
+		t.Helper()
+		if err := w.apply(t.Context(), input); err != nil {
+			t.Fatal(err)
+		}
+		if len(current.frontends) != 1 || len(current.members) != 1 || current.members[0].IP != f.locals[0].IP {
+			t.Fatalf("unexpected affinity grants: %+v", current)
+		}
+		frontend := current.frontends[0]
+		if frontend.AffinityID == 0 || frontend.Count != uint16(count) || len(frontend.BackendIDs) != count ||
+			slices.Contains(frontend.BackendIDs, 0) {
+			t.Fatalf("invalid affinity metadata: %+v", frontend)
+		}
+		return frontend
+	}
+	original := apply(1)
+	// Add a backend before the original slot, then remove it again. The
+	// surviving backend identity must follow the NAT tuple to slot two.
+	pod := f.pods[2].DeepCopy()
+	pod.Name, pod.UID, pod.Status.PodIP = "other", "other", "10.244.2.6"
+	ep := f.slice.Endpoints[0].DeepCopy()
+	ep.Addresses[0], ep.TargetRef.Name, ep.TargetRef.UID = pod.Status.PodIP, pod.Name, pod.UID
+	input.pods = append(input.pods, pod)
+	f.slice.Endpoints = append(f.slice.Endpoints, *ep)
+	moved := apply(2)
+	slot := nft.Table.Maps[serviceSlots].FindElement(f.service.Spec.ClusterIP, "udp", "90", "0x20000")
+	if slot == nil || slot.Value[0] != f.pods[2].Status.PodIP || moved.AffinityID != original.AffinityID ||
+		moved.BackendIDs[1] != original.BackendIDs[0] || moved.BackendIDs[0] == moved.BackendIDs[1] {
+		t.Fatalf("backend identity did not follow its slot: %+v -> %+v", original, moved)
+	}
+	f.slice.Endpoints = f.slice.Endpoints[:1]
+	if got := apply(1); got.AffinityID != original.AffinityID || !slices.Equal(got.BackendIDs, original.BackendIDs) {
+		t.Fatal("surviving affinity identity changed after backend removal")
+	}
+	f.pods[2].UID = "replacement"
+	f.slice.Endpoints[0].TargetRef.UID = "replacement"
+	replaced := apply(1)
+	if replaced.BackendIDs[0] == original.BackendIDs[0] {
+		t.Fatal("replacement Pod inherited a binding to the same IP")
+	}
+	f.service.Spec.Ports[0].TargetPort = intstr.FromInt32(9080)
+	f.slice.Ports[0].Port = ptr.To(int32(9080))
+	retargeted := apply(1)
+	if retargeted.BackendIDs[0] == replaced.BackendIDs[0] {
+		t.Fatal("new target port inherited old binding")
+	}
+	f.service.UID, f.slice.OwnerReferences[0].UID = "new-service", "new-service"
+	recreated := apply(1)
+	if recreated.AffinityID == retargeted.AffinityID {
+		t.Fatal("recreated Service inherited old affinity")
+	}
+	address.UID = "new-address"
+	reallocated := apply(1)
+	if reallocated.AffinityID == recreated.AffinityID {
+		t.Fatal("reallocated VIP inherited old affinity")
+	}
+	f.tenants[0].UID = "new-tenant"
+	if got := apply(1); got.AffinityID == reallocated.AffinityID {
+		t.Fatal("recreated tenant inherited old affinity")
+	}
+	f.service.Spec.SessionAffinity = corev1.ServiceAffinityNone
+	if err := w.apply(t.Context(), input); err != nil {
+		t.Fatal(err)
+	}
+	if len(current.frontends) != 1 || current.frontends[0].AffinityID != 0 ||
+		current.frontends[0].AffinityTimeoutSeconds != 0 || current.frontends[0].BackendIDs != nil {
+		t.Fatalf("affinity metadata survived disabling ClientIP: %+v", current)
+	}
+}
+
+func TestProxyClientIPExcludesInfrastructureAndNodePorts(t *testing.T) {
+	g, _, current := proxyGuard(t)
+	host := hostProxyFixture()
+	host.services, host.slices = host.services[1:], host.slices[1:] // only kube-dns and kubernetes
+	for _, input := range []policyInputs{host, nodePortFixture()} {
+		// Supply a verified client for each Service, including the registered
+		// vCluster API and the CoreDNS bootstrap grant.
+		var local []LocalPod
+		for i, pod := range input.pods {
+			local = append(local, LocalPod{IP: netip.MustParseAddr(pod.Status.PodIP), UID: pod.UID, IfIndex: 10 + i})
+		}
+		w, err := newWatcher(klog.Background(), g.serviceCIDR, nil, nil, func() []LocalPod { return local }, g, func([]netip.Addr) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.proxy = true
+		if err := w.apply(t.Context(), input); err != nil {
+			t.Fatal(err)
+		}
+		if len(w.last.host) == 0 || len(current.frontends) == 0 {
+			t.Fatal("fixture missing expected host and managed frontends")
+		}
+		for _, service := range input.services {
+			service.Spec.SessionAffinity = corev1.ServiceAffinityClientIP
+		}
+		if err := w.apply(t.Context(), input); err != nil {
+			t.Fatal(err)
+		}
+		if len(w.last.host) != 0 || len(current.frontends) != 0 {
+			t.Fatalf("published unsupported infrastructure or NodePort affinity: %+v, %+v", w.last.host, current.frontends)
+		}
 	}
 }
 

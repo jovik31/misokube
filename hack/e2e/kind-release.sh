@@ -4,19 +4,18 @@ umask 077
 
 suite=full
 case "${1:-}" in
-    --smoke|--isolation|--recovery) suite=${1#--}; shift ;;
+    --smoke|--services|--isolation|--recovery) suite=${1#--}; shift ;;
 esac
 if [[ $# != 1 || -z "$1" || "$1" == -* ]]; then
-    echo 'Usage: kind-release.sh [--smoke|--isolation|--recovery] NEW_ARTIFACT_DIRECTORY' >&2
+    echo 'Usage: kind-release.sh [--smoke|--services|--isolation|--recovery] NEW_ARTIFACT_DIRECTORY' >&2
     exit 2
 fi
 
-# This script provisions a new host. The installer also supports detecting
-# either mode on an existing host, but kind needs a concrete choice here.
+# New kind hosts require a concrete choice, including an explicit opt-out.
 export MISOKUBE_KUBE_PROXY_MODE=${MISOKUBE_KUBE_PROXY_MODE:-nftables}
 case "$MISOKUBE_KUBE_PROXY_MODE" in
-    iptables|nftables) ;;
-    *) echo 'MISOKUBE_KUBE_PROXY_MODE must be iptables or nftables' >&2; exit 2 ;;
+    iptables|nftables|none) ;;
+    *) echo 'MISOKUBE_KUBE_PROXY_MODE must be iptables, nftables or none' >&2; exit 2 ;;
 esac
 
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -81,8 +80,10 @@ api_ipv4=$(k -n default get endpointslice -l kubernetes.io/service-name=kubernet
 external_ipv4=$(k get node "$cluster-worker" -o 'jsonpath={.status.addresses[?(@.type=="InternalIP")].address}')
 bash hack/install/preflight.sh "$context" "$MISOKUBE_POD_CIDR"
 proxy_config() { k -n kube-system get configmap kube-proxy -o 'jsonpath={.data.config\.conf}'; }
-proxy_config > "$workspace/proxy-before"
-test -s "$workspace/proxy-before"
+if [[ $MISOKUBE_KUBE_PROXY_MODE != none ]]; then
+    proxy_config > "$workspace/proxy-before"
+    test -s "$workspace/proxy-before"
+fi
 
 for image in daemon orchestrator cni tenant-api; do
     tag="localhost:5005/misokube/$image:$cluster"
@@ -108,13 +109,21 @@ EOF
 helm --kube-context "$context" install misokube "${charts[0]}" --namespace "$platform" \
     --create-namespace -f "$workspace/site.yaml" --set-string "network.kubeProxyMode=$MISOKUBE_KUBE_PROXY_MODE" --wait --timeout 5m
 if [[ $suite == recovery || $suite == full ]]; then
-    # Older site files omit kubeProxyMode. Exercise the default upgrade and
-    # test hooks with that input on each backend, without inheriting the pin.
+    # Older site files omit kubeProxyMode. A proxy-free install always
+    # needs an explicit opt-in, including upgrades with reset values.
+    mode_args=()
+    if [[ $MISOKUBE_KUBE_PROXY_MODE == none ]]; then
+        mode_args=(--set-string network.kubeProxyMode=none)
+    fi
     helm --kube-context "$context" upgrade misokube "${charts[0]}" --namespace "$platform" \
-        --reset-values -f "$workspace/site.yaml" --wait --timeout 5m
+        --reset-values -f "$workspace/site.yaml" "${mode_args[@]}" --wait --timeout 5m
 fi
 helm --kube-context "$context" test misokube --namespace "$platform" --logs --timeout 3m
-proxy_config | cmp "$workspace/proxy-before" -
+if [[ $MISOKUBE_KUBE_PROXY_MODE == none ]]; then
+    bash hack/install/preflight.sh "$context" "$MISOKUBE_POD_CIDR"
+else
+    proxy_config | cmp "$workspace/proxy-before" -
+fi
 if [[ $MISOKUBE_KUBE_PROXY_MODE == nftables ]]; then
     python3 hack/e2e/kind-nftables.py --name "$cluster" | tee "$artifacts/nftables.log"
 fi
@@ -128,20 +137,27 @@ MISOKUBE_DAEMON_IMAGE="$(cat "$artifacts/daemon.ref")" MISOKUBE_ORCHESTRATOR_IMA
     MISOKUBE_CNI_IMAGE="$(cat "$artifacts/cni.ref")" MISOKUBE_TENANT_API_IMAGE="$(cat "$artifacts/tenant-api.ref")" \
     bash hack/install/verify-production.sh "$context"
 tenants=(release-a release-b)
-if [[ $suite != smoke ]]; then tenants+=(release-c); fi
+if [[ $suite != smoke && $suite != services ]]; then tenants+=(release-c); fi
 MISOKUBE_NODEPORT_EVIDENCE="$artifacts/nodeport.jsonl" \
     bash hack/e2e/kind-release-provision.sh "$context" "$platform" "$workspace/ca.crt" "$workspace/token" "$workspace/tenants" "${tenants[@]}"
 test -s "$artifacts/nodeport.jsonl"
 helm --kube-context "$context" --namespace misokube-release-a list --output json > "$artifacts/vcluster-release.json"
 
-# Full local mode runs all scenarios. CI runs the two groups independently.
+if [[ $MISOKUBE_KUBE_PROXY_MODE == none && $suite != smoke ]]; then
+    python3 hack/e2e/kind-agent-recovery.py --disposable "$cluster" | tee "$artifacts/agent-recovery.log"
+fi
+
+# The services suite runs the complete two-tenant matrix without worker churn.
 if [[ $suite != recovery ]]; then
     cases=(--lifecycle)
+    if [[ $suite == services ]]; then cases=(); fi
     if [[ $suite == smoke ]]; then cases=(--cases S1 S2 S3 S5 S6 D1); fi
     python3 hack/e2e/vcluster-service.py --context "$context" --platform-namespace "$platform" "${cases[@]}" \
         --blue-vcluster release-a --red-vcluster release-b --blue-kubeconfig "$workspace/tenants/release-a.kubeconfig" \
         --red-kubeconfig "$workspace/tenants/release-b.kubeconfig" --artifacts "$artifacts/acceptance"
     if [[ $suite == smoke ]]; then exit 0; fi
+fi
+if [[ $suite == isolation || $suite == full ]]; then
     python3 hack/e2e/vcluster-scale.py --context "$context" --platform-namespace "$platform" --replicas-per-worker 1 \
         --tenant "release-a=$workspace/tenants/release-a.kubeconfig" --tenant "release-b=$workspace/tenants/release-b.kubeconfig" \
         --tenant "release-c=$workspace/tenants/release-c.kubeconfig" --artifacts "$artifacts/traffic"
@@ -151,7 +167,7 @@ if [[ $suite != recovery ]]; then
     done
 fi
 
-if [[ $suite != isolation ]]; then
+if [[ $suite == recovery || $suite == full ]]; then
     for mode in graceful abrupt; do
         python3 hack/e2e/kind-worker-lifecycle.py --context "$context" --platform-namespace "$platform" --mode "$mode" \
             --tenant "release-a=$workspace/tenants/release-a.kubeconfig" --tenant "release-b=$workspace/tenants/release-b.kubeconfig" \
@@ -165,5 +181,6 @@ kubectl --context "$context" -n "$platform" logs -l app=daemon --prefix --tail=-
     cd -- "$artifacts"
     evidence=(source-commit proxy-mode nodeport.jsonl ./*.tgz ./*.ref)
     if [[ $MISOKUBE_KUBE_PROXY_MODE == nftables ]]; then evidence+=(nftables.log); fi
+    if [[ $MISOKUBE_KUBE_PROXY_MODE == none ]]; then evidence+=(agent-recovery.log); fi
     sha256sum "${evidence[@]}" > SHA256SUMS
 )

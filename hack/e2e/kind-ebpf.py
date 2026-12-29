@@ -34,8 +34,8 @@ def check(cluster):
         slots = json.loads(execute("bpftool", "-j", "map", "dump", "pinned", pin))
         if len(slots) != 1 or not slots[0].get("inner_map_id"):
             raise ValueError(f"{node} has no active TC selector snapshot")
-        # Skip set elements. Some versions of nft fail sorting concatenated keys.
-        rules = json.loads(execute("nft", "-j", "-t", "list", "table", "ip", "misokube_service"))
+        # Include all elements so diagnostics also work with populated host grants.
+        rules = json.loads(execute("nft", "-j", "list", "table", "ip", "misokube_service"))
         chains = {c["name"]: (c["type"], c["hook"], c["prio"]) for entry in rules["nftables"]
                   if (c := entry.get("chain")) and "hook" in c}
         for name, hooks in (("pod_dnat", ("nat", "prerouting", -100)),

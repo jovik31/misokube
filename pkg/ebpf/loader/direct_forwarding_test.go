@@ -17,6 +17,7 @@ type directProgram struct {
 	program                 *ebpf.Program
 	pods, identities, stats *ebpf.Map
 	selectors, dns, peers   *ebpf.Map
+	affinity                *ebpf.Map
 	source, dest            tcPodIDValue
 	identity                directIdentity
 }
@@ -39,6 +40,7 @@ func loadDirectProgram(t testing.TB, hook, tenant string) *directProgram {
 		f.program, f.pods, outer = pod.TcFirewallIngress, pod.TcPodIDs, pod.TcDirectIds
 		f.stats = pod.TcStats
 		f.selectors = pod.TcSvcSelect
+		f.affinity = pod.TcSvcAffinity
 		// BPF_PROG_TEST_RUN supplies loopback (ifindex 1) by default.
 		f.source.VethIfindex, f.dest.VethIfindex = 1, remote
 	case "vxlan":
@@ -112,6 +114,7 @@ func TestIntegrationDirectForwarding(t *testing.T) {
 	// Run alongside the other Service-aware programs in the isolated
 	// conntrack-kfunc test container.
 	t.Run("service-slots", checkServiceSlots)
+	t.Run("client-ip", checkClientAffinity)
 	t.Run("host-dns", checkHostDNS)
 	for _, hook := range []string{"pod", "vxlan"} {
 		t.Run(hook, func(t *testing.T) {

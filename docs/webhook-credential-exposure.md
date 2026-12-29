@@ -52,8 +52,9 @@ core `v1` Pod CREATE and UPDATE. No Namespace or object selector should
 limit the rule. In `misokube-system` compare the single
 `require-pod-admission` match condition with the [registration](../internal/webhook/registration.go)
 and verify the [platform policy and binding](../config/admission/platform.yaml).
-The condition allows the trusted controller to recreate the orchestrator
-during an outage. Verify the `misokube-webhook` Service, its Namespace and
+The condition allows trusted controllers to recreate the orchestrator
+and, in proxy-free mode, the NodeAgent that routes to the webhook.
+Verify the `misokube-webhook` Service, its Namespace and
 the issuer bundle against the intended deployment. Other Pod writes can
 still block cluster-wide. Follow the [recovery procedure](production-install.md#upgrade-and-recover)
 if the replicas are unavailable.

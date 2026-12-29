@@ -5,7 +5,8 @@
 // The NAT hook consumes this field and conntrack retains the chosen tuple.
 // This is an skb mark, independent of the allocation generation in ct mark.
 #define SERVICE_SLOT_SHIFT 16
-#define SERVICE_SLOT_MAX 4095U
+#define SERVICE_SLOT_BITS 12
+#define SERVICE_SLOT_MAX ((1U << SERVICE_SLOT_BITS) - 1)
 #define SERVICE_SLOT_MASK (SERVICE_SLOT_MAX << SERVICE_SLOT_SHIFT)
 
 // Frontends use (VIP, port, protocol) with group zero. Membership uses
@@ -17,7 +18,7 @@ struct service_selector_key {
     __u32 ifindex;
     __u16 port;
     __u8 protocol;
-    __u8 pad;
+    __u8 kind;
 };
 
 struct service_selector {
@@ -45,6 +46,9 @@ static __always_inline void *active_service_selectors(void)
     const __u32 zero = 0;
     return bpf_map_lookup_elem(&tc_svc_select, &zero);
 }
+
+#ifdef MISOKUBE_POD_SELECTOR
+#include "service_affinity.h"
 
 static __always_inline int valid_service_packet(struct __sk_buff *skb,
                                                 const struct iphdr *ip,
@@ -86,8 +90,9 @@ static __always_inline void select_service_slot(struct __sk_buff *skb,
     const struct service_selector *grant = bpf_map_lookup_elem(selectors, &frontend);
     if (!grant || !grant->group || !valid_service_packet(skb, ip, data_end))
         return;
-    __u32 count = grant->count;
-    if (!count || count > SERVICE_SLOT_MAX)
+    __u32 count = grant->count & SERVICE_SLOT_MAX;
+    __u32 timeout = grant->count >> SERVICE_SLOT_BITS;
+    if (!count || timeout > 86400)
         return;
 
     struct service_selector_key member = {
@@ -97,7 +102,10 @@ static __always_inline void select_service_slot(struct __sk_buff *skb,
         return;
 
     __u32 slot = 1 + bpf_get_hash_recalc(skb) % count;
+    if (timeout)
+        slot = affinity_slot(selectors, &frontend, &member, count, timeout, slot);
     skb->mark |= slot << SERVICE_SLOT_SHIFT;
 }
+#endif
 
 #endif

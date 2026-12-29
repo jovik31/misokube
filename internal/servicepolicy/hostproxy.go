@@ -254,11 +254,13 @@ func (g *Guard) addHostProxy(ctx context.Context, tx *knftables.Transaction, hos
 
 	tx.Add(&knftables.Set{Name: hostLease, Type: "inet_proto", Timeout: knftables.PtrTo(policyLease)})
 	renewHostProxy(tx)
-	tx.Add(&knftables.Set{Name: hostGrants, Type: "ipv4_addr . inet_proto . inet_service . ipv4_addr . inet_service . mark"})
+	// nft 1.1.x can abort when listing a six-field concatenated set.
+	// Dispatch each five-field tuple to its exact allocation mark check.
+	tx.Add(&knftables.Map{Name: hostGrants, Type: "ipv4_addr . inet_proto . inet_service . ipv4_addr . inet_service : verdict"})
 	tx.Add(&knftables.Chain{Name: hostVerify})
 	tx.Add(&knftables.Rule{Chain: hostVerify, Rule: fmt.Sprintf(
-		"meta l4proto @%s ct original ip daddr . meta l4proto . ct original proto-dst . ct reply ip saddr . ct reply proto-src . (ct mark & %#x) @%s counter return",
-		hostLease, proxyMarkMask, hostGrants)})
+		"meta l4proto @%s ct original ip daddr . meta l4proto . ct original proto-dst . ct reply ip saddr . ct reply proto-src vmap @%s",
+		hostLease, hostGrants)})
 	tx.Add(&knftables.Rule{Chain: hostVerify, Rule: "counter drop"})
 
 	const hostOutput, hostIngress, hostSNAT = "host_output", "host_ingress", "host_snat"
@@ -300,6 +302,7 @@ func (g *Guard) addHostProxy(ctx context.Context, tx *knftables.Transaction, hos
 	keys := slices.SortedFunc(maps.Keys(host), func(a, b hostFrontend) int {
 		return cmp.Or(a.address.Compare(b.address), cmp.Compare(a.protocol, b.protocol))
 	})
+	markChecks := make(map[uint32]string)
 	for i, frontend := range keys {
 		generation, ok := generations[frontend.address]
 		if !ok {
@@ -310,6 +313,13 @@ func (g *Guard) addHostProxy(ctx context.Context, tx *knftables.Transaction, hos
 			dnat, mark = nodePortDNAT, nodePortMark
 		}
 		mark |= uint32(generation) << generationShift
+		if _, exists := markChecks[mark]; !exists {
+			check := fmt.Sprintf("host_mark_%x", mark)
+			markChecks[mark] = check
+			tx.Add(&knftables.Chain{Name: check})
+			tx.Add(&knftables.Rule{Chain: check, Rule: fmt.Sprintf("ct mark & %#x == %#x counter return", proxyMarkMask, mark)})
+			tx.Add(&knftables.Rule{Chain: check, Rule: "counter drop"})
+		}
 		chain := fmt.Sprintf("host_target_%d", i)
 		tx.Add(&knftables.Chain{Name: chain})
 		key := []string{frontend.address.Addr().String(), strings.ToLower(string(frontend.protocol)), strconv.Itoa(int(frontend.address.Port()))}
@@ -317,7 +327,8 @@ func (g *Guard) addHostProxy(ctx context.Context, tx *knftables.Transaction, hos
 		tx.Add(&knftables.Rule{Chain: chain, Rule: fmt.Sprintf("ct mark set ct mark | %#x", mark)})
 		rows := host[frontend]
 		for j, row := range rows {
-			tx.Add(&knftables.Element{Set: hostGrants, Key: append(key, row.IP.String(), strconv.Itoa(int(row.TargetPort)), fmt.Sprintf("%#x", mark))})
+			tx.Add(&knftables.Element{Map: hostGrants, Key: append(key, row.IP.String(), strconv.Itoa(int(row.TargetPort))),
+				Value: []string{"goto " + markChecks[mark]}})
 			choose := ""
 			if remaining := len(rows) - j; remaining > 1 {
 				choose = fmt.Sprintf("numgen random mod %d == 0 ", remaining)

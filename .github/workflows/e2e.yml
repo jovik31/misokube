@@ -69,7 +69,7 @@ jobs:
       fail-fast: false
       matrix:
         # Preserve the iptables job and artifact names for existing consumers.
-        suite: ${{ fromJSON(inputs.full && '["isolation","recovery","nftables-isolation","nftables-recovery"]' || '["smoke"]') }}
+        suite: ${{ fromJSON(inputs.full && '["isolation","recovery","nftables-isolation","nftables-recovery","ebpf-services"]' || '["smoke"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -100,8 +100,9 @@ jobs:
             smoke) ;; # Exercise the new-cluster default.
             isolation|recovery) export MISOKUBE_KUBE_PROXY_MODE=iptables ;;
             nftables-*) export MISOKUBE_KUBE_PROXY_MODE=nftables ;;
+            ebpf-services) export MISOKUBE_KUBE_PROXY_MODE=none ;;
           esac
-          bash hack/e2e/kind-release.sh "--${SUITE#nftables-}" "$RUNNER_TEMP/misokube-rehearsal"
+          bash hack/e2e/kind-release.sh "--${SUITE#*-}" "$RUNNER_TEMP/misokube-rehearsal"
           if [[ $SUITE != smoke ]]; then
             (cd "$RUNNER_TEMP/misokube-rehearsal" && sha256sum --strict --check SHA256SUMS)
           fi

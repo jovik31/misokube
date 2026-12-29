@@ -1,6 +1,7 @@
 #include "common.h"
 #ifdef MISOKUBE_SERVICE_REPLIES
 #include "service_reply.h"
+#define MISOKUBE_POD_SELECTOR
 #include "service_selector.h"
 #endif
 

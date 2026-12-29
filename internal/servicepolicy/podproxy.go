@@ -1,10 +1,12 @@
 package servicepolicy
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"net/netip"
-	"slices"
 	"strconv"
+	"strings"
 
 	"github/misokube/pkg/ebpf/loader"
 	"golang.org/x/sys/unix"
@@ -37,26 +39,49 @@ func (g *Guard) EnableServiceProxy() {
 	g.checkSelectors = loader.CheckServiceSelectors
 }
 
-// kube-proxy normally enforces locality and session affinity during
-// selection. Require an exact local CNI binding for Local traffic and
-// withhold Services whose requested affinity we cannot honor.
+// Only tenant ClusterIPs use the TC affinity cache. Infrastructure and
+// NodePort grants remain unavailable when they require affinity.
+func proxyAffinitySeconds(spec *corev1.ServiceSpec, b Backend) (uint32, bool) {
+	switch spec.SessionAffinity {
+	case "", corev1.ServiceAffinityNone:
+		return 0, true
+	case corev1.ServiceAffinityClientIP:
+		if (spec.Type != "" && spec.Type != corev1.ServiceTypeClusterIP) ||
+			b.allocation.TenantUID == "" || b.PodUID == "" {
+			return 0, false
+		}
+		seconds := corev1.DefaultClientIPServiceAffinitySeconds
+		if config := spec.SessionAffinityConfig; config != nil && config.ClientIP != nil && config.ClientIP.TimeoutSeconds != nil {
+			seconds = *config.ClientIP.TimeoutSeconds
+		}
+		if seconds > 0 && seconds <= 86400 {
+			return uint32(seconds), true
+		}
+	}
+	return 0, false
+}
+
+// Require an exact local CNI binding for Local traffic even on affinity hits.
 func restrictProxyBackends(policies []TenantPolicy, services map[netip.Addr]*corev1.Service, decisions map[types.NamespacedName]serviceDecision) {
 	unavailable := make(map[netip.Addr]string)
 	ready := make(map[netip.Addr]bool)
 	for i := range policies {
-		policies[i].Backends = slices.DeleteFunc(policies[i].Backends, func(b Backend) bool {
-			spec := services[b.VIP].Spec
+		eligible := policies[i].Backends[:0]
+		for _, b := range policies[i].Backends {
+			spec := &services[b.VIP].Spec
+			seconds, supported := proxyAffinitySeconds(spec, b)
 			switch {
-			case spec.SessionAffinity == corev1.ServiceAffinityClientIP:
+			case !supported:
 				unavailable[b.VIP] = "unsupported_session_affinity"
 			case spec.InternalTrafficPolicy != nil && *spec.InternalTrafficPolicy == corev1.ServiceInternalTrafficPolicyLocal && b.localIfIndex == 0:
 				unavailable[b.VIP] = "no_local_backends"
 			default:
 				ready[b.VIP] = true
-				return false
+				b.affinitySeconds = seconds
+				eligible = append(eligible, b)
 			}
-			return true
-		})
+		}
+		policies[i].Backends = eligible
 	}
 	for vip, reason := range unavailable {
 		svc := services[vip]
@@ -66,6 +91,14 @@ func restrictProxyBackends(policies []TenantPolicy, services map[netip.Addr]*cor
 			decisions[key] = d
 		}
 	}
+}
+
+// Snapshot-local grant IDs and backend positions can change on each update.
+// Cache only a stable hint. TC still verifies the caller and resolves a hit
+// against the current frontend's eligible backends before selecting a slot.
+func affinityID(fields ...string) uint64 {
+	digest := sha256.Sum256([]byte(strings.Join(fields, "\x00")))
+	return binary.BigEndian.Uint64(digest[:8])
 }
 
 // Give each grant its own ephemeral group, including shared DNS and the
@@ -103,13 +136,21 @@ func (g *Guard) addPodProxy(tx *knftables.Transaction, policies []TenantPolicy) 
 			if !found {
 				pos = len(out.frontends)
 				index[key] = pos
-				out.frontends = append(out.frontends, loader.ServiceFrontend{VIP: b.VIP, Port: b.Port, Protocol: proto, Group: group})
+				frontend := loader.ServiceFrontend{VIP: b.VIP, Port: b.Port, Protocol: proto, Group: group, AffinityTimeoutSeconds: b.affinitySeconds}
+				if b.affinitySeconds != 0 {
+					id := b.allocation
+					frontend.AffinityID = affinityID(id.Tenant, string(id.TenantUID), string(id.ServiceUID), string(id.AddressUID))
+				}
+				out.frontends = append(out.frontends, frontend)
 			}
 			f := &out.frontends[pos]
-			if f.Group != group || f.Count == loader.ServiceSlotMax {
+			if f.Group != group || f.AffinityTimeoutSeconds != b.affinitySeconds || f.Count == loader.ServiceSlotMax {
 				return out, fmt.Errorf("ambiguous or oversized Service backend group for %s/%s", key.addr, name)
 			}
 			f.Count++
+			if b.affinitySeconds != 0 {
+				f.BackendIDs = append(f.BackendIDs, affinityID(string(b.PodUID), b.IP.String(), strconv.Itoa(int(b.TargetPort))))
+			}
 			tx.Add(&knftables.Element{Map: serviceSlots,
 				Key:   []string{b.VIP.String(), name, strconv.Itoa(int(b.Port)), fmt.Sprintf("%#x", uint32(f.Count)<<slotShift)},
 				Value: []string{b.IP.String(), strconv.Itoa(int(b.TargetPort))}})

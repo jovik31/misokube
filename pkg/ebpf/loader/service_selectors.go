@@ -13,8 +13,18 @@ import (
 // Keep in sync with service_selector.h and the NAT slot map.
 const (
 	serviceSelectorsName = "tc_svc_select"
+	serviceAffinityName  = "tc_svc_affinity"
 	selectorCapacity     = 65536
-	ServiceSlotMax       = 4095
+	serviceSlotBits      = 12
+	ServiceSlotMax       = 1<<serviceSlotBits - 1
+)
+
+// Additional rows share the atomically replaced selector map. The original
+// frontend and member keys both have Kind zero.
+const (
+	selectorAllocation = iota + 1
+	selectorSlotBackend
+	selectorBackendSlot
 )
 
 // ServiceFrontend identifies one IPv4 TCP or UDP Service port. Group is the
@@ -26,6 +36,13 @@ type ServiceFrontend struct {
 	Port     uint16
 	Group    uint32
 	Count    uint16
+
+	// ClientIP affinity uses the Service allocation and stable backend IDs.
+	// BackendIDs follows the NAT slot order. Leave all three fields zero
+	// when per-flow selection is requested.
+	AffinityTimeoutSeconds uint32
+	AffinityID             uint64
+	BackendIDs             []uint64
 }
 
 // ServiceMember binds a verified local Pod attachment to a source grant.
@@ -42,7 +59,7 @@ type selectorKey struct {
 	IfIndex  uint32
 	Port     uint16
 	Protocol uint8
-	Pad      uint8
+	Kind     uint8
 }
 
 type selectorValue struct {
@@ -58,6 +75,15 @@ var serviceSelectors = tcMapPin{
 			Name: "svc_selectors", Type: ebpf.Hash, KeySize: 16, ValueSize: 8,
 			MaxEntries: selectorCapacity, Flags: unix.BPF_F_NO_PREALLOC,
 		},
+	},
+}
+
+// All local Pod hooks share one bounded cache. Affinity state survives a
+// refresh, a slot reorder and a daemon restart.
+var serviceAffinity = tcMapPin{
+	path: tcPinRoot + "/" + serviceAffinityName,
+	spec: &ebpf.MapSpec{
+		Name: serviceAffinityName, Type: ebpf.LRUHash, KeySize: 24, ValueSize: 24, MaxEntries: 65536,
 	},
 }
 
@@ -88,6 +114,18 @@ func ReplaceServiceSelectors(frontends []ServiceFrontend, members []ServiceMembe
 		return err
 	}
 	defer outer.Close()
+	if rows != nil {
+		cache, err := serviceAffinity.open(true)
+		if err != nil {
+			// A lost pin must not prevent a deny-only withdrawal.
+			if len(rows) == 0 {
+				_, withdrawErr := publishServiceSelectors(outer, rows)
+				return errors.Join(err, withdrawErr)
+			}
+			return err
+		}
+		cache.Close()
+	}
 	id, err := publishServiceSelectors(outer, rows)
 	if err == nil {
 		activeSelectorID = id
@@ -112,7 +150,11 @@ func CheckServiceSelectors() error {
 	if id == 0 || id != activeSelectorID {
 		return fmt.Errorf("Service selector snapshot changed: got ID %d, want %d", id, activeSelectorID)
 	}
-	return nil
+	cache, err := serviceAffinity.open(false)
+	if err != nil {
+		return err
+	}
+	return cache.Close()
 }
 
 func publishServiceSelectors(outer *ebpf.Map, rows map[selectorKey]selectorValue) (ebpf.MapID, error) {
@@ -153,21 +195,44 @@ func serviceSelectorRows(frontends []ServiceFrontend, members []ServiceMember) (
 		}
 		return nil, nil
 	}
-	if len(frontends) > selectorCapacity-len(members) {
+	size := len(frontends) + len(members)
+	if size > selectorCapacity {
 		return nil, fmt.Errorf("Service selectors exceed capacity %d", selectorCapacity)
 	}
-	rows := make(map[selectorKey]selectorValue, len(frontends)+len(members))
+	for _, f := range frontends {
+		if f.AffinityTimeoutSeconds == 0 {
+			if f.AffinityID != 0 || len(f.BackendIDs) != 0 {
+				return nil, fmt.Errorf("unexpected affinity metadata for %s:%d", f.VIP, f.Port)
+			}
+			continue
+		}
+		if f.AffinityTimeoutSeconds > 86400 || f.AffinityID == 0 || len(f.BackendIDs) != int(f.Count) {
+			return nil, fmt.Errorf("invalid ClientIP affinity for %s:%d", f.VIP, f.Port)
+		}
+		size += 1 + 2*len(f.BackendIDs)
+		if size > selectorCapacity {
+			return nil, fmt.Errorf("Service selectors including affinity exceed capacity %d", selectorCapacity)
+		}
+	}
+	rows := make(map[selectorKey]selectorValue, size)
 	for _, f := range frontends {
 		if !f.VIP.Is4() || !f.VIP.IsGlobalUnicast() || f.Port == 0 ||
 			(f.Protocol != unix.IPPROTO_TCP && f.Protocol != unix.IPPROTO_UDP) ||
 			f.Group == 0 || f.Count == 0 || f.Count > ServiceSlotMax {
-			return nil, fmt.Errorf("invalid Service frontend %+v", f)
+			return nil, fmt.Errorf("invalid Service frontend %s:%d protocol %d", f.VIP, f.Port, f.Protocol)
 		}
 		key := selectorKey{IP: f.VIP.As4(), Port: f.Port, Protocol: f.Protocol}
 		if _, exists := rows[key]; exists {
-			return nil, fmt.Errorf("duplicate Service frontend %+v", f)
+			return nil, fmt.Errorf("duplicate Service frontend %s:%d protocol %d", f.VIP, f.Port, f.Protocol)
 		}
-		rows[key] = selectorValue{Group: f.Group, Count: uint32(f.Count)}
+		// Keep the existing map layout. Twelve bits identify the one-based
+		// slot and the remaining twenty carry the idle timeout in seconds.
+		rows[key] = selectorValue{Group: f.Group, Count: uint32(f.Count) | f.AffinityTimeoutSeconds<<serviceSlotBits}
+		if f.AffinityTimeoutSeconds != 0 {
+			if err := addAffinityRows(rows, key, f); err != nil {
+				return nil, err
+			}
+		}
 	}
 	for _, member := range members {
 		if !member.IP.Is4() || !member.IP.IsGlobalUnicast() || member.Group == 0 ||
@@ -181,4 +246,22 @@ func serviceSelectorRows(frontends []ServiceFrontend, members []ServiceMember) (
 		rows[key] = selectorValue{}
 	}
 	return rows, nil
+}
+
+// Each metadata row uses the same VIP, port and protocol as its frontend.
+// The two 32-bit words encode a stable 64-bit ID in the key or value.
+func addAffinityRows(rows map[selectorKey]selectorValue, key selectorKey, f ServiceFrontend) error {
+	key.Kind = selectorAllocation
+	rows[key] = selectorValue{Group: uint32(f.AffinityID), Count: uint32(f.AffinityID >> 32)}
+	for i, id := range f.BackendIDs {
+		slot := uint32(i + 1)
+		key.Kind, key.Group, key.IfIndex = selectorBackendSlot, uint32(id), uint32(id>>32)
+		if _, exists := rows[key]; exists || id == 0 {
+			return fmt.Errorf("invalid or duplicate backend identity for %s:%d", f.VIP, f.Port)
+		}
+		rows[key] = selectorValue{Count: slot}
+		key.Kind, key.Group, key.IfIndex = selectorSlotBackend, slot, 0
+		rows[key] = selectorValue{Group: uint32(id), Count: uint32(id >> 32)}
+	}
+	return nil
 }

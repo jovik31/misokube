@@ -13,6 +13,24 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type tcFirewallServiceAffinityBinding struct {
+	_        structs.HostLayout
+	Backend  uint64
+	LastSeen uint64
+	Timeout  uint64
+}
+
+type tcFirewallServiceAffinityKey struct {
+	_          structs.HostLayout
+	Allocation uint64
+	Source     uint32
+	Vip        uint32
+	Ifindex    uint32
+	Port       uint16
+	Protocol   uint8
+	Pad        uint8
+}
+
 type tcFirewallServiceIfaceConfig struct {
 	_             structs.HostLayout
 	DefaultAction uint32
@@ -89,6 +107,7 @@ type tcFirewallServiceMapSpecs struct {
 	TcIfaceCfg     *ebpf.MapSpec `ebpf:"tc_iface_cfg"`
 	TcPodIDs       *ebpf.MapSpec `ebpf:"tc_podIDs"`
 	TcStats        *ebpf.MapSpec `ebpf:"tc_stats"`
+	TcSvcAffinity  *ebpf.MapSpec `ebpf:"tc_svc_affinity"`
 	TcSvcSelect    *ebpf.MapSpec `ebpf:"tc_svc_select"`
 	TcVxlanIfindex *ebpf.MapSpec `ebpf:"tc_vxlan_ifindex"`
 }
@@ -125,6 +144,7 @@ type tcFirewallServiceMaps struct {
 	TcIfaceCfg     *ebpf.Map `ebpf:"tc_iface_cfg"`
 	TcPodIDs       *ebpf.Map `ebpf:"tc_podIDs"`
 	TcStats        *ebpf.Map `ebpf:"tc_stats"`
+	TcSvcAffinity  *ebpf.Map `ebpf:"tc_svc_affinity"`
 	TcSvcSelect    *ebpf.Map `ebpf:"tc_svc_select"`
 	TcVxlanIfindex *ebpf.Map `ebpf:"tc_vxlan_ifindex"`
 }
@@ -136,6 +156,7 @@ func (m *tcFirewallServiceMaps) Close() error {
 		m.TcIfaceCfg,
 		m.TcPodIDs,
 		m.TcStats,
+		m.TcSvcAffinity,
 		m.TcSvcSelect,
 		m.TcVxlanIfindex,
 	)

@@ -64,6 +64,34 @@ func TestIntegrationServiceSelectorPin(t *testing.T) {
 	if err := CheckServiceSelectors(); err != nil {
 		t.Fatal("restored pin rejected", err)
 	}
+	cache, err := serviceAffinity.open(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+	if err := cache.Unpin(); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckServiceSelectors(); err == nil {
+		t.Fatal("accepted a missing ClientIP affinity pin")
+	}
+	previous := activeSelectorID
+	if err := ReplaceServiceSelectors([]ServiceFrontend{}, nil); err == nil {
+		t.Fatal("unexpected success with lost ClientIP affinity pin")
+	}
+	var current ebpf.MapID
+	if err := pod.Lookup(uint32(0), &current); err != nil || current == previous {
+		t.Fatalf("affinity pin loss prevented deny-only withdrawal: %d -> %d, %v", previous, current, err)
+	}
+	if err := cache.Pin(serviceAffinity.path); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReplaceServiceSelectors([]ServiceFrontend{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckServiceSelectors(); err != nil {
+		t.Fatal("restored affinity pin rejected", err)
+	}
 	if _, err := publishServiceSelectors(node, make(map[selectorKey]selectorValue)); err != nil {
 		t.Fatal(err)
 	}

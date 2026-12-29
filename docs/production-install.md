@@ -430,13 +430,16 @@ scaling down and node failure can still remove both.
 
 With zero endpoints, ordinary Pod CREATE and UPDATE requests fail closed.
 To [avoid a circular dependency](https://kubernetes.io/docs/concepts/cluster-administration/admission-webhooks-good-practices/#avoid-self-mutations),
-the production registration skips the unavailable webhook only for a
-trusted ReplicaSet controller creating a matching orchestrator Pod in
-`misokube-system`. It checks the controller identity, owner reference,
-template hash, generated name, service account, host network, container
-and absence of tenant metadata. A copied Pod or a label alone cannot
-select this exception. A custom controller username or injected sidecar
-can prevent recovery. Validate your actual configuration in a lab.
+the production registration lets the trusted ReplicaSet controller
+recreate the orchestrator in `misokube-system`. In the experimental
+[proxy-free mode](ebpf-service-proxy.md) the trusted DaemonSet controller
+can also recreate a matching NodeAgent there to restore the webhook's
+Service route. These exceptions apply only to Pod CREATE. The condition
+checks controller identity, owner reference, generated name, labels,
+service account, host network, container configuration and absence of
+tenant metadata. A copied Pod or a label alone cannot select an exception.
+A custom controller username or injected sidecar can prevent recovery.
+Validate your actual configuration in a lab.
 
 Reserve this Namespace for the platform. The [native policy](../config/admission/platform.yaml)
 requires [authorization](https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/)

@@ -34,7 +34,7 @@ expect workflow_dispatch full "$both"
 expect push smoke "$both"
 expect merge_group smoke "$both"
 for path in hack/e2e/kind-nodeport.py hack/e2e/kind-proxy-config.py hack/e2e/kind-nftables.py \
-            hack/e2e/kind-ebpf.py hack/e2e/kind-runtime.py; do
+            hack/e2e/kind-ebpf.py hack/e2e/kind-runtime.py hack/e2e/kind-agent-recovery.py; do
     touch "$path"
     expect pull_request full "$both"
     git rm -q -f "$path"

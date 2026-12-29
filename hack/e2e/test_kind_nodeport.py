@@ -57,11 +57,16 @@ class NodePortTest(unittest.TestCase):
             return result
 
     def test_external_read_and_denial(self):
-        for mode, status in (("iptables", 401), ("nftables", 403)):
+        for mode, status in (("iptables", 401), ("nftables", 403), ("none", 403)):
             self.assertEqual(self.run_check(mode, status), {
                 "tenant": "blue", "proxy_mode": mode, "target": "worker-primary-ipv4",
                 "https_nodeport_verified": True, "authenticated_read": True, "anonymous_status": status,
             })
+
+    def test_require_concrete_proxy_mode(self):
+        for mode in ("", "auto", "unknown"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "unknown kube-proxy mode"):
+                self.run_check(mode)
 
     def test_reject_unsafe_or_mismatched_target(self):
         for obj, change in (

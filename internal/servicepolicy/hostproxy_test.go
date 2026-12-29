@@ -205,16 +205,23 @@ func TestHostProxyNATLeaseAndRevocation(t *testing.T) {
 			policy[k] = v
 		}
 		replace(policy)
-		mark := fmt.Sprintf("%#x", nodePortMark|uint32(generation)<<generationShift)
+		mark := nodePortMark | uint32(generation)<<generationShift
+		check := fmt.Sprintf("host_mark_%x", mark)
+		grant := nft.Table.Maps[hostGrants].FindElement("172.18.0.3", "tcp", "31443", "10.244.2.7", "8443")
 		if len(nft.Table.Maps[hostDNAT+"_targets"].Elements) != 3 || len(nft.Table.Maps[nodePortDNAT+"_targets"].Elements) != 1 ||
-			nft.Table.Sets[hostGrants].FindElement("172.18.0.3", "tcp", "31443", "10.244.2.7", "8443", mark) == nil {
+			grant == nil || len(grant.Value) != 1 || grant.Value[0] != "goto "+check {
 			t.Fatalf("wrong frontend or generation: %s", nft.Dump())
+		}
+		rules := nft.Table.Chains[check].Rules
+		if len(rules) != 2 || rules[0].Rule != fmt.Sprintf("ct mark & %#x == %#x counter return", proxyMarkMask, mark) ||
+			rules[1].Rule != "counter drop" {
+			t.Fatalf("mark check did not require exact match: %s", nft.Dump())
 		}
 	}
 	publish(1)
 	for _, rule := range []string{
 		"meta iifgroup 42 return", "iifname \"vxlan0\" return", "masquerade", "dnat to 10.244.2.7:8443",
-		"numgen random mod 2 == 0", "meta l4proto @fresh_host_proxy", "ct reply proto-src", "verify_host_proxy counter drop",
+		"numgen random mod 2 == 0", "meta l4proto @fresh_host_proxy", "ct reply proto-src vmap @host_proxy_grants", "verify_host_proxy counter drop",
 	} {
 		if !strings.Contains(nft.Dump(), rule) {
 			t.Fatalf("missing %q: %s", rule, nft.Dump())
@@ -229,7 +236,7 @@ func TestHostProxyNATLeaseAndRevocation(t *testing.T) {
 		t.Fatal("proxy lease renewal failed")
 	}
 	replace(nil)
-	if len(nft.Table.Sets[hostGrants].Elements) != 0 || len(nft.Table.Maps[nodePortDNAT+"_targets"].Elements) != 0 ||
+	if len(nft.Table.Maps[hostGrants].Elements) != 0 || len(nft.Table.Maps[nodePortDNAT+"_targets"].Elements) != 0 ||
 		!strings.Contains(nft.Dump(), "jump verify_host_proxy") {
 		t.Fatalf("withdrawal still permits tracked traffic: %s", nft.Dump())
 	}

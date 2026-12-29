@@ -60,7 +60,7 @@ def verify_config(config, address, endpoint):
 
 
 def check(context, tenant, stage, mode):
-    if mode not in ("iptables", "nftables"):
+    if mode not in ("iptables", "nftables", "none"):
         raise ValueError("unknown kube-proxy mode")
     address, port = nodeport(context, tenant)
     endpoint = f"https://{address}:{port}"
@@ -74,7 +74,7 @@ def check(context, tenant, stage, mode):
     config = kubectl(*client, "config", "view", "--minify", "--raw", "-o", "json")
     tls = verify_config(config, address, endpoint)
 
-    # A ready EndpointSlice can precede local kube-proxy programming.
+    # A ready EndpointSlice can precede local Service programming.
     for attempt in range(12):
         try:
             namespace = kubectl(*client, "--request-timeout=3s", "get", "--raw=" + NAMESPACE_PATH)
