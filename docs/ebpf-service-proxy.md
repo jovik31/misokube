@@ -8,25 +8,30 @@ detection still requires one of those two modes.
 ## Try it locally
 
 Use a new kind name and a private kubeconfig. Keep the environment
-variables set for every make invocation. The host needs Docker, kind,
+variables set for every make invocation. The host needs Docker with BuildKit, kind,
 kubectl, Go, OpenSSL and Python with PyYAML. Check the
 [kind host requirements](production-install.md#kube-proxy-mode)
-and the Docker host's inotify capacity before starting.
+and the Docker host's inotify capacity before starting. On a disposable
+Linux Docker host, the following matches the CI minimum until reboot.
+
+```bash
+if (( $(sysctl -n fs.inotify.max_user_instances) < 1024 )); then
+    sudo sysctl -w fs.inotify.max_user_instances=1024
+fi
+```
 
 ```bash
 export KIND_CLUSTER_NAME=misokube-ebpf
 export KUBECONFIG="$(mktemp -d)/kubeconfig"
 export MISOKUBE_KUBE_PROXY_MODE=none
 make kind-e2e
-kubectl --context "kind-$KIND_CLUSTER_NAME" -n kube-system get daemonset kube-proxy --ignore-not-found
 make kind-e2e-fixtures
-make kind-connectivity-test
-make kind-service-policy-test
+make kind-ebpf-service-test
 make kind-service-revocation-test
 make kind-service-vip-reuse-test
 ```
 
-The DaemonSet query should print nothing. The kind renderer sets
+The kind renderer sets
 `networking.kubeProxyMode` to `none`. Before installing the platform,
 preflight rejects a standard kube-proxy DaemonSet or Pods with
 `k8s-app=kube-proxy`. It cannot detect every third-party proxy or stale
@@ -101,14 +106,31 @@ bash hack/e2e/test-ebpf.sh
 bash hack/e2e/test-service-proxy.sh
 ```
 
-The socket test uses the real CNI veth setup, TC programs, nftables and
-conntrack. It checks TCP and UDP, hairpin routing, tenant denial, endpoint
-withdrawal, VIP reuse, host API translation and a registered HTTPS NodePort.
-It uses synthetic Kubernetes objects and a single simulated worker.
-Multi-worker kind startup, cross-worker traffic, DNS, vCluster provisioning
-and recovery still require a live cluster run.
+The isolated socket test uses synthetic Kubernetes objects, real CNI veths,
+TC programs, nftables and conntrack. It checks TCP and UDP, hairpin routing,
+tenant denial, protocol withdrawal, delayed replies, VIP reuse, unsupported
+affinity, local-only routing, the host API and a registered HTTPS NodePort.
 
-On a test worker inspect `nft list table ip misokube_service` and
+`make kind-ebpf-service-test` checks every kind node for absent kube-proxy
+workloads and rules, active selector maps, NAT and filter priorities, TLS to
+the API VIP and TCP and UDP DNS. It checks Service isolation from two
+tenants. For each transport it sends 32 fresh flows to a two-worker
+Service and 32 to a local-only Service. Backend logs must account for
+every token exactly once, with no delivery to the wrong worker or tenant.
+
+In a disposable lab, `make kind-ebpf-restart-test` also rolls the daemon
+DaemonSet and repeats the distribution and isolation checks with the same
+Pod UIDs. Full CI runs this variant, grant revocation and VIP reuse.
+These tests use host-native tenants. They do not provision vClusters.
+
+`make kind-connectivity-test` also checks general Internet access. The
+HTTP probe requires a reachable upstream resolver for `example.com`.
+Docker can translate the kind gateway's DNS address to a loopback socket.
+The guard denies that unregistered DNAT path. If needed, use a reachable
+upstream for this test domain in the disposable lab's CoreDNS configuration.
+Keep the guard enabled.
+
+On a test worker inspect `nft -t list table ip misokube_service` and
 `bpftool map show pinned /sys/fs/bpf/misokube/tc/tc_svc_select`.
 Compare the `pod_dnat` and `authorize_service_request` counters with the
 drop counters and NodeAgent policy decisions. Check that the direct API

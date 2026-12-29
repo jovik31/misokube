@@ -336,6 +336,14 @@ kind-connectivity-test: kind-cluster-check ## Run connectivity tests against the
 kind-service-policy-test: kind-cluster-check ## Test tenant-aware IPv4 Services and shared DNS
 	python3 hack/e2e/service-policy.py --context $(KIND_CONTEXT)
 
+.PHONY: kind-ebpf-service-test kind-ebpf-restart-test
+kind-ebpf-restart-test: kind-cluster-check ## Roll NodeAgents in a disposable proxy-free kind lab and recheck existing Pods
+kind-ebpf-service-test: kind-cluster-check ## Verify proxy-free host networking, tenant routing and backend selection
+kind-ebpf-service-test kind-ebpf-restart-test:
+	python3 hack/e2e/kind-ebpf.py --name "$(KIND_CLUSTER_NAME)"
+	python3 hack/e2e/service-policy.py --context "kind-$(KIND_CLUSTER_NAME)" --ebpf \
+		--namespace-prefix misokube-ebpf-e2e $(if $(filter kind-ebpf-restart-test,$@),--restart-agents)
+
 .PHONY: kind-service-revocation-test
 kind-service-revocation-test: kind-cluster-check ## Test immutable bindings and held replies after grant withdrawal
 	python3 hack/e2e/service-policy.py --context $(KIND_CONTEXT) --reply-revocation

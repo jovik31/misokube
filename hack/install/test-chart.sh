@@ -64,42 +64,61 @@ for proxy in iptables nftables none; do
     helm template misokube "$chart" --namespace misokube-system -f "$work/helm-values.yaml" \
         --set-string "bootstrap=automatic,network.kubeProxyMode=$proxy" --is-upgrade > "$work/$proxy.yaml"
 done
-python3 - "$work/example.yaml" "$work/iptables.yaml" "$work/nftables.yaml" "$work/none.yaml" <<'PY'
+helm template misokube "$chart" --namespace misokube-system -f "$work/legacy.yaml" \
+    --set-string "bootstrap=automatic,network.kubeProxyMode=none" > "$work/none-fresh.yaml"
+MISOKUBE_KUBE_PROXY_MODE=none make render-production > "$work/none-install.yaml"
+MISOKUBE_KUBE_PROXY_MODE=none MISOKUBE_HELM_CHART="$chart" make render-helm > "$work/none-helm.yaml"
+python3 hack/install/check-chart-parity.py "$work/none-install.yaml" "$work/none-helm.yaml"
+python3 - "$work" <<'PY'
 import os
+from pathlib import Path
 import sys
 import yaml
 
-for path, mode in zip(sys.argv[1:], ("auto", "iptables", "nftables", "none")):
-    with open(path) as manifest:
+direct_api = {"KUBERNETES_SERVICE_HOST": os.environ["VCLUSTER_HOST_API_IP"],
+              "KUBERNETES_SERVICE_PORT": "6443"}
+for profile in ("example", "iptables", "nftables", "none", "none-fresh", "none-install", "none-helm"):
+    mode = "auto" if profile == "example" else profile.split("-")[0]
+    with (Path(sys.argv[1]) / f"{profile}.yaml").open() as manifest:
         items = [item for item in yaml.safe_load_all(manifest) if item]
-    hooks = {item["metadata"]["name"]: item["spec"]["containers"][0]["env"]
-             for item in items if item["kind"] == "Pod"}
+    hooks = {item["metadata"]["name"]: item["spec"] for item in items if item["kind"] == "Pod"}
     roles = {item["metadata"]["name"]: item["rules"] for item in items
              if item["kind"] == "Role" and item["metadata"]["namespace"] == "kube-system"}
-    for action in ("setup", "test"):
-        env = hooks[f"misokube-helm-{action}"]
+    external = profile in ("none-install", "none-helm")
+    if external and (hooks or roles):
+        sys.exit(f"External bootstrap unexpectedly installed automatic hooks in {profile}")
+    for action in (() if external else ("setup", "test")):
+        spec = hooks[f"misokube-helm-{action}"]
+        env = spec["containers"][0]["env"]
         if [v["value"] for v in env if v["name"] == "MISOKUBE_KUBE_PROXY_MODE"] != [mode]:
             sys.exit(f"Expected {mode} for {action} hook")
-        resources = {name for rule in roles[f"misokube-helm-{action}"] for name in rule["resources"]}
-        if resources != ({"daemonsets", "pods"} if mode == "none" else {"configmaps"}):
-            sys.exit(f"Wrong kube-system permissions for {mode} {action} hook")
+        rules = roles[f"misokube-helm-{action}"]
+        if mode == "none":
+            if not spec.get("hostNetwork") or any(
+                [v["value"] for v in env if v["name"] == key] != [value] for key, value in direct_api.items()
+            ):
+                sys.exit(f"Missing direct API settings for {profile} {action} hook")
+            expected_rules = [
+                {"apiGroups": ["apps"], "resources": ["daemonsets"], "resourceNames": ["kube-proxy"], "verbs": ["get"]},
+                {"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]},
+            ]
+            if sorted(rules, key=lambda rule: rule["resources"]) != expected_rules:
+                sys.exit(f"Wrong proxy detection permissions for {profile} {action} hook")
+        elif {name for rule in rules for name in rule["resources"]} != {"configmaps"}:
+            sys.exit(f"Wrong kube-system permissions for {profile} {action} hook")
     workloads = {item["metadata"]["name"]: item["spec"]["template"]["spec"]["containers"][0]["env"]
                  for item in items if item["kind"] in ("DaemonSet", "Deployment")}
     for name in ("daemon", "orchestrator", "tenant-api"):
         expected = {}
         if mode == "none":
-            expected = {"KUBERNETES_SERVICE_HOST": os.environ["VCLUSTER_HOST_API_IP"],
-                        "KUBERNETES_SERVICE_PORT": "6443"}
+            expected = direct_api.copy()
             if name == "daemon":
                 expected["MISOKUBE_KUBE_PROXY_MODE"] = "none"
-        actual = {v["name"]: v["value"] for v in workloads[name]
-                  if v["name"] in ("MISOKUBE_KUBE_PROXY_MODE", "KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT")}
-        if actual != expected:
-            sys.exit(f"Unexpected {mode} bootstrap settings in {name}: {actual}")
+        actual = [(v["name"], v["value"]) for v in workloads[name]
+                  if v["name"] in direct_api or v["name"] == "MISOKUBE_KUBE_PROXY_MODE"]
+        if sorted(actual) != sorted(expected.items()):
+            sys.exit(f"Unexpected {profile} bootstrap settings in {name}: {actual}")
 PY
-MISOKUBE_KUBE_PROXY_MODE=none make render-production > "$work/none-install.yaml"
-MISOKUBE_KUBE_PROXY_MODE=none MISOKUBE_HELM_CHART="$chart" make render-helm > "$work/none-helm.yaml"
-python3 hack/install/check-chart-parity.py "$work/none-install.yaml" "$work/none-helm.yaml"
 for secret in "" "misokube-dockerhub"; do
     MISOKUBE_IMAGE_PULL_SECRET="$secret" make render-production > "$work/misokube.yaml"
     helm template misokube "$chart" --namespace misokube-system --include-crds \

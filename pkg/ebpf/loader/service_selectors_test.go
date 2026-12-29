@@ -85,7 +85,25 @@ func TestServiceSelectorRows(t *testing.T) {
 	if _, err := serviceSelectorRows(nil, []ServiceMember{client}); err == nil {
 		t.Fatal("accepted members without enabled selectors")
 	}
-	if _, err := serviceSelectorRows([]ServiceFrontend{tcp}, make([]ServiceMember, selectorCapacity)); err == nil {
-		t.Fatal("accepted oversized selector snapshot")
+}
+
+func TestServiceSelectorCapacity(t *testing.T) {
+	// Use valid, distinct keys on both sides of the limit. A duplicate or
+	// malformed record must not hide a missing combined capacity check.
+	vip := netip.MustParseAddr("10.96.2.3")
+	frontends := make([]ServiceFrontend, selectorCapacity-1)
+	for i := range frontends {
+		frontends[i] = ServiceFrontend{vip, unix.IPPROTO_TCP, uint16(i + 1), 9, 1}
+	}
+	clients := []ServiceMember{
+		{netip.MustParseAddr("10.244.1.5"), 12, 9},
+		{netip.MustParseAddr("10.244.1.6"), 13, 9},
+	}
+	rows, err := serviceSelectorRows(frontends, clients[:1])
+	if err != nil || len(rows) != selectorCapacity {
+		t.Fatalf("at capacity got %d rows, error %v", len(rows), err)
+	}
+	if rows, err := serviceSelectorRows(frontends, clients); err == nil || rows != nil {
+		t.Fatalf("over capacity got %d rows, error %v", len(rows), err)
 	}
 }

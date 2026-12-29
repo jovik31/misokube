@@ -1,4 +1,4 @@
-"""Check lab isolation and native kube-proxy evidence without a cluster."""
+"""Check lab isolation and proxy mode evidence without a cluster."""
 
 import importlib.util
 import json
@@ -15,6 +15,9 @@ import yaml
 SPEC = importlib.util.spec_from_file_location("proxy", Path(__file__).with_name("kind-nftables.py"))
 proxy = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(proxy)
+EBPF_SPEC = importlib.util.spec_from_file_location("ebpf", Path(__file__).with_name("kind-ebpf.py"))
+ebpf = importlib.util.module_from_spec(EBPF_SPEC)
+EBPF_SPEC.loader.exec_module(ebpf)
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / "config" / "cluster"
 
@@ -116,7 +119,7 @@ esac
             expected["networking"]["kubeProxyMode"] = mode
             self.assertEqual(yaml.safe_load(result.stdout), expected)
 
-    def test_proxy_free_apply_uses_direct_api_before_service_startup(self):
+    def proxy_free_apply_args(self):
         stub = self.work / "kubectl"
         stub.write_text("""#!/bin/sh
 set -eu
@@ -127,8 +130,8 @@ case " $* " in
     *" get daemonset kube-proxy "*) printf '%s' "${PROXY_DAEMONSET:-}" ;;
     *" get pods -l k8s-app=kube-proxy "*) printf '%s' "${PROXY_PODS:-}" ;;
     *" get configmap kube-proxy "*) exit 99 ;;
-    *" get endpointslice kubernetes "*) echo "192.0.2.3 6443" ;;
-    *" get deployment/local-path-provisioner "*) ;;
+    *" -n default get endpointslice kubernetes "*) printf '%s' "${API_ENDPOINT-192.0.2.3 7443}" ;;
+    *" get deployment/local-path-provisioner "*) touch "$TMPDIR/storage" ;;
     *" get "*) echo '{"items":[]}' ;;
     *" apply -f "*) cp "$5" "$TMPDIR/applied" ;;
     *) exit 99 ;;
@@ -140,25 +143,109 @@ esac
         install = self.work / "install"
         install.write_text('#!/bin/sh\necho "$*" > "$TMPDIR/installed"\n')
         install.chmod(0o755)
-        args = ("kind-apply", "EXISTING=misokube-cluster", f"MAKE={install}", "MISOKUBE_KUBE_PROXY_MODE=none")
-        applied = self.work / "applied"
+        return "kind-apply", "EXISTING=misokube-cluster", f"MAKE={install}", "MISOKUBE_KUBE_PROXY_MODE=none"
+
+    def test_proxy_free_apply_rejects_conflicting_workloads_before_bootstrap(self):
+        args = self.proxy_free_apply_args()
         for conflict in ("PROXY_DAEMONSET", "PROXY_PODS"):
-            result = self.make(*args, **{conflict: "kube-proxy"})
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("requires a cluster without kube-proxy", result.stderr)
-            self.assertFalse(applied.exists())
-            self.assertFalse((self.work / "installed").exists())
-        result = self.make(*args)
+            with self.subTest(conflict=conflict):
+                result = self.make(*args, **{conflict: "kube-proxy"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("requires a cluster without kube-proxy", result.stderr)
+                for step in ("installed", "storage", "applied"):
+                    self.assertFalse((self.work / step).exists(), step)
+
+    def test_proxy_free_apply_rejects_invalid_api_endpoints(self):
+        args = self.proxy_free_apply_args()
+        for endpoint in ("", "192.0.2.3", "::1 6443", "0.0.0.0 6443", "127.0.0.1 6443",
+                         "169.254.1.1 6443", "224.0.0.1 6443", "255.255.255.255 6443", "192.0.2.3 0",
+                         "192.0.2.3 65536", "192.0.2.3 +6443", "192.0.2.3 6443 extra"):
+            with self.subTest(endpoint=endpoint):
+                result = self.make(*args, API_ENDPOINT=endpoint)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertFalse((self.work / "installed").exists())
+                self.assertFalse((self.work / "storage").exists())
+                self.assertFalse((self.work / "applied").exists())
+
+    def test_proxy_free_apply_uses_discovered_host_and_port(self):
+        result = self.make(*self.proxy_free_apply_args())
         self.assertEqual(result.returncode, 0, result.stderr)
+        applied = self.work / "applied"
         self.assertIn("kind-install-manifests kind-webhook-tls", (self.work / "installed").read_text())
-        objects = yaml.safe_load_all(applied.read_text())
-        env = {obj["metadata"]["name"]: {e["name"]: e.get("value")
-               for e in obj["spec"]["template"]["spec"]["containers"][0]["env"]}
-               for obj in objects if obj["kind"] in ("DaemonSet", "Deployment")}
-        self.assertEqual(env["daemon"]["MISOKUBE_KUBE_PROXY_MODE"], "none")
-        for name in ("daemon", "orchestrator"):
-            self.assertEqual(env[name]["KUBERNETES_SERVICE_HOST"], "192.0.2.3")
-            self.assertEqual(env[name]["KUBERNETES_SERVICE_PORT"], "6443")
+        # Compare the complete runtime to catch lost readiness probes,
+        # admission settings, existing env, duplicate overrides and other drift.
+        original = list(yaml.safe_load_all((CONFIG / "local_daemon.yaml").read_text()))
+        for obj in original:
+            if obj["kind"] not in ("DaemonSet", "Deployment"):
+                continue
+            env = obj["spec"]["template"]["spec"]["containers"][0]["env"]
+            env.extend([{"name": "KUBERNETES_SERVICE_HOST", "value": "192.0.2.3"},
+                        {"name": "KUBERNETES_SERVICE_PORT", "value": "7443"}])
+            if obj["metadata"]["name"] == "daemon":
+                env.append({"name": "MISOKUBE_KUBE_PROXY_MODE", "value": "none"})
+        self.assertEqual(list(yaml.safe_load_all(applied.read_text())), original)
+
+    def test_agent_restart_requires_an_explicit_proxy_free_kind_test(self):
+        for context, flags in (("kind-lab", []), ("production", ["--ebpf"])):
+            with self.subTest(context=context):
+                result = subprocess.run(["python3", "hack/e2e/service-policy.py", "--context", context,
+                                         "--restart-agents", *flags], env=self.env, cwd=ROOT,
+                                        text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--restart-agents requires --ebpf", result.stderr)
+
+
+class EbpfLabTest(unittest.TestCase):
+    def setUp(self):
+        nodes = ["lab-control-plane", "lab-worker", "lab-worker2"]
+        self.api = "10.96.0.1"
+        self.responses = {
+            "kind": "\n".join(nodes),
+            "nodes": json.dumps({"items": [{"metadata": {"name": name}} for name in nodes]}),
+            "daemonset": "", "pods": "", "kubernetes": self.api, "kube-dns": "10.96.0.10",
+        }
+        hooks = [("pod_dnat", "nat", "prerouting", -100), ("prerouting", "filter", "prerouting", -90),
+                 ("host_dnat", "nat", "output", -100), ("host_output", "filter", "output", -95)]
+        table = json.dumps({"nftables": [
+            {"chain": {"name": name, "hook": hook, "type": kind, "prio": priority}}
+            for name, kind, hook, priority in hooks
+        ]})
+        for node in nodes:
+            for probe, output in {"tables": "table ip misokube_service", "iptables-save": "",
+                                  "bpftool": '[{"inner_map_id": 41}]', "misokube_service": table,
+                                  "curl": "ok", "+tcp": self.api, "+notcp": self.api}.items():
+                self.responses[node, probe] = output
+
+    def respond(self, tool, *args):
+        if tool == "kind":
+            return self.responses[tool]
+        if tool == "kubectl":
+            return self.responses[args[4] if args[3] == "service" else args[3]]
+        self.assertEqual((tool, args[0]), ("docker", "exec"))
+        probe = args[2]
+        if probe == "nft":
+            probe = args[-1]
+        if probe == "dig":
+            probe = args[6]
+        return self.responses[args[1], probe]
+
+    def test_require_proxy_absence_before_node_checks(self):
+        for key in ("daemonset", "pods", "kind"):
+            with self.subTest(key=key), patch.dict(self.responses, {key: "unexpected"}), \
+                    patch.object(ebpf, "run", side_effect=self.respond) as run:
+                with self.assertRaises(ValueError):
+                    ebpf.check("lab")
+                self.assertNotIn("docker", [call.args[0] for call in run.call_args_list])
+
+    def test_require_all_node_probes(self):
+        with patch.object(ebpf, "run", side_effect=self.respond), patch("builtins.print"):
+            ebpf.check("lab")
+            for probe, bad in {"tables": "table ip kube-proxy", "iptables-save": ":KUBE-SERVICES - [0:0]",
+                               "bpftool": "[{}]", "misokube_service": '{"nftables":[]}', "curl": "failed",
+                               "+tcp": "10.1.1.1", "+notcp": ""}.items():
+                with self.subTest(probe=probe), patch.dict(self.responses, {("lab-worker2", probe): bad}), \
+                        self.assertRaises(ValueError):
+                    ebpf.check("lab")
 
 
 class NftablesLabTest(unittest.TestCase):

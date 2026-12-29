@@ -28,17 +28,24 @@ def main():
         cidr = next(env["value"] for env in daemon if env["name"] == "CLUSTER_POD_CIDR")
         preflight = Path(__file__).resolve().parents[1] / "install" / "preflight.sh"
         subprocess.run(["bash", preflight, args.context, cidr], stdout=sys.stderr, check=True)
-        return
     # The kind API server publishes a single IPv4 endpoint before CNI startup.
-    address, port = subprocess.check_output([
+    endpoint = subprocess.check_output([
         "kubectl", "--context", args.context, "-n", "default", "get", "endpointslice", "kubernetes",
         "-o", 'jsonpath={.endpoints[0].addresses[0]}{" "}{.ports[0].port}',
     ], text=True).split()
-    ip = ipaddress.IPv4Address(address)
-    if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+    if len(endpoint) != 2:
+        parser.error("Expected a kind API server IPv4 address and port")
+    address, port = endpoint
+    try:
+        ip = ipaddress.IPv4Address(address)
+    except ipaddress.AddressValueError as error:
+        parser.error(str(error))
+    if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
         parser.error("Expected the kind API server IPv4 address")
-    if not 0 < int(port) <= 65535:
+    if not port.isascii() or not port.isdecimal() or not 0 < int(port) <= 65535:
         parser.error("Expected the kind API server port")
+    if args.preflight:
+        return
     for name in ("daemon", "orchestrator"):
         containers[name]["env"].extend([
             {"name": "KUBERNETES_SERVICE_HOST", "value": address},

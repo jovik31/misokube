@@ -19,6 +19,10 @@ jobs:
         run: go test -race -count=1 -run '^TestIntegration' ./internal/nodeipam
       - name: Exercise TC attachments, pinned maps and restart recovery
         run: bash hack/e2e/test-ebpf.sh
+      - name: Exercise tenant-aware Service routing without kube-proxy
+        run: |
+          make kind-node-image
+          bash hack/e2e/test-service-proxy.sh
 
   packaging:
     name: Helm and release packaging

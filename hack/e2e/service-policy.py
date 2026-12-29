@@ -141,8 +141,33 @@ except TimeoutError:
     print(timeout_result)
 '''
 
+# Use a new socket for each flow and check every reverse translation. The
+# orchestrating test separately accounts for each token at the two receivers.
+FLOW_BATCH = '''
+import socket
+import sys
+
+vip, prefix, count = sys.argv[1:]
+address = (vip, 8080)
+for protocol, kind in (("TCP", socket.SOCK_STREAM), ("UDP", socket.SOCK_DGRAM)):
+    for i in range(int(count)):
+        token = f"{prefix}-{protocol}-{i}".encode()
+        with socket.socket(socket.AF_INET, kind) as sock:
+            sock.settimeout(3)
+            sock.connect(address)
+            sock.sendall(token)
+            if kind == socket.SOCK_STREAM:
+                with sock.makefile("rb") as stream:
+                    reply = stream.read(len(token))
+            else:
+                reply = sock.recv(256)
+            if reply != token or sock.getpeername() != address:
+                raise RuntimeError(f"unexpected {protocol} response to {token!r}: {reply!r}")
+'''
+
 TENANT_LABEL = "misokube.com/tenant"
 E2E_RUN_LABEL = "misokube.com/service-e2e-run"
+BACKEND_LABEL = "misokube.com/service-e2e-backend"
 BACKENDS = ("local", "remote")
 PROTOCOLS = ("TCP", "UDP")
 
@@ -154,6 +179,10 @@ def main():
     parser.add_argument("--tenants", nargs=2, metavar=("TENANT_A", "TENANT_B"), default=("tenant-a", "tenant-b"),
                         help="two existing tenants assigned to the same test workers")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--ebpf", action="store_true",
+                       help="also check two-worker backend distribution and internal traffic policy")
+    parser.add_argument("--restart-agents", action="store_true",
+                        help="in a disposable kind lab, roll the daemon and repeat backend checks")
     modes.add_argument("--reply-revocation", action="store_true",
                        help="test binding immutability and held replies across Service grant withdrawal")
     modes.add_argument("--vip-reuse", action="store_true",
@@ -165,6 +194,8 @@ def main():
     parser.add_argument("--observations", type=Path,
                         help="record VIP reuse observations, including any delivered old reply, as JSON lines")
     args = parser.parse_args()
+    if args.restart_agents and (not args.ebpf or not args.context.startswith("kind-")):
+        parser.error("--restart-agents requires --ebpf and a disposable kind context")
     if args.cilium_baseline and (not args.vip_reuse or not args.workers or not args.observations):
         parser.error("--cilium-baseline requires --vip-reuse, --workers and --observations")
     if args.workers and (not args.cilium_baseline or args.workers[0] == args.workers[1]):
@@ -272,8 +303,8 @@ def main():
                         probe(vip, 8080, True, release_deadline)
                         print(f"{backend} {protocol} Namespace tenant binding remained immutable", flush=True)
                     if revoke:
-                        # The original ready endpoint stays in kube-proxy. An
-                        # additional untrusted slice withdraws only the grant.
+                        # The original ready endpoint stays in its slice.
+                        # An additional untrusted slice withdraws the grant.
                         extra = {
                             "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
                             "metadata": {"namespace": apps, "name": extra_slice, "labels": {
@@ -442,10 +473,13 @@ def main():
         fixtures.append({"apiVersion": "v1", "kind": "Namespace",
                          "metadata": {"name": name, "labels": labels}})
     for name, namespace, tenant, node, program in pods:
+        labels = {"app": name}
+        if args.ebpf and namespace == apps and name in BACKENDS:
+            labels[BACKEND_LABEL] = "true"
         fixtures.append({
             "apiVersion": "v1", "kind": "Pod",
             "metadata": {"namespace": namespace, "name": name,
-                         "labels": {"app": name}},
+                         "labels": labels},
             "spec": {"nodeSelector": {"kubernetes.io/hostname": node}, "containers": [{
                 "name": "probe", "image": "python:3.12-alpine", "command": ["python", "-u", "-c", program],
             }]},
@@ -501,6 +535,45 @@ def main():
                     "metadata": {"namespace": namespace, "name": f"{backend}-headless"},
                     "spec": {**spec, "clusterIP": "None"},
                 })
+    if args.ebpf:
+        for policy in ("Cluster", "Local"):
+            fixtures.append({
+                "apiVersion": "v1", "kind": "Service",
+                "metadata": {"namespace": apps, "name": f"pool-{policy.lower()}"},
+                "spec": {"selector": {BACKEND_LABEL: "true"}, "internalTrafficPolicy": policy,
+                         "ports": [{"name": p.lower(), "protocol": p, "port": 8080, "targetPort": 18080}
+                                   for p in PROTOCOLS]},
+            })
+
+    def check_pool(policy):
+        service = f"pool-{policy.lower()}"
+        vip = get("service", service, "-n", apps)["spec"]["clusterIP"]
+        endpoints = get("endpointslice", "-n", apps, "-l", f"kubernetes.io/service-name={service}")["items"]
+        ready = {ep["targetRef"]["name"]: ep["nodeName"] for item in endpoints
+                 for ep in item["endpoints"] if ep["conditions"].get("ready")}
+        if ready != dict(zip(BACKENDS, workers)):
+            raise RuntimeError(f"{service} needs ready local and remote backends, got {ready}")
+
+        prefix = f"{run_id}-{service}-{uuid.uuid4().hex[:8]}"
+        count = 32
+        kube("-n", same, "exec", "client", "--", "python", "-c", FLOW_BATCH, vip, prefix, str(count), timeout=30)
+        for protocol in PROTOCOLS:
+            token = f"{prefix}-{protocol}-outsider"
+            if kube(*client_command(other, protocol, vip, 8080, token), timeout=10).strip() != "no reply":
+                raise RuntimeError(f"cross-tenant {protocol} reached {service}")
+        logs = {pod: kube("-n", apps, "logs", pod, timeout=10).splitlines() for pod in BACKENDS}
+        for protocol in PROTOCOLS:
+            marker = f"{prefix}-{protocol}-"
+            received = {pod: [t for t in lines if t.startswith(marker)] for pod, lines in logs.items()}
+            # Missing, duplicate, or cross-tenant delivery all fail this comparison.
+            if sorted(t for tokens in received.values() for t in tokens) != sorted(f"{marker}{i}" for i in range(count)):
+                raise RuntimeError(f"unexpected {service} {protocol} delivery: {received}")
+            distribution = {pod: len(tokens) for pod, tokens in received.items()}
+            expected = {"local"} if policy == "Local" else set(BACKENDS)
+            if {pod for pod, flows in distribution.items() if flows} != expected:
+                raise RuntimeError(f"unexpected {service} {protocol} distribution: {distribution}")
+            print(f"{service} {protocol} delivered {distribution} and blocked the other tenant", flush=True)
+
     def check_backend(backend_namespace, owner, outsider, backend):
         pod_ip = get("pod", backend, "-n", backend_namespace)["status"]["podIP"]
         vip = get("service", backend, "-n", backend_namespace)["spec"]["clusterIP"]
@@ -552,6 +625,22 @@ def main():
         for namespace, _, owner, outsider in service_groups:
             for backend in BACKENDS:
                 check_backend(namespace, owner, outsider, backend)
+        if args.ebpf:
+            for policy in ("Cluster", "Local"):
+                check_pool(policy)
+            if args.restart_agents:
+                def fixture_uids():
+                    return {(namespace, pod["metadata"]["name"]): pod["metadata"]["uid"]
+                            for namespace, _ in namespaces for pod in get("pods", "-n", namespace)["items"]}
+
+                before = fixture_uids()
+                kube("-n", "default", "rollout", "restart", "daemonset/daemon", timeout=10)
+                kube("-n", "default", "rollout", "status", "daemonset/daemon", "--timeout=180s", timeout=190)
+                if before != fixture_uids():
+                    raise RuntimeError("fixture Pods changed during NodeAgent restart")
+                print(f"NodeAgents restarted with {len(before)} unchanged fixture Pod UIDs", flush=True)
+                for policy in ("Cluster", "Local"):
+                    check_pool(policy)
     finally:
         if args.reply_revocation:
             kube("delete", "namespace", "-l", f"{E2E_RUN_LABEL}={run_id}",
