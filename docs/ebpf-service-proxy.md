@@ -21,6 +21,9 @@ Use a new kind name and a private kubeconfig. The host needs Docker with
 BuildKit, kind, kubectl, Go, OpenSSL and Python with PyYAML. Check the
 [Docker host's inotify capacity](production-install.md#rehearse-on-kind-with-a-local-registry)
 before starting. Keep these exports for all make commands.
+The native programs use BPF v3 atomic instructions. The kernel must
+support `bpf_for_each_map_elem` and running a TC program through
+`BPF_PROG_TEST_RUN` for flow collection.
 
 ```bash
 export KIND_CLUSTER_NAME=misokube-ebpf
@@ -86,6 +89,42 @@ replies return through loopback so reverse-path filtering can stay on.
 Ingress on the node IP and default-route interfaces handles registered
 NodePorts and replies from the underlay.
 
+### Flow lifetime
+
+Only an initial TCP SYN or a UDP datagram can create a mapping. A SYN
+retransmission keeps its translation while the backend and grant remain
+valid. A fresh TCP connection can reuse its client port. If an endpoint
+disappears, the next authorized UDP datagram on the same socket can select
+a new backend. TCP applications must reconnect after backend loss.
+An ACK or data segment cannot create a connection to a different backend.
+
+TC checks expiry on each packet using time since the last accepted packet
+in either direction. A FIN closes one direction. The peer can finish
+sending and the final ACK can still pass. A reset blocks further traffic
+on that mapping immediately.
+
+| Observed state | Idle limit |
+| --- | ---: |
+| TCP opening, no reply | 60 seconds |
+| TCP active, reply seen | 2 hours |
+| TCP half-closed, one FIN | 5 minutes |
+| TCP closing, both FINs | 30 seconds |
+| TCP reset, retained for cleanup | 5 seconds |
+| UDP | 120 seconds |
+
+Every 15 seconds the NodeAgent runs an unattached BPF program that
+rechecks expiry and removes idle forward mappings. Once it observes a
+missing or superseded pair, it reserves the old reply tuple for another
+120 seconds. During this interval TC rejects delayed replies even if
+the reverse LRU entry disappears. The agent adopts surviving reverse
+mappings at startup without shortening an existing hold.
+
+These are bounded protections. A new TCP mapping remembers the preceding
+SYN sequence number when replacing a live mapping and checks client close
+packets against cumulative backend acknowledgments. Endpoints still
+handle TCP sequence windows and retransmission. Very late packets may
+be indistinguishable after the reservation expires and a tuple is reused.
+
 ### Affinity and capacity
 
 For selector-backed tenant ClusterIPs, `sessionAffinity: ClientIP` defaults
@@ -103,11 +142,12 @@ affinity indexes and infrastructure grants share that budget. An oversized
 snapshot fails publication.
 
 Each of `tc_svc_fwd`, `tc_svc_rev`, `tc_svc_return` and `tc_svc_affinity`
-is a 65,536-entry LRU map per node. TCP flows expire after two idle hours
-and UDP after 120 seconds. Eviction can interrupt flows earlier. A new
-TCP mapping requires an initial SYN. The translator tries up to 16 source
-ports in 10000–29999 and drops a new request if it cannot establish a
-unique mapping.
+is a 65,536-entry LRU map per node. Eviction can interrupt connections
+before their idle limits. The non-evicting `tc_svc_ports` map holds up
+to 131,072 active and retiring reply tuples per node. These limits are
+shared across tenants. The translator probes up to 64 candidates in
+10000–29999. It drops a new request if it cannot claim a unique tuple.
+Heavy churn can exhaust reservations before the next cleanup.
 
 ## Inspect a node
 
@@ -127,10 +167,18 @@ docker exec "$node" tc filter show dev eth0 ingress
 
 The read-only JSON reports the `tc_svc_stats` map ID, lease activity and
 configured duration, Pod VIP generations, source IPs, host frontends and
-cached Pod flows. Compare `authorize_service_request`, `drop_tenant_mismatch`
+cached Pod flows with `tcpState` for TCP. Compare `authorize_service_request`, `drop_tenant_mismatch`
 and `drop_unknown_vip` deltas with NodeAgent logs and receiver evidence.
 A cached flow can outlive its grant. Missing maps or failed reads make
 the command fail.
+
+The `tc_svc_life` counters distinguish `flow_created` and `flow_replaced`.
+After traffic stops, check for increases in `flow_expired`, followed by
+`port_released` after the hold. `port_probes_exhausted` counts searches
+that ran out of candidates. `port_reservation_failed` indicates a map
+insertion error, including a full table. `flow_update_busy` counts
+requests dropped during concurrent changes. Check NodeAgent logs for
+`Service flow collection failed` if capacity does not recover.
 
 Look for `misokube_svc_host` on `lo` and `misokube_svc_edge` on each
 underlay interface at TC ingress priority 19787, handle `0x4d4b`. A
@@ -150,10 +198,16 @@ bash hack/e2e/test-ebpf.sh
 bash hack/e2e/test-service-proxy.sh
 ```
 
+The kernel tests exercise SYN reuse, half-closes, resets, idle expiry,
+loss of either mapping, and recovery from two pressure cases. One fills
+all 20,000 translated ports for a backend. The other fills the entire
+node reservation map.
+
 The Service socket test uses synthetic Kubernetes objects and real veths,
 TC programs and pinned maps. It checks TCP and UDP, hairpin routing,
 tenant denial, protocol withdrawal, delayed replies, VIP reuse, ClientIP
 affinity, local-only routing, the host API and HTTPS NodePort reuse.
+It keeps a UDP socket open across endpoint and allocation changes.
 It also checks that the test namespace has no nftables tables.
 
 `make kind-ebpf-service-test` checks each node for absent kube-proxy
@@ -162,9 +216,11 @@ lease, TLS to the API VIP and TCP and UDP DNS. For each transport it
 sends 32 fresh flows to each of three Services with cluster-wide,
 local-only and ClientIP routing. Backend logs must account for every
 token exactly once, with no delivery to the wrong worker or tenant.
-`make kind-ebpf-restart-test` also rolls the DaemonSet and repeats
-distribution and isolation checks with the same Pod UIDs and ClientIP
-selections. Full CI runs this variant, grant revocation and VIP reuse.
+One connected UDP client follows a selector change across workers.
+`make kind-ebpf-restart-test` also keeps a cross-worker TCP connection
+open while rolling the DaemonSet and repeats distribution and isolation
+checks with the same Pod UIDs and ClientIP selections. Full CI runs
+this variant, grant revocation and VIP reuse.
 
 For Helm and two real vClusters, use a clean checkout with Helm and
 Docker Buildx in addition to the tools above. The release test creates

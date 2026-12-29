@@ -321,6 +321,9 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if cfg.kubeProxyMode == "none" {
+		go collectServiceFlows(runCtx, logger)
+	}
 
 	// The watchers registered their handlers before the shared informer factory starts.
 	coreFactory.Start(runCtx.Done())
@@ -522,4 +525,21 @@ func ipv4LastAddr(prefix netip.Prefix) netip.Addr {
 	var out [4]byte
 	binary.BigEndian.PutUint32(out[:], uint32(last))
 	return netip.AddrFrom4(out)
+}
+
+// The datapath enforces timeouts even while the agent is down. Periodic
+// collection recovers idle capacity independently of policy changes.
+func collectServiceFlows(ctx context.Context, logger klog.Logger) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := loader.CollectNativeServices(); err != nil {
+				logger.Error(err, "Service flow collection failed")
+			}
+		}
+	}
 }

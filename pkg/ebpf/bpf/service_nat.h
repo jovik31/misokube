@@ -27,7 +27,7 @@ struct svc_flow {
     struct svc_tuple wire;
     __u64 seen;
     __u32 generation, client_if, path;
-    __u32 pad;
+    __u32 state;
 };
 
 struct svc_return {
@@ -103,16 +103,7 @@ static __always_inline int svc_same(const struct svc_tuple *a, const struct svc_
            a->sport == b->sport && a->dport == b->dport && a->proto == b->proto;
 }
 
-static __always_inline __u64 svc_ttl(__u8 proto)
-{
-    return proto == IPPROTO_TCP ? 7200000000000ULL : 120000000000ULL;
-}
-
-static __always_inline int svc_expired(const struct svc_flow *f)
-{
-    __u64 now = bpf_ktime_get_boot_ns();
-    return now > f->seen && now - f->seen > svc_ttl(f->wire.proto);
-}
+#include "service_flow.h"
 
 static __always_inline int svc_member(void *rows, const struct svc_tuple *p, __u32 index, __u32 group)
 {
@@ -152,14 +143,20 @@ static __always_inline int svc_reply(struct __sk_buff *skb, void *rows, const st
                                       __u32 hook, __be32 node)
 {
     const struct svc_tuple *original = bpf_map_lookup_elem(&tc_svc_rev, pkt);
-    if (!original)
+    if (!original) {
+        // A missing reverse LRU entry must not turn a delayed reply into
+        // ordinary direct traffic during the port's quiet period.
+        if (bpf_map_lookup_elem(&tc_svc_ports, pkt))
+            return svc_count(DENY_REPLY);
         return -1;
+    }
     struct svc_tuple req = *original;
     struct svc_flow *flow = bpf_map_lookup_elem(&tc_svc_fwd, &req);
     struct svc_tuple wire = svc_reverse(pkt);
     if (!flow || !svc_same(&flow->wire, &wire) || svc_expired(flow) || !svc_live())
         return svc_count(DENY_REPLY);
-    const struct service_selector *grant = svc_grant(rows, &req, &wire, flow->path);
+    __u32 path = flow->path;
+    const struct service_selector *grant = svc_grant(rows, &req, &wire, path);
     if (!grant || grant->group != flow->generation)
         return svc_count(DENY_REPLY);
 
@@ -174,7 +171,7 @@ static __always_inline int svc_reply(struct __sk_buff *skb, void *rows, const st
         return svc_count(DENY_INTERFACE);
     }
 
-    __u32 path = flow->path, index = flow->client_if;
+    __u32 index = flow->client_if;
     if (path == POD) {
         const struct service_selector *front = svc_row(rows, 0, req.dst, 0, 0, req.dport, req.proto);
         struct veth_tenant *client = bpf_map_lookup_elem(&tc_podIDs, &req.src);
@@ -184,7 +181,8 @@ static __always_inline int svc_reply(struct __sk_buff *skb, void *rows, const st
     } else if (hook == TO_POD) {
         return svc_count(DENY_REPLY);
     }
-    flow->seen = bpf_ktime_get_boot_ns();
+    if (svc_touch(flow, svc_tcp_header(skb), 1))
+        return svc_count(DENY_REPLY);
     struct svc_tuple out = svc_reverse(&req);
     if (rewrite_service(skb, pkt, &out))
         return svc_count(DENY_PACKET);
@@ -208,50 +206,69 @@ static __always_inline int svc_reply(struct __sk_buff *skb, void *rows, const st
 }
 
 #ifdef MISOKUBE_POD_SELECTOR
-// After eviction or expiry an established TCP segment must never acquire
-// a fresh translation to a potentially different backend.
-static __always_inline int svc_initial_syn(struct __sk_buff *skb)
+// Claim both keys before sending the first packet. A reservation is never
+// stolen, even if an LRU entry goes missing during a competing allocation.
+static __noinline int svc_claim(struct svc_tuple *p, struct svc_flow *flow,
+                                 struct svc_reservation *pending)
 {
-    void *data = (void *)(long)skb->data;
-    void *end = (void *)(long)skb->data_end;
-    struct iphdr *ip = data + sizeof(struct ethhdr);
-    if ((void *)(ip + 1) > end)
-        return 0;
-    const __u8 *tcp = (const __u8 *)ip + ip->ihl * 4;
-    // SYN set, FIN/RST/ACK clear.
-    return (void *)(tcp + 14) <= end && (tcp[13] & 0x17) == 0x02;
-}
-
-// Claim a distinct return tuple before publishing the forward mapping.
-// The direct route retains its original source port even if it is opened
-// second. A reverse lookup always verifies both halves before translating.
-static __noinline int svc_claim(struct svc_tuple *p, struct svc_flow *flow)
-{
-    __u32 seed = bpf_get_prandom_u32();
-    for (__u32 i = 0; i < 16; ++i) {
-        flow->wire.sport = 10000 + (seed+i) % 20000;
+    __u32 seed = bpf_get_prandom_u32() % 20000;
+    pending->release = bpf_ktime_get_boot_ns() + SVC_QUIET;
+    // A coprime stride samples the whole range instead of a contiguous
+    // block when many clients connect to the same backend.
+    for (__u32 i = 0; i < 64; ++i) {
+        flow->wire.sport = 10000 + (seed + i * 7919) % 20000;
         if (flow->wire.sport == p->sport)
             continue;
         struct svc_tuple rev = svc_reverse(&flow->wire);
         const struct svc_return *used = bpf_map_lookup_elem(&tc_svc_return, &rev);
         if (used && used->expires > bpf_ktime_get_boot_ns())
             continue;
-        const struct svc_tuple *old = bpf_map_lookup_elem(&tc_svc_rev, &rev);
-        if (old) {
-            struct svc_tuple other = *old;
-            const struct svc_flow *prior = bpf_map_lookup_elem(&tc_svc_fwd, &other);
-            if (prior && svc_same(&prior->wire, &flow->wire) && !svc_expired(prior))
-                continue;
-            bpf_map_delete_elem(&tc_svc_rev, &rev);
-        }
-        if (bpf_map_update_elem(&tc_svc_rev, &rev, p, BPF_NOEXIST))
+        if (bpf_map_lookup_elem(&tc_svc_rev, &rev))
             continue;
-        if (!bpf_map_update_elem(&tc_svc_fwd, p, flow, BPF_NOEXIST))
-            return 0;
-        bpf_map_delete_elem(&tc_svc_rev, &rev);
-        break;
+        long err = bpf_map_update_elem(&tc_svc_ports, &rev, pending, BPF_NOEXIST);
+        if (err == -17) // EEXIST
+            continue;
+        if (err) {
+            svc_event(RESERVATION_FULL);
+            return -1;
+        }
+        if (bpf_map_update_elem(&tc_svc_rev, &rev, p, BPF_NOEXIST)) {
+            bpf_map_delete_elem(&tc_svc_ports, &rev);
+            continue;
+        }
+        // The original tuple's stripe is held. Publish only after both
+        // claims succeed so pressure cannot tear down the previous flow.
+        if (bpf_map_update_elem(&tc_svc_fwd, p, flow, BPF_ANY)) {
+            bpf_map_delete_elem(&tc_svc_rev, &rev);
+            bpf_map_delete_elem(&tc_svc_ports, &rev);
+            return -1;
+        }
+        struct svc_reservation *hold = bpf_map_lookup_elem(&tc_svc_ports, &rev);
+        if (hold)
+            hold->release = 0;
+        return 0;
     }
+    svc_event(PORT_EXHAUSTED);
     return -1;
+}
+
+static __always_inline int svc_current(void *rows, const struct svc_tuple *p,
+        const struct svc_flow *flow, __u32 path, __u32 index, struct svc_tcp tcp)
+{
+    if (!flow || flow->path != path || flow->client_if != index ||
+        svc_expired(flow) || (flow->state & SVC_RESET))
+        return 0;
+    struct svc_tuple rev = svc_reverse(&flow->wire);
+    if (svc_initial_syn(tcp)) {
+        const struct svc_reservation *r = bpf_map_lookup_elem(&tc_svc_ports, &rev);
+        if (!r || !(flow->state & SVC_SYN) || r->isn != tcp.seq || (flow->state & SVC_BOTH_FIN))
+            return 0;
+    }
+    const struct svc_tuple *owner = bpf_map_lookup_elem(&tc_svc_rev, &rev);
+    if (!owner || !svc_same(owner, p))
+        return 0;
+    const struct service_selector *grant = svc_grant(rows, p, &flow->wire, path);
+    return grant && grant->group == flow->generation;
 }
 
 static __always_inline int svc_request(struct __sk_buff *skb, void *rows, struct svc_tuple *p,
@@ -270,12 +287,11 @@ static __always_inline int svc_request(struct __sk_buff *skb, void *rows, struct
     if (!count)
         return svc_count(DENY_BACKEND);
     struct svc_flow *flow = bpf_map_lookup_elem(&tc_svc_fwd, p);
-    if (flow && svc_expired(flow)) {
-        bpf_map_delete_elem(&tc_svc_fwd, p);
-        flow = 0;
-    }
-    if (!flow) {
-        if (p->proto == IPPROTO_TCP && !svc_initial_syn(skb))
+    struct svc_tcp tcp = svc_tcp_header(skb);
+    if (!svc_current(rows, p, flow, path, index, tcp)) {
+        // Only a new transport request may rebind. Never retarget data,
+        // a FIN, or an ACK from an old TCP connection.
+        if (p->proto == IPPROTO_TCP && !svc_initial_syn(tcp))
             return svc_count(DENY_STATE);
         __u32 slot = 1 + bpf_get_hash_recalc(skb) % count;
         __u32 timeout = front->count >> SERVICE_SLOT_BITS;
@@ -305,17 +321,41 @@ static __always_inline int svc_request(struct __sk_buff *skb, void *rows, struct
         if (backend ? backend->veth_ifindex != grant->count : grant->count != 0)
             return svc_count(DENY_INTERFACE);
         next.generation = grant->group;
-        svc_claim(p, &next);
+        if (p->proto == IPPROTO_TCP)
+            next.state = SVC_SYN;
+        __u32 *lock = svc_try_lock(p);
+        if (!lock) {
+            svc_event(STATE_BUSY);
+            return svc_count(DENY_STATE);
+        }
+        // Recheck after serialization. A racing SYN retransmission or UDP
+        // datagram can already have installed a usable mapping.
         flow = bpf_map_lookup_elem(&tc_svc_fwd, p);
-        if (!flow)
+        if (!svc_current(rows, p, flow, path, index, tcp)) {
+            int replacing = flow != 0;
+            struct svc_reservation pending = {.isn = tcp.seq, .ack = tcp.seq + 1};
+            if (flow && (flow->state & SVC_SYN)) {
+                struct svc_tuple rev = svc_reverse(&flow->wire);
+                const struct svc_reservation *r = bpf_map_lookup_elem(&tc_svc_ports, &rev);
+                if (r && !svc_expired(flow)) {
+                    // A replay of the preceding SYN cannot replace its successor.
+                    if (r->has_prior && r->prior_isn == tcp.seq && r->isn != tcp.seq) {
+                        svc_unlock(lock);
+                        return svc_count(DENY_STATE);
+                    }
+                    pending.prior_isn = r->isn;
+                    pending.has_prior = 1;
+                }
+            }
+            if (!svc_claim(p, &next, &pending))
+                svc_event(replacing ? REPLACED_FLOW : NEW_FLOW);
+        }
+        svc_unlock(lock);
+        flow = bpf_map_lookup_elem(&tc_svc_fwd, p);
+        if (!flow || !svc_current(rows, p, flow, path, index, tcp))
             return svc_count(DENY_STATE);
     }
-    if (flow->path != path || flow->client_if != index)
-        return svc_count(DENY_STATE);
-    struct svc_tuple wire = flow->wire, rev = svc_reverse(&wire);
-    const struct svc_tuple *owner = bpf_map_lookup_elem(&tc_svc_rev, &rev);
-    if (!owner || !svc_same(owner, p))
-        return svc_count(DENY_STATE);
+    struct svc_tuple wire = flow->wire;
     const struct service_selector *grant = svc_grant(rows, p, &wire, path);
     if (!grant || grant->group != flow->generation)
         return svc_count(DENY_BACKEND);
@@ -323,7 +363,8 @@ static __always_inline int svc_request(struct __sk_buff *skb, void *rows, struct
     __u32 out_if = grant->count;
     if (backend ? backend->veth_ifindex != out_if : out_if != 0)
         return svc_count(DENY_INTERFACE);
-    flow->seen = bpf_ktime_get_boot_ns();
+    if (svc_touch(flow, tcp, 0))
+        return svc_count(DENY_STATE);
     if (rewrite_service(skb, p, &wire))
         return svc_count(DENY_PACKET);
     svc_count(ALLOW_REQUEST);

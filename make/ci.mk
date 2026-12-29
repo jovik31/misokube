@@ -63,7 +63,7 @@ lint-scripts:
 lint-bpf:
 	clang -target bpfel -O2 -Wall -Werror -I pkg/ebpf/bpf -fsyntax-only pkg/ebpf/bpf/*.c
 	clang -target bpfel -O2 -Wall -Werror -I pkg/ebpf/bpf -DMISOKUBE_SERVICE_REPLIES -fsyntax-only pkg/ebpf/bpf/*.c
-	clang -target bpfel -O2 -Wall -Werror -I pkg/ebpf/bpf -DMISOKUBE_SERVICE_REPLIES -DMISOKUBE_NATIVE -fsyntax-only pkg/ebpf/bpf/*.c
+	clang -target bpfel -O2 -Wall -Werror -I pkg/ebpf/bpf -DMISOKUBE_SERVICE_REPLIES -mcpu=v3 -DMISOKUBE_NATIVE -fsyntax-only pkg/ebpf/bpf/*.c
 lint-dockerfiles:
 	docker buildx build --check --build-arg BUILDKIT_DOCKERFILE_CHECK=error=true --build-arg BINARY=daemon .
 	docker buildx build --check --build-arg BUILDKIT_DOCKERFILE_CHECK=error=true -f tenant-api/tenant-api/deploy/Dockerfile tenant-api/tenant-api

@@ -38,7 +38,16 @@ type hostNativeSvcFlow struct {
 	Generation uint32
 	ClientIf   uint32
 	Path       uint32
-	Pad        uint32
+	State      uint32
+}
+
+type hostNativeSvcReservation struct {
+	_        structs.HostLayout
+	Release  uint64
+	Isn      uint32
+	PriorIsn uint32
+	Ack      uint32
+	HasPrior uint32
 }
 
 type hostNativeSvcReturn struct {
@@ -108,6 +117,7 @@ type hostNativeSpecs struct {
 type hostNativeProgramSpecs struct {
 	TcEdgeIngress *ebpf.ProgramSpec `ebpf:"tc_edge_ingress"`
 	TcHostIngress *ebpf.ProgramSpec `ebpf:"tc_host_ingress"`
+	TcSvcGc       *ebpf.ProgramSpec `ebpf:"tc_svc_gc"`
 }
 
 // hostNativeMapSpecs contains maps before they are loaded into the kernel.
@@ -116,8 +126,11 @@ type hostNativeProgramSpecs struct {
 type hostNativeMapSpecs struct {
 	TcPodIDs      *ebpf.MapSpec `ebpf:"tc_podIDs"`
 	TcSvcAffinity *ebpf.MapSpec `ebpf:"tc_svc_affinity"`
+	TcSvcBusy     *ebpf.MapSpec `ebpf:"tc_svc_busy"`
 	TcSvcFwd      *ebpf.MapSpec `ebpf:"tc_svc_fwd"`
 	TcSvcLease    *ebpf.MapSpec `ebpf:"tc_svc_lease"`
+	TcSvcLife     *ebpf.MapSpec `ebpf:"tc_svc_life"`
+	TcSvcPorts    *ebpf.MapSpec `ebpf:"tc_svc_ports"`
 	TcSvcReturn   *ebpf.MapSpec `ebpf:"tc_svc_return"`
 	TcSvcRev      *ebpf.MapSpec `ebpf:"tc_svc_rev"`
 	TcSvcSelect   *ebpf.MapSpec `ebpf:"tc_svc_select"`
@@ -152,8 +165,11 @@ func (o *hostNativeObjects) Close() error {
 type hostNativeMaps struct {
 	TcPodIDs      *ebpf.Map `ebpf:"tc_podIDs"`
 	TcSvcAffinity *ebpf.Map `ebpf:"tc_svc_affinity"`
+	TcSvcBusy     *ebpf.Map `ebpf:"tc_svc_busy"`
 	TcSvcFwd      *ebpf.Map `ebpf:"tc_svc_fwd"`
 	TcSvcLease    *ebpf.Map `ebpf:"tc_svc_lease"`
+	TcSvcLife     *ebpf.Map `ebpf:"tc_svc_life"`
+	TcSvcPorts    *ebpf.Map `ebpf:"tc_svc_ports"`
 	TcSvcReturn   *ebpf.Map `ebpf:"tc_svc_return"`
 	TcSvcRev      *ebpf.Map `ebpf:"tc_svc_rev"`
 	TcSvcSelect   *ebpf.Map `ebpf:"tc_svc_select"`
@@ -164,8 +180,11 @@ func (m *hostNativeMaps) Close() error {
 	return _HostNativeClose(
 		m.TcPodIDs,
 		m.TcSvcAffinity,
+		m.TcSvcBusy,
 		m.TcSvcFwd,
 		m.TcSvcLease,
+		m.TcSvcLife,
+		m.TcSvcPorts,
 		m.TcSvcReturn,
 		m.TcSvcRev,
 		m.TcSvcSelect,
@@ -185,12 +204,14 @@ type hostNativeVariables struct {
 type hostNativePrograms struct {
 	TcEdgeIngress *ebpf.Program `ebpf:"tc_edge_ingress"`
 	TcHostIngress *ebpf.Program `ebpf:"tc_host_ingress"`
+	TcSvcGc       *ebpf.Program `ebpf:"tc_svc_gc"`
 }
 
 func (p *hostNativePrograms) Close() error {
 	return _HostNativeClose(
 		p.TcEdgeIngress,
 		p.TcHostIngress,
+		p.TcSvcGc,
 	)
 }
 

@@ -53,7 +53,16 @@ type tcNativeSvcFlow struct {
 	Generation uint32
 	ClientIf   uint32
 	Path       uint32
-	Pad        uint32
+	State      uint32
+}
+
+type tcNativeSvcReservation struct {
+	_        structs.HostLayout
+	Release  uint64
+	Isn      uint32
+	PriorIsn uint32
+	Ack      uint32
+	HasPrior uint32
 }
 
 type tcNativeSvcReturn struct {
@@ -135,8 +144,11 @@ type tcNativeMapSpecs struct {
 	TcPodIDs       *ebpf.MapSpec `ebpf:"tc_podIDs"`
 	TcStats        *ebpf.MapSpec `ebpf:"tc_stats"`
 	TcSvcAffinity  *ebpf.MapSpec `ebpf:"tc_svc_affinity"`
+	TcSvcBusy      *ebpf.MapSpec `ebpf:"tc_svc_busy"`
 	TcSvcFwd       *ebpf.MapSpec `ebpf:"tc_svc_fwd"`
 	TcSvcLease     *ebpf.MapSpec `ebpf:"tc_svc_lease"`
+	TcSvcLife      *ebpf.MapSpec `ebpf:"tc_svc_life"`
+	TcSvcPorts     *ebpf.MapSpec `ebpf:"tc_svc_ports"`
 	TcSvcReturn    *ebpf.MapSpec `ebpf:"tc_svc_return"`
 	TcSvcRev       *ebpf.MapSpec `ebpf:"tc_svc_rev"`
 	TcSvcSelect    *ebpf.MapSpec `ebpf:"tc_svc_select"`
@@ -177,8 +189,11 @@ type tcNativeMaps struct {
 	TcPodIDs       *ebpf.Map `ebpf:"tc_podIDs"`
 	TcStats        *ebpf.Map `ebpf:"tc_stats"`
 	TcSvcAffinity  *ebpf.Map `ebpf:"tc_svc_affinity"`
+	TcSvcBusy      *ebpf.Map `ebpf:"tc_svc_busy"`
 	TcSvcFwd       *ebpf.Map `ebpf:"tc_svc_fwd"`
 	TcSvcLease     *ebpf.Map `ebpf:"tc_svc_lease"`
+	TcSvcLife      *ebpf.Map `ebpf:"tc_svc_life"`
+	TcSvcPorts     *ebpf.Map `ebpf:"tc_svc_ports"`
 	TcSvcReturn    *ebpf.Map `ebpf:"tc_svc_return"`
 	TcSvcRev       *ebpf.Map `ebpf:"tc_svc_rev"`
 	TcSvcSelect    *ebpf.Map `ebpf:"tc_svc_select"`
@@ -194,8 +209,11 @@ func (m *tcNativeMaps) Close() error {
 		m.TcPodIDs,
 		m.TcStats,
 		m.TcSvcAffinity,
+		m.TcSvcBusy,
 		m.TcSvcFwd,
 		m.TcSvcLease,
+		m.TcSvcLife,
+		m.TcSvcPorts,
 		m.TcSvcReturn,
 		m.TcSvcRev,
 		m.TcSvcSelect,

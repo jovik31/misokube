@@ -1,6 +1,7 @@
 package loader
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -28,6 +29,7 @@ type serviceHookState struct {
 	nodeIP netip.Addr
 	extra  []int
 	ids    map[int]ebpf.ProgramID
+	gc     *ebpf.Program
 }
 
 var serviceHooks struct {
@@ -48,8 +50,25 @@ func EnsureServiceHooks(cidr netip.Prefix, nodeIP netip.Addr, extraIfIndexes ...
 		return fmt.Errorf("load Service ingress programs: %w", err)
 	}
 	defer collection.Close()
+	if err := reserveExistingReplies(collection.Maps["tc_svc_rev"], collection.Maps["tc_svc_ports"]); err != nil {
+		return fmt.Errorf("reserve pinned Service reply tuples: %w", err)
+	}
 	state := &serviceHookState{cidr: cidr, nodeIP: nodeIP, extra: slices.Clone(extraIfIndexes)}
 	return state.install(collection)
+}
+
+// Older agents pinned the reverse LRU without a separate port map. Adopt
+// those keys while the startup guard fences traffic. Preserve any quiet
+// periods already started by a previous collector.
+func reserveExistingReplies(reverse, ports *ebpf.Map) error {
+	var key, owner statusTuple
+	it := reverse.Iterate()
+	for it.Next(&key, &owner) {
+		if err := ports.Update(key, serviceReservation{}, ebpf.UpdateNoExist); err != nil && !errors.Is(err, ebpf.ErrKeyExist) {
+			return err
+		}
+	}
+	return it.Err()
 }
 
 func (s *serviceHookState) install(collection *ebpf.Collection) error {
@@ -108,7 +127,34 @@ func (s *serviceHookState) install(collection *ebpf.Collection) error {
 	if err := s.check(); err != nil {
 		return err
 	}
+	if old := serviceHooks.active; old != nil && old.gc != nil {
+		old.gc.Close()
+	}
+	s.gc = collection.DetachProgram("tc_svc_gc")
 	serviceHooks.active = s
+	return nil
+}
+
+// CollectNativeServices runs an unattached program over the same maps as
+// the live hooks. Its packet input is unused. It never renews policy.
+func CollectNativeServices() error {
+	serviceHooks.Lock()
+	defer serviceHooks.Unlock()
+	s := serviceHooks.active
+	if s == nil || s.gc == nil {
+		return fmt.Errorf("service flow collector is unavailable")
+	}
+	return runServiceCollector(s.gc)
+}
+
+func runServiceCollector(gc *ebpf.Program) error {
+	result, err := gc.Run(&ebpf.RunOptions{Data: make([]byte, 14)})
+	if err != nil {
+		return fmt.Errorf("collect Service flows: %w", err)
+	}
+	if netlink.TcAct(result) != netlink.TC_ACT_OK {
+		return fmt.Errorf("service map walk failed with result %d", result)
+	}
 	return nil
 }
 

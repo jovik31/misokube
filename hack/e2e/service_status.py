@@ -6,7 +6,10 @@ import re
 
 
 CRICTL = ("crictl", "--runtime-endpoint", "unix:///run/containerd/containerd.sock")
-COUNTERS = ("authorize_service_request", "drop_tenant_mismatch", "drop_unknown_vip")
+COUNTERS = ("authorize_service_request", "drop_tenant_mismatch", "drop_unknown_vip",
+            "flow_created", "flow_replaced", "flow_expired", "flow_update_busy",
+            "port_released", "port_probes_exhausted", "port_reservation_failed")
+TCP_STATES = ("opening", "active", "client-fin", "server-fin", "closing", "reset")
 
 
 def proxy_free(daemonset):
@@ -47,4 +50,11 @@ def parse_status(raw):
         value = status["counters"][name]
         if type(value) is not int or value < 0:
             raise ValueError(f"invalid eBPF Service counter {name}")
+    for flow in status["flows"]:
+        if not isinstance(flow, dict) or flow.get("protocol") not in ("tcp", "udp"):
+            raise ValueError("invalid eBPF Service flow")
+        if flow["protocol"] == "tcp" and flow.get("tcpState") not in TCP_STATES:
+            raise ValueError("invalid eBPF Service TCP state")
+        if flow["protocol"] == "udp" and "tcpState" in flow:
+            raise ValueError("unexpected TCP state on a UDP flow")
     return status

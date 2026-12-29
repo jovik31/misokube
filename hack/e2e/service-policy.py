@@ -2,7 +2,9 @@
 """Exercise Service policy in a disposable kind cluster."""
 
 import argparse
+from contextlib import contextmanager
 import json
+import select
 import subprocess
 import time
 import uuid
@@ -163,6 +165,46 @@ for protocol, kind in (("TCP", socket.SOCK_STREAM), ("UDP", socket.SOCK_DGRAM)):
                 reply = sock.recv(256)
             if reply != token or sock.getpeername() != address:
                 raise RuntimeError(f"unexpected {protocol} response to {token!r}: {reply!r}")
+'''
+
+# Keep the connected socket alive while the test changes the Service selector.
+UDP_HANDOFF = '''
+import socket
+import sys
+
+vip, prefix = sys.argv[1:]
+address = (vip, 8080)
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.settimeout(3)
+    sock.connect(address)
+    source = sock.getsockname()
+    for backend in ("local", "remote"):
+        if backend == "remote" and sys.stdin.readline().strip() != "continue":
+            raise RuntimeError("selector change was not confirmed")
+        token = f"{prefix}-{backend}".encode()
+        sock.sendall(token)
+        reply, peer = sock.recvfrom(256)
+        if reply != token or peer != address or sock.getsockname() != source:
+            raise RuntimeError(f"unexpected UDP reply to {token!r} from {peer}: {reply!r}")
+        print(f"{backend} {source[0]}:{source[1]} {peer[0]}:{peer[1]}", flush=True)
+'''
+
+# Complete a TCP handshake before the rollout, then send data using that
+# exact connection. The echo server closes after its first message.
+TCP_RESTART = '''
+import socket
+import sys
+
+vip, token = sys.argv[1:]
+with socket.create_connection((vip, 8080), timeout=5) as conn:
+    print("connected", flush=True)
+    if sys.stdin.readline().strip() != "continue":
+        raise RuntimeError("rollout not confirmed")
+    conn.sendall(token.encode())
+    with conn.makefile("rb") as reader:
+        if reader.read(len(token)) != token.encode():
+            raise RuntimeError("lost TCP stream during agent restart")
+    print("received", flush=True)
 '''
 
 TENANT_LABEL = "misokube.com/tenant"
@@ -543,6 +585,11 @@ def main():
                     "spec": {**spec, "clusterIP": "None"},
                 })
     if args.ebpf:
+        fixtures.append({
+            "apiVersion": "v1", "kind": "Service", "metadata": {"namespace": apps, "name": "udp-handoff"},
+            "spec": {"selector": {"app": "local"}, "ports": [
+                {"name": "udp", "protocol": "UDP", "port": 8080, "targetPort": 18080}]},
+        })
         for policy, options in POOLS.items():
             fixtures.append({
                 "apiVersion": "v1", "kind": "Service",
@@ -553,6 +600,74 @@ def main():
             })
 
     affinity = {}
+
+    @contextmanager
+    def paused_client(program, vip, token):
+        cmd = [*contexts, "-n", same, "exec", "-i", "client", "--", "python", "-u", "-c", program, vip, token]
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True) as client:
+            try:
+                if not select.select([client.stdout], [], [], 10)[0]:
+                    raise RuntimeError(f"client did not start for {token}")
+                yield client, client.stdout.readline().strip()
+            finally:
+                if client.poll() is None:
+                    client.kill()
+
+    def resume(client):
+        result, _ = client.communicate("continue\n", timeout=10)
+        if client.returncode:
+            raise RuntimeError(f"client failed: {result!r}")
+        return result.strip()
+
+    def check_udp_handoff():
+        name = "udp-handoff"
+        svc = get("service", name, "-n", apps)
+        vip = svc["spec"]["clusterIP"]
+        prefix = f"{run_id}-{name}"
+
+        def switch(backend):
+            patch = [{"op": "test", "path": "/metadata/uid", "value": svc["metadata"]["uid"]},
+                     {"op": "replace", "path": "/spec/selector/app", "value": backend}]
+            kube("-n", apps, "patch", "service", name, "--type=json", "-p", json.dumps(patch), timeout=8)
+
+        def logs(backend):
+            return kube("-n", apps, "logs", backend, timeout=5).splitlines()
+
+        def wait_for_backend(backend, worker):
+            # A ready EndpointSlice can precede TC publication. Confirm with
+            # independent control traffic before the one-shot socket probe.
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                slices = get("endpointslice", "-n", apps, "-l", f"kubernetes.io/service-name={name}",
+                             "--request-timeout=4s")["items"]
+                ready = [(ep["targetRef"]["name"], ep["nodeName"]) for item in slices
+                         for ep in item["endpoints"] if ep["conditions"].get("ready")]
+                if ready == [(backend, worker)]:
+                    token = f"{run_id}-control-{uuid.uuid4().hex[:8]}"
+                    reply = kube(*client_command(same, "UDP", vip, 8080, token, 1), timeout=5).strip()
+                    if reply == f"{vip}:8080 {token}" and token in logs(backend):
+                        return
+                time.sleep(0.25)
+            raise RuntimeError(f"{name} did not route to {backend} on {worker}")
+
+        wait_for_backend("local", workers[0])
+        with paused_client(UDP_HANDOFF, vip, prefix) as (client, first):
+            if not first.startswith("local ") or f"{prefix}-local" not in logs("local"):
+                raise RuntimeError(f"missing local UDP delivery or reply: {first!r}")
+            switch("remote")
+            try:
+                wait_for_backend("remote", workers[1])
+                result = resume(client)
+                if result != first.replace("local ", "remote ", 1):
+                    raise RuntimeError(f"UDP client tuple or reply changed: {first!r}, {result!r}")
+            finally:
+                switch("local")
+        for backend in BACKENDS:
+            tokens = [line for line in logs(backend) if line.startswith(prefix)]
+            if tokens != [f"{prefix}-{backend}"]:
+                raise RuntimeError(f"unexpected UDP handoff deliveries to {backend}: {tokens}")
+        print(f"{name} preserved UDP client and VIP {first.removeprefix('local ')} across workers", flush=True)
 
     def check_pool(policy):
         service = f"pool-{policy}"
@@ -640,6 +755,7 @@ def main():
             for backend in BACKENDS:
                 check_backend(namespace, owner, outsider, backend)
         if args.ebpf:
+            check_udp_handoff()
             for policy in POOLS:
                 check_pool(policy)
             if args.restart_agents:
@@ -648,8 +764,16 @@ def main():
                             for namespace, _ in namespaces for pod in get("pods", "-n", namespace)["items"]}
 
                 before = fixture_uids()
-                kube("-n", args.platform_namespace, "rollout", "restart", "daemonset/daemon", timeout=10)
-                kube("-n", args.platform_namespace, "rollout", "status", "daemonset/daemon", "--timeout=180s", timeout=190)
+                vip = get("service", "remote", "-n", apps)["spec"]["clusterIP"]
+                token = f"{run_id}-tcp-restart"
+                with paused_client(TCP_RESTART, vip, token) as (client, first):
+                    if first != "connected":
+                        raise RuntimeError(f"TCP connection failed before restart: {first!r}")
+                    kube("-n", args.platform_namespace, "rollout", "restart", "daemonset/daemon", timeout=10)
+                    kube("-n", args.platform_namespace, "rollout", "status", "daemonset/daemon", "--timeout=180s", timeout=190)
+                    if resume(client) != "received" or token not in kube("-n", apps, "logs", "remote").splitlines():
+                        raise RuntimeError("cross-worker TCP stream did not survive NodeAgent restart")
+                    print("Cross-worker TCP connection survived NodeAgent restart", flush=True)
                 if before != fixture_uids():
                     raise RuntimeError("fixture Pods changed during NodeAgent restart")
                 print(f"NodeAgents restarted with {len(before)} unchanged fixture Pod UIDs", flush=True)

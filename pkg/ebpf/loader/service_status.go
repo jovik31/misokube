@@ -32,6 +32,7 @@ type flowStatus struct {
 	Backend    string `json:"backend"`
 	Translated string `json:"translated"`
 	Generation uint32 `json:"generation"`
+	TCPState   string `json:"tcpState,omitempty"`
 }
 
 // WriteServiceStatus reads existing pins without starting the agent, creating
@@ -48,6 +49,7 @@ func WriteServiceStatus(w io.Writer) error {
 	}{
 		{serviceSelectorsName, s.readSelectors},
 		{"tc_svc_stats", s.readCounters},
+		{"tc_svc_life", s.readLifecycle},
 		{"tc_svc_fwd", s.readFlows},
 		{"tc_svc_lease", s.readLease},
 	} {
@@ -88,11 +90,23 @@ func (s *serviceStatus) readCounters(m *ebpf.Map) error {
 	}
 	s.MapID = id
 	// Indices match svc_outcome in service_nat.h.
-	for i, name := range []string{
+	return s.addCounters(m, []string{
 		"authorize_service_request", "drop_tenant_mismatch", "drop_unknown_vip",
 		"drop_ungranted", "drop_lease", "drop_backend", "drop_reply", "drop_interface",
 		"drop_state", "drop_egress", "authorize_service_reply", "drop_packet",
-	} {
+	})
+}
+
+func (s *serviceStatus) readLifecycle(m *ebpf.Map) error {
+	// Indices match svc_event in service_flow.h.
+	return s.addCounters(m, []string{
+		"flow_created", "flow_replaced", "port_probes_exhausted", "port_reservation_failed",
+		"flow_expired", "port_released", "flow_update_busy",
+	})
+}
+
+func (s *serviceStatus) addCounters(m *ebpf.Map, names []string) error {
+	for i, name := range names {
 		var values []uint64
 		if err := m.Lookup(uint32(i), &values); err != nil {
 			return err
@@ -145,7 +159,36 @@ type statusFlow struct {
 	Generation uint32
 	ClientIf   uint32
 	Path       uint32
-	Pad        uint32
+	State      uint32
+}
+
+// Keep in sync with service_flow.h. A reply is evidence of bidirectional
+// traffic, not proof that the endpoints completed a TCP handshake.
+func (f statusFlow) tcpState() string {
+	if f.Wire.Proto != unix.IPPROTO_TCP {
+		return ""
+	}
+	const (
+		syn = 1 << iota
+		reply
+		finRequest
+		finReply
+		reset
+	)
+	switch {
+	case f.State&reset != 0:
+		return "reset"
+	case f.State&(finRequest|finReply) == finRequest|finReply:
+		return "closing"
+	case f.State&finRequest != 0:
+		return "client-fin"
+	case f.State&finReply != 0:
+		return "server-fin"
+	case f.State&(syn|reply) == syn:
+		return "opening"
+	default:
+		return "active"
+	}
 }
 
 func (s *serviceStatus) readFlows(m *ebpf.Map) error {
@@ -163,6 +206,7 @@ func (s *serviceStatus) readFlows(m *ebpf.Map) error {
 			Backend:    statusAddress(f.Wire.Dst, f.Wire.Dport),
 			Translated: statusAddress(f.Wire.Src, f.Wire.Sport),
 			Generation: f.Generation,
+			TCPState:   f.tcpState(),
 		})
 	}
 	slices.SortFunc(s.Flows, func(a, b flowStatus) int {

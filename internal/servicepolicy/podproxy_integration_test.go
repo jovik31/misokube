@@ -158,14 +158,7 @@ func TestIntegrationPodProxy(t *testing.T) {
 	f.service.Spec.Ports, f.slice.Ports = ports[1:], endpointPorts[1:]
 	refresh()
 	// A delayed reply still has a reverse mapping, but no longer has a grant.
-	if _, err := udp.WriteTo([]byte("late"), bluePeer); err != nil {
-		t.Fatal(err)
-	}
-	blue.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
-	var late [8]byte
-	if n, err := blue.Read(late[:]); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("withdrawn UDP reply delivered %q, %v", late[:n], err)
-	}
+	expectLateUDPReplyDenied(t, blue, udp, bluePeer)
 	checkProxyUDP(t, blue, udp, false)
 	checkProxyTCP(t, clients[0], vip, tcp)
 	f.service.Spec.Ports, f.slice.Ports = ports, endpointPorts
@@ -192,11 +185,15 @@ func TestIntegrationPodProxy(t *testing.T) {
 	input.slices = []*discoveryv1.EndpointSlice{f.slice}
 	refresh()
 	checkProxyUDP(t, blue, udp, true)
-	// Even an identical new Service cannot inherit the old connection.
-	f.service.UID = "recreated"
-	f.slice.OwnerReferences[0].UID = f.service.UID
-	refresh()
-	checkProxyUDP(t, blue, udp, false)
+	// Recreating the Service with the same VIP and backend must give a
+	// newly authorized datagram a different return tuple on the same socket.
+	checkProxyUDPReplacement(t, blue, udp, udp, func() {
+		f.service.UID = "recreated"
+		f.slice.OwnerReferences[0].UID = f.service.UID
+		refresh()
+	})
+	checkProxyUDP(t, red, udp, false)
+	t.Log("same UDP socket recovered across Service recreation without accepting the old generation's reply")
 	fresh, err := proxyDial(clients[0], "udp4", vip)
 	if err != nil {
 		t.Fatal(err)
@@ -249,6 +246,15 @@ func checkProxyTCP(t *testing.T, clientNS ns.NetNS, address string, listener net
 
 func checkProxyUDP(t *testing.T, c net.Conn, udp net.PacketConn, allow bool) net.Addr {
 	t.Helper()
+	peer := proxyUDPRequest(t, c, udp, allow)
+	if allow {
+		proxyUDPReply(t, c, udp, peer)
+	}
+	return peer
+}
+
+func proxyUDPRequest(t *testing.T, c net.Conn, udp net.PacketConn, allow bool) net.Addr {
+	t.Helper()
 	if _, err := io.WriteString(c, "udp"); err != nil {
 		t.Fatal(err)
 	}
@@ -262,17 +268,48 @@ func checkProxyUDP(t *testing.T, c net.Conn, udp net.PacketConn, allow bool) net
 		return nil
 	}
 	if err != nil || string(data[:n]) != "udp" {
-		t.Fatalf("UDP request: %q, %v", data[:n], err)
+		t.Fatalf("UDP request to %s from %s: %q, %v", udp.LocalAddr(), c.LocalAddr(), data[:n], err)
 	}
+	return peer
+}
+
+func proxyUDPReply(t *testing.T, c net.Conn, udp net.PacketConn, peer net.Addr) {
+	t.Helper()
 	if _, err := udp.WriteTo([]byte("reply"), peer); err != nil {
 		t.Fatal(err)
 	}
 	c.SetReadDeadline(time.Now().Add(time.Second))
-	n, err = c.Read(data[:])
+	var data [8]byte
+	n, err := c.Read(data[:])
 	if err != nil || string(data[:n]) != "reply" {
 		t.Fatalf("UDP reply: %q, %v", data[:n], err)
 	}
-	return peer
+}
+
+func expectLateUDPReplyDenied(t *testing.T, c net.Conn, udp net.PacketConn, peer net.Addr) {
+	t.Helper()
+	if _, err := udp.WriteTo([]byte("late"), peer); err != nil {
+		t.Fatal(err)
+	}
+	c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	var data [8]byte
+	if n, err := c.Read(data[:]); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("stale UDP reply from %s to %s delivered %q, %v", udp.LocalAddr(), peer, data[:n], err)
+	}
+}
+
+func checkProxyUDPReplacement(t *testing.T, c net.Conn, old, next net.PacketConn, replace func()) {
+	t.Helper()
+	// Hold one reply until a new request on the same connected client
+	// socket has reached the replacement. Both servers are still live.
+	held := proxyUDPRequest(t, c, old, true)
+	replace()
+	current := proxyUDPRequest(t, c, next, true)
+	if old.LocalAddr().String() == next.LocalAddr().String() && held.String() == current.String() {
+		t.Fatalf("replacement reused the old UDP return tuple %s → %s", old.LocalAddr(), held)
+	}
+	expectLateUDPReplyDenied(t, c, old, held)
+	proxyUDPReply(t, c, next, current)
 }
 
 func checkProxyAffinityAndLocality(t *testing.T, client, foreign ns.NetNS, input *policyInputs, refresh func(), local net.Listener, localUDP net.PacketConn) {
@@ -372,8 +409,19 @@ func checkProxyAffinityAndLocality(t *testing.T, client, foreign ns.NetNS, input
 	probe(local, localUDP)
 	svc.Spec.InternalTrafficPolicy = nil
 	svc.Spec.SessionAffinity = corev1.ServiceAffinityNone
-	refresh()
 	t.Log("verified Local policy rejects a reachable nonlocal backend and accepts a local binding")
+
+	// Redirect an existing client from the remote backend to the local one
+	// by changing only the ready EndpointSlice. Keep the old Pod reachable.
+	input.pods, input.slices = append(pods, pod), []*discoveryv1.EndpointSlice{slice}
+	refresh()
+	checkProxyUDPReplacement(t, unbound, remoteUDP, localUDP, func() {
+		input.slices = slices
+		refresh()
+	})
+	t.Log("same UDP socket reached the replacement backend and rejected the retired backend's delayed reply")
+	input.pods = pods
+	refresh()
 }
 
 func proxyTCPExchange(t *testing.T, client, server net.Conn) {

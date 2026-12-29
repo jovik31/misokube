@@ -66,6 +66,12 @@ type ServiceSnapshot struct {
 	Nodes        []netip.Addr
 }
 
+// Layout of svc_reservation in service_flow.h.
+type serviceReservation struct {
+	Release                      uint64
+	ISN, PriorISN, ACK, HasPrior uint32
+}
+
 func servicePin(name string, typ ebpf.MapType, key, value, capacity uint32) *tcMapPin {
 	return &tcMapPin{path: tcPinRoot + "/" + name, spec: &ebpf.MapSpec{Name: name, Type: typ, KeySize: key, ValueSize: value, MaxEntries: capacity}}
 }
@@ -79,6 +85,9 @@ var (
 		servicePin("tc_svc_rev", ebpf.LRUHash, 16, 16, 65536),
 		servicePin("tc_svc_return", ebpf.LRUHash, 16, 16, 65536),
 		servicePin("tc_svc_stats", ebpf.PerCPUArray, 4, 8, 12),
+		servicePin("tc_svc_ports", ebpf.Hash, 16, 24, 131072),
+		servicePin("tc_svc_busy", ebpf.Array, 4, 4, 16384),
+		servicePin("tc_svc_life", ebpf.PerCPUArray, 4, 8, 7),
 	}
 )
 

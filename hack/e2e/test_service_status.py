@@ -20,12 +20,26 @@ def status_fixture(**changes):
         "mode": "ebpf", "mapID": 23, "leaseSeconds": 45, "leaseActive": True,
         "generations": {"10.96.0.4": 9}, "sources": ["10.244.0.8"],
         "hostFrontends": ["tcp/10.96.0.1:443", "udp/10.96.0.10:53", "tcp/10.96.0.10:53"],
-        "counters": {"authorize_service_request": 5, "drop_tenant_mismatch": 6, "drop_unknown_vip": 0},
+        "counters": {"authorize_service_request": 5, "drop_tenant_mismatch": 6, "drop_unknown_vip": 0,
+                     "flow_created": 3, "flow_replaced": 1, "flow_expired": 1, "flow_update_busy": 0,
+                     "port_released": 1, "port_probes_exhausted": 0, "port_reservation_failed": 0},
         "flows": [], **changes,
     }
 
 
 class ServiceStatusTest(unittest.TestCase):
+    def test_flow_lifetime_evidence(self):
+        snapshot = status_fixture(flows=[{"protocol": "tcp", "tcpState": "server-fin"}, {"protocol": "udp"}])
+        self.assertEqual(parse_status(json.dumps(snapshot)), snapshot)
+        for flow in ({"protocol": "tcp"}, {"protocol": "tcp", "tcpState": "unknown"},
+                     {"protocol": "udp", "tcpState": "active"}, {}):
+            with self.subTest(flow=flow), self.assertRaises(ValueError):
+                parse_status(json.dumps(status_fixture(flows=[flow])))
+        for name in ("flow_created", "flow_replaced", "flow_expired", "flow_update_busy",
+                     "port_released", "port_probes_exhausted", "port_reservation_failed"):
+            with self.subTest(counter=name), self.assertRaises(ValueError):
+                parse_status(json.dumps(status_fixture(counters={**snapshot["counters"], name: False})))
+
     def test_select_mode_from_deployed_agent(self):
         agent = {"name": "daemon"}
         ds = {"spec": {"template": {"spec": {"containers": [agent]}}}}
