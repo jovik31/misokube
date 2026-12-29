@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -17,7 +18,9 @@ proxy = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(proxy)
 EBPF_SPEC = importlib.util.spec_from_file_location("ebpf", Path(__file__).with_name("kind-ebpf.py"))
 ebpf = importlib.util.module_from_spec(EBPF_SPEC)
-EBPF_SPEC.loader.exec_module(ebpf)
+with patch.object(sys, "path", [str(Path(__file__).parent), *sys.path]):
+    from test_service_status import status_fixture
+    EBPF_SPEC.loader.exec_module(ebpf)
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / "config" / "cluster"
 
@@ -204,15 +207,16 @@ class EbpfLabTest(unittest.TestCase):
             "nodes": json.dumps({"items": [{"metadata": {"name": name}} for name in nodes]}),
             "daemonset": "", "pods": "", "kubernetes": self.api, "kube-dns": "10.96.0.10",
         }
-        hooks = [("pod_dnat", "nat", "prerouting", -100), ("prerouting", "filter", "prerouting", -90),
-                 ("host_dnat", "nat", "output", -100), ("host_output", "filter", "output", -95)]
-        table = json.dumps({"nftables": [
-            {"chain": {"name": name, "hook": hook, "type": kind, "prio": priority}}
-            for name, kind, hook, priority in hooks
-        ]})
         for node in nodes:
-            for probe, output in {"tables": "table ip misokube_service", "iptables-save": "",
-                                  "bpftool": '[{"inner_map_id": 41}]', "misokube_service": table,
+            for name in ebpf.SERVICE_MAPS:
+                self.responses[node, name] = json.dumps({"id": 23, "name": name})
+            for dev, name in (("lo", "misokube_svc_host"), ("eth0", "misokube_svc_edge")):
+                self.responses[node, dev] = json.dumps([
+                    {"protocol": "ip", "kind": "bpf", "pref": 19787},
+                    {"protocol": "ip", "kind": "bpf", "pref": 19787,
+                     "options": {"bpf_name": name, "direct-action": True}}])
+            for probe, output in {"tables": "table ip unrelated", "iptables-save": "",
+                                  "tc_svc_select": '[{"inner_map_id": 41}]', "status": json.dumps(status_fixture()),
                                   "curl": "ok", "+tcp": self.api, "+notcp": self.api}.items():
                 self.responses[node, probe] = output
 
@@ -220,11 +224,21 @@ class EbpfLabTest(unittest.TestCase):
         if tool == "kind":
             return self.responses[tool]
         if tool == "kubectl":
+            if "app=daemon" in args:
+                return "pod/" + args[args.index("--field-selector") + 1].split(",")[0].split("=")[1]
+            if "exec" in args:
+                self.assertEqual(args[-2:], ("/daemon", "--service-status"))
+                return self.responses[args[args.index("exec") + 1].removeprefix("pod/"), "status"]
             return self.responses[args[4] if args[3] == "service" else args[3]]
         self.assertEqual((tool, args[0]), ("docker", "exec"))
         probe = args[2]
         if probe == "nft":
             probe = args[-1]
+        if probe == "bpftool":
+            probe = Path(args[-1]).name
+        if probe == "tc":
+            self.assertEqual(args[-1], "ingress")
+            probe = args[-2]
         if probe == "dig":
             probe = args[6]
         return self.responses[args[1], probe]
@@ -240,9 +254,13 @@ class EbpfLabTest(unittest.TestCase):
     def test_require_all_node_probes(self):
         with patch.object(ebpf, "run", side_effect=self.respond), patch("builtins.print"):
             ebpf.check("lab")
-            for probe, bad in {"tables": "table ip kube-proxy", "iptables-save": ":KUBE-SERVICES - [0:0]",
-                               "bpftool": "[{}]", "misokube_service": '{"nftables":[]}', "curl": "failed",
-                               "+tcp": "10.1.1.1", "+notcp": ""}.items():
+            invalid = [("tables", "table ip kube-proxy"), ("tables", "table ip misokube_service"),
+                       ("iptables-save", ":KUBE-SERVICES - [0:0]"), ("tc_svc_select", "[{}]"),
+                       ("lo", "[]"), ("eth0", "[]"), ("curl", "failed"), ("+tcp", "10.1.1.1"), ("+notcp", ""),
+                       *[(name, "{}") for name in ebpf.SERVICE_MAPS],
+                       *[("status", json.dumps(status_fixture(**bad))) for bad in (
+                           {"mapID": 42}, {"leaseActive": False}, {"hostFrontends": ["tcp/10.96.0.1:443"]})]]
+            for probe, bad in invalid:
                 with self.subTest(probe=probe), patch.dict(self.responses, {("lab-worker2", probe): bad}), \
                         self.assertRaises(ValueError):
                     ebpf.check("lab")

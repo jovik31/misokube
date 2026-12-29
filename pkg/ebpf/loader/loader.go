@@ -388,6 +388,9 @@ func loadTcFirewallObjectsWithTenant(obj interface{}, opts *ebpf.CollectionOptio
 	load := loadTcFirewall
 	if serviceReplies {
 		load = loadTcFirewallService
+		if nativeServices.Load() {
+			load = loadTcNative
+		}
 	}
 	spec, err := load()
 	if err != nil {
@@ -421,6 +424,9 @@ func loadPreparedNodeRouterObjects(
 	load := loadNodeRouter
 	if serviceReplies {
 		load = loadNodeRouterService
+		if nativeServices.Load() {
+			load = loadNodeNative
+		}
 	}
 	spec, err := load()
 	if err != nil {
@@ -502,6 +508,14 @@ func newTCFirewall(ifaceName, tenant string, serviceReplies bool) (*TCFirewall, 
 		opts.MapReplacements[serviceAffinityName] = affinity
 	}
 
+	if serviceReplies && nativeServices.Load() {
+		closeMaps, err := addNATMaps(opts)
+		if err != nil {
+			return nil, err
+		}
+		defer closeMaps()
+	}
+
 	if err := loadTcFirewallObjectsWithTenant(
 		&objs,
 		opts,
@@ -566,7 +580,7 @@ func NewNodeRouter(ifaceName string) (*NodeRouter, error) {
 	return newNodeRouter(ifaceName, false)
 }
 
-// NewServiceNodeRouter also passes authorized Service replies to Linux conntrack.
+// NewServiceNodeRouter verifies VXLAN replies using the selected Service datapath.
 func NewServiceNodeRouter(ifaceName string) (*NodeRouter, error) {
 	return newNodeRouter(ifaceName, true)
 }
@@ -621,6 +635,14 @@ func newNodeRouter(ifaceName string, serviceReplies bool) (*NodeRouter, error) {
 			}
 		}()
 		opts.MapReplacements[peerVTEPsName] = peerVTEPs
+	}
+
+	if serviceReplies && nativeServices.Load() {
+		closeMaps, err := addNATMaps(opts)
+		if err != nil {
+			return nil, err
+		}
+		defer closeMaps()
 	}
 
 	if err := loadPreparedNodeRouterObjects(

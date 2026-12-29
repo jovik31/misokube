@@ -2,6 +2,7 @@
 import importlib.util
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -17,8 +18,9 @@ class WorkerJoin(unittest.TestCase):
         path = Path(__file__).with_name("kind-worker-lifecycle.py")
         spec = importlib.util.spec_from_file_location("worker_lifecycle", path)
         self.worker = importlib.util.module_from_spec(spec)
-        with patch("sys.argv", [str(path), "--context", "kind-test", "--tenant", "one=a",
-                                "--tenant", "two=b", "--artifacts", str(Path(tmp.name) / "results")]):
+        with (patch.object(sys, "path", [str(path.parent), *sys.path]),
+              patch("sys.argv", [str(path), "--context", "kind-test", "--tenant", "one=a",
+                                 "--tenant", "two=b", "--artifacts", str(Path(tmp.name) / "results")])):
             spec.loader.exec_module(self.worker)
         self.docker = self.enter_mock(self.worker, "docker")
         self.docker.return_value = "kubeadm join host:6443 --token test.secret"

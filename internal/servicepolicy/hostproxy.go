@@ -7,15 +7,13 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
-	"strconv"
-	"strings"
 
+	"github/misokube/pkg/ebpf/loader"
 	"github/misokube/pkg/tenantmeta"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"sigs.k8s.io/knftables"
 )
 
 // Host clients and external clients have no managed source veth. Keep their
@@ -205,29 +203,21 @@ func platformBackends(svc *corev1.Service, vip netip.Addr, endpoints []*discover
 	return rows
 }
 
-const (
-	// Host DNS replies are recognized at VXLAN ingress via this ct mark.
-	hostProxyMark uint32 = 1 << 15
-	nodePortMark  uint32 = 1 << 31
-	proxyMarkMask        = nodePortMark | hostProxyMark | serviceGenerationMask
-	hostLease            = "fresh_host_proxy"
-	hostGrants           = "host_proxy_grants"
-	hostDNAT             = "host_dnat"
-	nodePortDNAT         = "nodeport_dnat"
-	hostVerify           = "verify_host_proxy"
-)
-
-func renewHostProxy(tx *knftables.Transaction) {
-	tx.Flush(&knftables.Set{Name: hostLease})
-	for _, protocol := range []string{"tcp", "udp"} {
-		tx.Add(&knftables.Element{Set: hostLease, Key: []string{protocol}})
+// Only DNS and registered vCluster listeners target managed Pods. The API
+// and host-network platform listeners must never acquire a Pod binding.
+func bindLocalHostBackends(host hostProxyPolicy, local []LocalPod) {
+	var grants []TenantPolicy
+	for frontend, rows := range host {
+		if frontend.external || frontend.address.Port() == dnsPort {
+			grants = append(grants, TenantPolicy{Backends: rows})
+		}
 	}
+	bindLocalBackends(grants, local)
 }
 
-// Host NAT runs only on a connection's first packet. Check both directions
-// after DNAT on every packet so an old conntrack entry cannot survive policy
-// withdrawal, lease expiry or a new allocation of the same NodePort.
-func (g *Guard) addHostProxy(ctx context.Context, tx *knftables.Transaction, host hostProxyPolicy) error {
+// A host listener or NodePort has its own generation history even when a
+// managed Pod grant exists for the same Service.
+func (g *Guard) addHostProxy(ctx context.Context, out *loader.ServiceSnapshot, host hostProxyPolicy) error {
 	lifetimes := make(map[netip.AddrPort]serviceLifetime)
 	for frontend, rows := range host {
 		for _, b := range rows {
@@ -252,113 +242,32 @@ func (g *Guard) addHostProxy(ctx context.Context, tx *knftables.Transaction, hos
 		return fmt.Errorf("prepare host Service generations: %w", err)
 	}
 
-	tx.Add(&knftables.Set{Name: hostLease, Type: "inet_proto", Timeout: knftables.PtrTo(policyLease)})
-	renewHostProxy(tx)
-	// nft 1.1.x can abort when listing a six-field concatenated set.
-	// Dispatch each five-field tuple to its exact allocation mark check.
-	tx.Add(&knftables.Map{Name: hostGrants, Type: "ipv4_addr . inet_proto . inet_service . ipv4_addr . inet_service : verdict"})
-	tx.Add(&knftables.Chain{Name: hostVerify})
-	tx.Add(&knftables.Rule{Chain: hostVerify, Rule: fmt.Sprintf(
-		"meta l4proto @%s ct original ip daddr . meta l4proto . ct original proto-dst . ct reply ip saddr . ct reply proto-src vmap @%s",
-		hostLease, hostGrants)})
-	tx.Add(&knftables.Rule{Chain: hostVerify, Rule: "counter drop"})
-
-	const hostOutput, hostIngress, hostSNAT = "host_output", "host_ingress", "host_snat"
-	for _, chain := range []struct {
-		name     string
-		kind     knftables.BaseChainType
-		hook     knftables.BaseChainHook
-		priority knftables.BaseChainPriority
-	}{
-		{hostDNAT, knftables.NATType, knftables.OutputHook, "-100"},
-		{nodePortDNAT, knftables.NATType, knftables.PreroutingHook, "-100"},
-		{hostSNAT, knftables.NATType, knftables.PostroutingHook, "99"},
-		{hostOutput, knftables.FilterType, knftables.OutputHook, "-95"},
-		{hostIngress, knftables.FilterType, knftables.PreroutingHook, "-95"},
-	} {
-		tx.Add(&knftables.Chain{Name: chain.name, Type: &chain.kind, Hook: &chain.hook, Priority: &chain.priority})
-	}
-	for _, origin := range []string{fmt.Sprintf("meta iifgroup %d", g.podInterfaceGroup), fmt.Sprintf("iifname %q", g.vxlanInterface)} {
-		tx.Add(&knftables.Rule{Chain: nodePortDNAT, Rule: origin + " return"})
-		tx.Add(&knftables.Rule{Chain: hostIngress, Rule: fmt.Sprintf(
-			"ct direction original ct status dnat ct mark & %#x != 0 %s counter drop", hostProxyMark|nodePortMark, origin)})
-	}
-	for _, chain := range []string{hostOutput, hostIngress} {
-		tx.Add(&knftables.Rule{Chain: chain, Rule: fmt.Sprintf(
-			"ct status dnat ct mark & %#x != 0 jump %s", hostProxyMark|nodePortMark, hostVerify)})
-	}
-	tx.Add(&knftables.Rule{Chain: hostOutput, Rule: fmt.Sprintf("ct direction original ip daddr %s counter drop", g.serviceCIDR)})
-	tx.Add(&knftables.Rule{Chain: hostSNAT, Rule: fmt.Sprintf(
-		"ct direction original ct status dnat ct mark & %#x != 0 masquerade", nodePortMark)})
-	tx.Add(&knftables.Rule{Chain: hostSNAT, Rule: fmt.Sprintf(
-		"ct direction original ct status dnat ct mark & %#x != 0 oifname %q masquerade", hostProxyMark, g.vxlanInterface)})
-
-	for _, chain := range []string{hostDNAT, nodePortDNAT} {
-		tx.Add(&knftables.Map{Name: chain + "_targets", Type: "ipv4_addr . inet_proto . inet_service : verdict"})
-		tx.Add(&knftables.Rule{Chain: chain, Rule: fmt.Sprintf(
-			"meta l4proto @%s ct mark & %#x == 0 ip daddr . meta l4proto . th dport vmap @%s_targets",
-			hostLease, proxyMarkMask, chain)})
-	}
 	keys := slices.SortedFunc(maps.Keys(host), func(a, b hostFrontend) int {
 		return cmp.Or(a.address.Compare(b.address), cmp.Compare(a.protocol, b.protocol))
 	})
-	markChecks := make(map[uint32]string)
-	for i, frontend := range keys {
+	for _, frontend := range keys {
 		generation, ok := generations[frontend.address]
 		if !ok {
 			continue
 		}
-		dnat, mark := hostDNAT, hostProxyMark
+		f := loader.ServiceFrontend{
+			Path: loader.ServiceHost, VIP: frontend.address.Addr(), Port: frontend.address.Port(),
+			Protocol: serviceProtocol(frontend.protocol), Generation: uint32(generation),
+		}
 		if frontend.external {
-			dnat, mark = nodePortDNAT, nodePortMark
-		}
-		mark |= uint32(generation) << generationShift
-		if _, exists := markChecks[mark]; !exists {
-			check := fmt.Sprintf("host_mark_%x", mark)
-			markChecks[mark] = check
-			tx.Add(&knftables.Chain{Name: check})
-			tx.Add(&knftables.Rule{Chain: check, Rule: fmt.Sprintf("ct mark & %#x == %#x counter return", proxyMarkMask, mark)})
-			tx.Add(&knftables.Rule{Chain: check, Rule: "counter drop"})
-		}
-		chain := fmt.Sprintf("host_target_%d", i)
-		tx.Add(&knftables.Chain{Name: chain})
-		key := []string{frontend.address.Addr().String(), strings.ToLower(string(frontend.protocol)), strconv.Itoa(int(frontend.address.Port()))}
-		tx.Add(&knftables.Element{Map: dnat + "_targets", Key: key, Value: []string{"goto " + chain}})
-		tx.Add(&knftables.Rule{Chain: chain, Rule: fmt.Sprintf("ct mark set ct mark | %#x", mark)})
-		rows := host[frontend]
-		for j, row := range rows {
-			tx.Add(&knftables.Element{Map: hostGrants, Key: append(key, row.IP.String(), strconv.Itoa(int(row.TargetPort))),
-				Value: []string{"goto " + markChecks[mark]}})
-			choose := ""
-			if remaining := len(rows) - j; remaining > 1 {
-				choose = fmt.Sprintf("numgen random mod %d == 0 ", remaining)
+			if f.VIP != g.nodeIP || frontend.protocol != corev1.ProtocolTCP {
+				return fmt.Errorf("invalid NodePort listener %s", frontend.address)
 			}
-			tx.Add(&knftables.Rule{Chain: chain, Rule: fmt.Sprintf("meta l4proto %s %sdnat to %s:%d", key[1], choose, row.IP, row.TargetPort)})
+			f.Path = loader.ServiceNodePort
+		} else if !g.serviceCIDR.Contains(f.VIP) {
+			return fmt.Errorf("invalid host Service listener %s", frontend.address)
 		}
+		for _, row := range host[frontend] {
+			if err := addServiceTarget(&f, row, g.serviceCIDR); err != nil {
+				return err
+			}
+		}
+		out.Frontends = append(out.Frontends, f)
 	}
 	return nil
-}
-
-// A Pod reaching a different node's HTTPS NodePort over the underlay would
-// otherwise look like an external client after outbound masquerading.
-func blockPodNodePorts(tx *knftables.Transaction, nodes []netip.Addr, host hostProxyPolicy) {
-	var ports []uint16
-	for frontend := range host {
-		if frontend.external {
-			ports = append(ports, frontend.address.Port())
-		}
-	}
-	if len(ports) == 0 {
-		return
-	}
-	tx.Add(&knftables.Set{Name: "proxy_nodes", Type: "ipv4_addr"})
-	for _, ip := range nodes {
-		tx.Add(&knftables.Element{Set: "proxy_nodes", Key: []string{ip.String()}})
-	}
-	tx.Add(&knftables.Set{Name: "external_ports", Type: "inet_service"})
-	slices.Sort(ports)
-	for _, port := range ports {
-		tx.Add(&knftables.Element{Set: "external_ports", Key: []string{strconv.Itoa(int(port))}})
-	}
-	tx.Add(&knftables.Rule{Chain: guardAuthorize, Rule: "ct direction original ip daddr @proxy_nodes tcp dport @external_ports counter drop"})
 }

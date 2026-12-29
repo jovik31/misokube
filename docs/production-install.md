@@ -13,9 +13,11 @@ the default Tenant. The automatic chart has a separate lifecycle.
 
 The production manifest targets a fresh Linux amd64 host cluster or an upgrade
 of MisoKube already installed in `misokube-system`. The legacy install in
-`default` needs a migration before switching namespaces. Use a supported host
-Kubernetes release with nftables or iptables kube-proxy, the MisoKube CNI as primary CNI,
-working node metrics, and a default StorageClass for vCluster claims. Start
+`default` needs a migration before switching namespaces. For production,
+use a supported host Kubernetes release with nftables or iptables kube-proxy.
+The [experimental eBPF mode](ebpf-service-proxy.md) targets fresh test
+clusters without kube-proxy. All modes require MisoKube as the primary CNI,
+working node metrics and a default StorageClass for vCluster claims. Start
 with a working control plane and an unconfigured primary CNI. Run the preflight
 against the intended context. It checks node architecture, Pod and Service
 CIDRs, kube-proxy mode, and existing registered vCluster API backends. On each
@@ -64,7 +66,7 @@ three network settings below and choose one image source.
 | `MISOKUBE_TENANT_API_IMAGE` | Registry image reference with `@sha256:` digest |
 | `MISOKUBE_POD_CIDR` | Host cluster's IPv4 Pod CIDR |
 | `MISOKUBE_KUBE_PROXY_MODE` | Defaults to `auto`. Pin `nftables` or `iptables` to require that host mode. The experimental `none` option enables MisoKube Service routing on a fresh host without kube-proxy. |
-| `VCLUSTER_HOST_API_IP` | Host API's IPv4 address reachable from the syncer on TCP 6443 |
+| `VCLUSTER_HOST_API_IP` | Host API's IPv4 address reachable from the syncer on TCP 6443. In `none` mode all platform nodes must reach it directly. |
 | `VCLUSTER_EXTERNAL_HOST` | DNS name or IPv4 address clients use for virtual API NodePorts |
 | `MISOKUBE_IMAGE_PULL_SECRET` | Optional name of an existing registry Secret in `misokube-system` |
 | `MISOKUBE_IMAGES_FILE` | Path to the public bundle's `images.json` or your private digest file |
@@ -95,10 +97,15 @@ The published `0.2.0-rc.2` chart still requires iptables.
 | Require iptables | `MISOKUBE_KUBE_PROXY_MODE=iptables` | `iptables` |
 | Fresh test cluster without kube-proxy | `MISOKUBE_KUBE_PROXY_MODE=none` | `none` |
 
-Use the [experimental eBPF mode](ebpf-service-proxy.md) only with images
-and a chart built from the same checkout. Its preflight checks for a
-conflicting kube-proxy DaemonSet or Pods. It leaves existing clusters
-and their proxy rules in place.
+For [experimental eBPF routing](ebpf-service-proxy.md), use a fresh host
+without another Service proxy and build the images and chart from the same
+checkout. Keep `none` explicit during creation, installation and upgrades.
+Preflight checks for a conflicting kube-proxy DaemonSet or Pods. It neither
+requires the kube-proxy ConfigMap nor removes old proxy rules. Set
+`network.kubernetesAPIIPv4` to a direct, reachable host API address.
+Platform components need it before they can route Service traffic.
+TC eBPF owns Service NAT and reply checks in this mode. The agent
+installs no `ip misokube_service` nftables table.
 
 An omitted or empty mode in Kubernetes' own proxy configuration means
 iptables. An explicit mode mismatch or unsupported proxy fails preflight.
@@ -109,8 +116,9 @@ without a proxy field continue to work. To enforce a specific mode on
 every upgrade, keep the pin in your Helm values file and pass it each
 time, or set `MISOKUBE_KUBE_PROXY_MODE` on each installer invocation.
 
-Native nftables requires Linux 5.13 or newer. Keep the iptables tools for
-MisoKube's outbound masquerade rule. By default native kube-proxy exposes
+Native nftables requires Linux 5.13 or newer. Keep the iptables tools in
+all modes for MisoKube's separate outbound Pod masquerade rule.
+By default native nftables kube-proxy exposes
 NodePorts on primary node addresses and leaves firewall access to the
 operator. Check the [Kubernetes migration guidance](https://kubernetes.io/docs/reference/networking/virtual-ips/#migrating-from-iptables-mode-to-nftables).
 Use a routable primary address or load balancer for `tenantKubeconfigHost`
@@ -330,6 +338,10 @@ and pinned direct policy as ADD. This internal request works with the
 installed CNI 0.4.0 configuration. A successful probe still leaves live API
 identity checks for each ADD.
 
+On proxy-free test clusters, also [inspect the Service lease, TC hooks and
+route](ebpf-service-proxy.md#inspect-a-node) on each node. A live lease
+alone does not verify that traffic reached the intended backend.
+
 A NoSchedule taint affects new placements for **all** Pods without a matching
 toleration on that worker. The agent and orchestrator tolerate it for recovery.
 The `misokube-worker-eligibility` admission policy denies tenant tolerations
@@ -505,8 +517,12 @@ plan for permanently lost vCluster volumes.
 
 A client can use the same local port to contact a Pod and a ClusterIP
 backed by that Pod. The reply tuples must remain distinct after DNAT.
-On affected kernels, contacting the Service first can cause the kernel to
-drop the direct UDP datagram. This is a delivery failure even if both
+The experimental eBPF mode translates the Service source port. For
+[case D5](vcluster-service-specification.md), compare the receiver's
+observed port with the translated tuple in `/daemon --service-status`.
+
+With kube-proxy on affected kernels, contacting the Service first can
+cause Linux to drop the direct UDP datagram. This is a delivery failure even if both
 destinations normally work in isolation.
 
 Check for [Linux NAT fix 50d9ce9679dd](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=50d9ce9679dd50df2dc51ada717fa875bc248fad)
@@ -518,6 +534,10 @@ receiver evidence, upgrade the affected worker kernel and retest.
 Keep connection tracking and the Service guard enabled.
 
 ### Check forwarding marks on each worker
+
+The nftables guard checks below apply to the two kube-proxy modes.
+With `none`, inspect the [TC programs and pinned maps](ebpf-service-proxy.md#inspect-a-node).
+The eBPF Service path keeps its translation and generation in those maps.
 
 Direct Pod TCP and UDP traverse host connection tracking after TC validates
 the tenant pair. Size the host's conntrack table for direct connections as
@@ -574,7 +594,10 @@ Pod and Service connectivity before resuming tenant traffic.
 4. On each drained node, run
    `sudo bash hack/install/cleanup-node.sh check <cluster-pod-cidr>`, then
    `sudo bash hack/install/cleanup-node.sh apply <cluster-pod-cidr>`.
-   The command preserves the CNI binary and durable IPAM directory for recovery.
+   In experimental mode the command also removes the marked Service CIDR
+   route, matching loopback and underlay ingress filters and pinned Service
+   maps. It preserves the shared `clsact` qdisc, CNI binary and durable IPAM
+   directory for recovery.
    Audit any matching unlabelled masquerade rules left by earlier releases
    before removing them. Install the replacement CNI and verify networking
    before uncordoning nodes.
@@ -607,6 +630,7 @@ headroom on a disposable host.
 mkdir -p artifacts
 bash hack/e2e/kind-release.sh artifacts/release-rehearsal
 MISOKUBE_KUBE_PROXY_MODE=iptables bash hack/e2e/kind-release.sh artifacts/release-iptables
+MISOKUBE_KUBE_PROXY_MODE=none bash hack/e2e/kind-release.sh --services artifacts/ebpf-services
 ```
 
 The script uses a disposable BuildKit builder and a Git archive of the
@@ -615,6 +639,9 @@ script. Both paths record the revision, image digests, Helm package and
 test evidence. The full rehearsal runs the
 full vCluster acceptance suite, the three-tenant traffic matrix, held-reply
 and VIP reuse checks, both worker membership scenarios and a PVC restore.
+The experimental `--services` run checks two vClusters, external API
+access, control-plane agent recovery and the 17 Service, DNS and direct
+traffic cases. It omits worker churn, scale and storage recovery.
 [Release evidence](service-review-findings.md)
 
 ### Rehearse a populated orchestrator upgrade
@@ -665,8 +692,9 @@ can run against vClusters you already provisioned with the Tenant API.
 Use **CI** for validation and **Release rehearsal** for a release candidate.
 Both use the same test stages. Only a manual release request on `main` can
 publish to Docker Hub. Each full run tests isolation and recovery on separate
-clusters for both proxy modes. Only the nftables isolation job stages the
-candidate. Publication depends on all four jobs passing.
+clusters for both kube-proxy modes. Two additional jobs test eBPF routing
+without kube-proxy using host tenants and real vClusters. Only the nftables
+isolation job stages the candidate. Publication requires all jobs to pass.
 
 ```mermaid
 flowchart TD
@@ -678,9 +706,10 @@ flowchart TD
     Lint & Vet & Security & Unit --> Integration[IPAM and eBPF / Helm and installer]
     Integration -->|Deployment required| Build[Build and scan four images]
     Build -->|Smoke| Smoke[Two tenants on nftables]
-    Build -->|Full| Isolation[Isolation and revocation on both modes]
-    Build -->|Full| Recovery[Worker lifecycle and restore on both modes]
-    Isolation & Recovery -->|Manual release with publish on main| Compare[Compare public tags]
+    Build -->|Full| Isolation[Isolation on both kube-proxy modes]
+    Build -->|Full| Recovery[Recovery on both kube-proxy modes]
+    Build -->|Full| Native[eBPF routing with host tenants and vClusters]
+    Isolation & Recovery & Native -->|Manual release with publish on main| Compare[Compare public tags]
     Compare -->|New images or chart| Publish[Protected publication]
     Publish -->|New chart digest| Verify[Anonymous install on clean kind]
 ```
@@ -690,11 +719,11 @@ flowchart TD
 | Feature branch push | Gitleaks only. Open a PR or dispatch **CI** for the test pipeline. |
 | Documentation-only PR or branch push | No automatic run when every change matches `docs/**` or `**/*.md`. |
 | PR limited to Go test sources or offline Python tests, optionally with docs | Stops after integration. |
-| Other PR, merge queue or push to `main` | Build and smoke. A PR changing suite selection, image transfer, release or lifecycle drivers runs the full suite. |
+| Other PR, merge queue or push to `main` | Build and smoke. PRs changing BPF programs, native Service hooks or policy compilation, suite selection, image transfer, release or lifecycle drivers run the full suite. |
 | Manual **CI** or **Release rehearsal** | Build and full suite. Publication is off by default. |
 
 [Suite selection](../hack/ci/select-suite.sh) uses both sides of PR renames.
-A PR confined to the core or Tenant API module runs that module's Go race
+A PR confined to one module that does not trigger the full suite runs that module's Go race
 and security jobs. Shared or unknown paths, merged revisions and manual runs
 check both modules. Vet, lint, secret detection, offline script tests and
 integration cover the whole repository. New PR revisions supersede older
@@ -709,7 +738,7 @@ runs for the same PR. Releases serialize per ref.
 | [Unit](../.github/workflows/unit.yml) | Race tests, per-function coverage reports and offline installer, release and test harness checks. |
 | [Integration](../.github/workflows/integration.yml) | IPAM persistence and live eBPF in one job. Helm lint, installer parity and release bundle integrity in another. |
 | [Build](../.github/workflows/build.yml) | Build all four Linux amd64 images once and scan the exported archives with Trivy. |
-| [End to end](../.github/workflows/e2e.yml) | Install the integration chart and build archives after verifying the commit and checksums. Run smoke or both full jobs. |
+| [End to end](../.github/workflows/e2e.yml) | Verify the build inputs and run smoke or the full kube-proxy and eBPF test suites. |
 | [Release rehearsal](../.github/workflows/release-rehearsal.yml) | Request full CI and optionally promote a passing revision. |
 | [Publish](../.github/workflows/publish.yml) | Compare tested image IDs, publish missing images and optionally publish the pinned OCI chart. |
 | [Verify release](../.github/workflows/verify-release.yml) | Install the public digest without publisher credentials and check live networking and admission. |
@@ -733,9 +762,12 @@ Linux amd64 Docker host.
 Test containers have isolated networking, a read-only root and the
 `NET_ADMIN`, `BPF` and `PERFMON` capabilities. The Service-aware packet
 tests and [socket delivery checks](service-review-findings.md#independent-receiver-check)
-run together. When `nf_conntrack` is a loaded module, only that group
-receives `SYS_ADMIN` for kernel module BTF enumeration in the default suite.
-Map integration tests use a private BPF filesystem.
+run together. When `nf_conntrack` is a loaded module, that group receives
+`SYS_ADMIN` for kernel module BTF enumeration. The Service hook recovery
+test also uses `SYS_ADMIN` to reopen TC programs by kernel ID. The
+[proxy-free socket test](ebpf-service-proxy.md#verification-and-recovery)
+uses it to create private Pod network namespaces. Map integration tests
+use a private BPF filesystem.
 The test script compiles with `misokube_test_bpffs` to mount the private
 filesystem at `/run/test-bpffs` on runners that restrict writes under `/sys`.
 Regular builds and the live kind test use the node path `/sys/fs/bpf`.
@@ -763,6 +795,8 @@ make fmt-check lint lint-scripts lint-bpf lint-dockerfiles
 make verify-modules vet unit
 go test -race -count=1 -run '^TestIntegration' ./internal/nodeipam
 bash hack/e2e/test-ebpf.sh
+make kind-node-image
+bash hack/e2e/test-service-proxy.sh
 bash hack/install/test-chart.sh artifacts/checked-chart
 python3 -B hack/install/check-release-bundle.py artifacts/checked-chart/misokube-*.tgz
 bash hack/e2e/kind-release.sh --smoke artifacts/ci-smoke
@@ -787,10 +821,12 @@ The `misokube-helm-<sha>` artifact contains the chart, revision and checksums.
 Smoke evidence is in `misokube-smoke-<sha>`. Full runs produce
 `misokube-nftables-isolation-<sha>` and `misokube-nftables-recovery-<sha>`.
 The iptables jobs retain `misokube-isolation-<sha>` and
-`misokube-recovery-<sha>`. Each records the selected mode in `proxy-mode`
-and sanitized HTTPS access results in `nodeport.jsonl`. Reproduce either
-group with `--isolation` or `--recovery` in place of `--smoke`. Omitting
-the flag runs both groups sequentially in one disposable cluster.
+`misokube-recovery-<sha>`. The proxy-free Helm run produces
+`misokube-ebpf-services-<sha>`. Each records the selected mode in `proxy-mode`
+and sanitized HTTPS access results in `nodeport.jsonl`. For the kube-proxy
+jobs use `--isolation` or `--recovery` in place of `--smoke`. Omitting the
+flag runs both groups sequentially in one disposable cluster. Use
+`MISOKUBE_KUBE_PROXY_MODE=none` with `--services` for the eBPF Helm job.
 Use trusted runs and check `source-commit` and `sha256sum --check SHA256SUMS`
 before using a chart with your own pinned images. The chart artifact contains
 no published image references. For public deployments, download the matching

@@ -26,8 +26,48 @@ if [[ -e "$config" || -L "$config" ]]; then
     python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); sys.exit((c.get("name"),c.get("type")) != ("tenantcni","tenantcni"))' "$config"
 fi
 iptables -w 5 -t nat -S >/dev/null
-tables=$(nft list tables)
-printf '%s\n' "Node has no managed veths or listening MisoKube daemon. Cleanup targets $config, misokube-vxlan0 and the MisoKube policy maps."
+# A native deployment owns only its TC hooks, route and pins for Services.
+# Leave any nftables table on such a host untouched.
+tables=
+if [[ ! -e "$pins/tc_svc_lease" ]]; then
+    tables=$(nft list tables)
+fi
+printf '%s\n' "Node has no managed veths or listening MisoKube daemon. Cleanup targets $config, misokube-vxlan0, MisoKube Service routes and filters, and policy maps."
+# Match the markers in pkg/ebpf/loader/service_hooks.go. Never remove the
+# shared clsact qdisc or flush a route table, even on a drained node.
+python3 - "$mode" <<'PY'
+import json
+import subprocess
+import sys
+
+def inspect(*args):
+    return json.loads(subprocess.check_output(args))
+
+remove = []
+for route in inspect("ip", "-j", "-4", "route", "show", "table", "main", "proto", "197"):
+    if (route.get("dev") == "lo" and route.get("type", "unicast") == "unicast"
+            and route.get("scope") == "link" and route.get("metric") == 19787
+            and route.get("prefsrc") and route.get("dst") not in (None, "default")
+            and any(m.get("mtu") == 1450 for m in route.get("metrics", []))):
+        remove.append(["ip", "-4", "route", "del", "unicast", route["dst"], "dev", "lo",
+                       "scope", "link", "src", route["prefsrc"], "proto", "197", "metric", "19787", "mtu", "1450"])
+
+for link in inspect("ip", "-j", "link", "show"):
+    dev = link["ifname"]
+    role = "host" if dev == "lo" else "edge"
+    for filt in inspect("tc", "-j", "filter", "show", "dev", dev, "ingress"):
+        opts = filt.get("options", {})
+        if (filt.get("kind") == "bpf" and filt.get("protocol") == "ip" and filt.get("chain", 0) == 0
+                and filt.get("pref") == 19787 and opts.get("handle") == "0x4d4b"
+                and opts.get("bpf_name") == "misokube_svc_" + role and opts.get("direct-action")
+                and opts.get("prog", {}).get("name") == "tc_" + role + "_ingress"):
+            remove.append(["tc", "filter", "del", "dev", dev, "ingress", "protocol", "ip",
+                           "pref", "19787", "handle", "0x4d4b", "bpf"])
+
+if sys.argv[1] == "apply":
+    for command in remove:
+        subprocess.run(command, check=True)
+PY
 if [[ "$mode" == check ]]; then exit 0; fi
 
 if ip link show dev misokube-vxlan0 >/dev/null 2>&1; then
@@ -41,4 +81,6 @@ rule=(-s "$cidr" '!' -d "$cidr" -m comment --comment misokube-pod-egress -j MASQ
 if iptables -w 5 -t nat -C POSTROUTING "${rule[@]}" 2>/dev/null; then
     iptables -w 5 -t nat -D POSTROUTING "${rule[@]}"
 fi
-rm -f -- "$config" "$pins/tc_podIDs" "$pins/tc_vxlan_ifindex" "$pins/tc_dns_backends" "$pins/tc_direct_ids" "$pins/tc_svc_select" "$pins/tc_svc_affinity"
+rm -f -- "$config" "$pins/tc_podIDs" "$pins/tc_vxlan_ifindex" "$pins/tc_dns_backends" "$pins/tc_direct_ids" \
+    "$pins/tc_svc_select" "$pins/tc_svc_affinity" "$pins/tc_svc_fwd" "$pins/tc_svc_rev" \
+    "$pins/tc_svc_stats" "$pins/tc_svc_lease" "$pins/tc_svc_return"

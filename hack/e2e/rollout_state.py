@@ -9,6 +9,8 @@ import sys
 import time
 from ipaddress import IPv4Address
 
+from service_status import parse_status, proxy_free
+
 
 def require(condition, message):
     if not condition:
@@ -85,10 +87,14 @@ def main():
     agents = run(*daemon, "get", "pods", "-l", "app=daemon", "--field-selector",
                  f"spec.nodeName={node},status.phase=Running", "-o", "name").splitlines()
     require(len(agents) == 1, f"expected one running NodeAgent on {node}")
-    rules = run(*daemon, "exec", agents[0], "-c", "daemon", "--", "nft", "list",
-                "map", "ip", "misokube_service", "service_generations")
-    require(re.search(rf"\b{re.escape(vip)}\s*:\s*goto generation_{generation}\b", rules),
-            "live VIP generation does not match the durable record")
+    agent = [*daemon, "exec", agents[0], "-c", "daemon", "--"]
+    if proxy_free(json.loads(run(*daemon, "get", "daemonset", "daemon", "-o", "json"))):
+        status = parse_status(run(*agent, "/daemon", "--service-status"))
+        matched = status["leaseActive"] and status["generations"].get(vip) == generation
+    else:
+        rules = run(*agent, "nft", "list", "map", "ip", "misokube_service", "service_generations")
+        matched = re.search(rf"\b{re.escape(vip)}\s*:\s*goto generation_{generation}\b", rules)
+    require(matched, "live VIP generation does not match the durable record")
     live = {"client": client, "echo": echo, "vip": vip, "history": history}
     if args.mode == "verify":
         require(saved["live"] == live, "live CNI allocations or VIP history changed during rollout")

@@ -4,12 +4,18 @@ import argparse
 import json
 import subprocess
 
+from service_status import parse_status
+
+
+MAP_ROOT = "/sys/fs/bpf/misokube/tc"
+SERVICE_MAPS = ("tc_svc_affinity", "tc_svc_fwd", "tc_svc_rev", "tc_svc_stats", "tc_svc_lease", "tc_svc_return")
+
 
 def run(*args):
     return subprocess.check_output(args, text=True, timeout=30).strip()
 
 
-def check(cluster):
+def check(cluster, platform="default"):
     def kube(*args):
         return run("kubectl", "--context", f"kind-{cluster}", "get", *args)
 
@@ -28,22 +34,35 @@ def check(cluster):
             return run("docker", "exec", node, *args)
 
         tables = execute("nft", "list", "tables").splitlines()
-        if "table ip kube-proxy" in tables or "KUBE-SERVICES" in execute("iptables-save", "-t", "nat"):
-            raise ValueError(f"{node} still has kube-proxy Service rules")
-        pin = "/sys/fs/bpf/misokube/tc/tc_svc_select"
+        if ({"table ip kube-proxy", "table ip misokube_service"}.intersection(tables)
+                or "KUBE-SERVICES" in execute("iptables-save", "-t", "nat")):
+            raise ValueError(f"{node} still has netfilter Service rules")
+        pin = f"{MAP_ROOT}/tc_svc_select"
         slots = json.loads(execute("bpftool", "-j", "map", "dump", "pinned", pin))
         if len(slots) != 1 or not slots[0].get("inner_map_id"):
             raise ValueError(f"{node} has no active TC selector snapshot")
-        # Include all elements so diagnostics also work with populated host grants.
-        rules = json.loads(execute("nft", "-j", "list", "table", "ip", "misokube_service"))
-        chains = {c["name"]: (c["type"], c["hook"], c["prio"]) for entry in rules["nftables"]
-                  if (c := entry.get("chain")) and "hook" in c}
-        for name, hooks in (("pod_dnat", ("nat", "prerouting", -100)),
-                            ("prerouting", ("filter", "prerouting", -90)),
-                            ("host_dnat", ("nat", "output", -100)),
-                            ("host_output", ("filter", "output", -95))):
-            if chains.get(name) != hooks:
-                raise ValueError(f"{node} expected {name} at {hooks}, got {chains.get(name)}")
+        ids = {}
+        for name in SERVICE_MAPS:
+            info = json.loads(execute("bpftool", "-j", "map", "show", "pinned", f"{MAP_ROOT}/{name}"))
+            if isinstance(info, list):
+                info, = info
+            if info.get("name") != name or not info.get("id"):
+                raise ValueError(f"{node} has no valid {name} pin")
+            ids[name] = info["id"]
+        for dev, name in (("lo", "misokube_svc_host"), ("eth0", "misokube_svc_edge")):
+            filters = json.loads(execute("tc", "-j", "filter", "show", "dev", dev, "ingress"))
+            attached = [f for f in filters if f.get("options", {}).get("bpf_name") == name]
+            if (len(attached) != 1 or attached[0]["kind"] != "bpf" or attached[0]["protocol"] != "ip"
+                    or attached[0]["pref"] != 19787 or not attached[0]["options"].get("direct-action")):
+                raise ValueError(f"{node} expected {name} direct-action ingress on {dev}")
+        agent, = kube("pods", "-n", platform, "-l", "app=daemon", "--field-selector",
+                      f"spec.nodeName={node},status.phase=Running", "-o", "name").splitlines()
+        status = parse_status(run("kubectl", "--context", f"kind-{cluster}", "-n", platform,
+                                  "exec", agent, "-c", "daemon", "--", "/daemon", "--service-status"))
+        required = {f"tcp/{api}:443", f"tcp/{dns}:53", f"udp/{dns}:53"}
+        if (status["mapID"] != ids["tc_svc_stats"] or not status["leaseActive"]
+                or not required.issubset(status["hostFrontends"])):
+            raise ValueError(f"{node} has no active host API and DNS policy on the pinned Service maps")
 
         if execute("curl", "--noproxy", "*", "-fsS", "--max-time", "5", "--cacert",
                    "/etc/kubernetes/pki/ca.crt", f"https://{api}/livez") != "ok":
@@ -53,13 +72,15 @@ def check(cluster):
                              transport, "+time=3", "+tries=1", "+short")
             if result != api:
                 raise ValueError(f"{node} DNS {transport} returned {result!r}, want {api}")
-        print(f"{node} passed proxy absence, TC snapshot, hook order, API TLS and UDP/TCP DNS", flush=True)
+        print(f"{node} passed proxy absence, pinned TC maps, host lease, API TLS and UDP/TCP DNS", flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--name", required=True, help="Name of the disposable kind cluster")
+    parser.add_argument("--platform-namespace", default="default", help="namespace of the NodeAgent DaemonSet")
+    args = parser.parse_args()
     try:
-        check(parser.parse_args().name)
+        check(args.name, args.platform_namespace)
     except (ValueError, KeyError, subprocess.SubprocessError) as error:
         raise SystemExit(str(error))

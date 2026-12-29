@@ -1,6 +1,7 @@
 package servicepolicy
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -12,31 +13,87 @@ import (
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/knftables"
 )
 
-// The TC selector writes a one-based slot into the packet mark. This field
-// is independent of the persistent allocation generation in the ct mark.
-const (
-	slotShift           = 16
-	slotMask     uint32 = loader.ServiceSlotMax << slotShift
-	serviceSlots        = "service_slots"
-	podDNAT             = "pod_dnat"
-	podHairpin          = "pod_hairpin"
-)
+type selectorPublisher func(loader.ServiceSnapshot) error
 
-type selectorPublisher func([]loader.ServiceFrontend, []loader.ServiceMember) error
-
-type serviceSelectors struct {
-	frontends []loader.ServiceFrontend
-	members   []loader.ServiceMember
+// NewBPFGuard configures native Service publication without opening nftables
+// or modifying any maps or links. The caller installs the TC hooks separately.
+func NewBPFGuard(cidr netip.Prefix, nodeIP, vtep netip.Addr, generations generationStorage) (*Guard, error) {
+	if !cidr.IsValid() || !cidr.Addr().Is4() || cidr.Bits() == 0 {
+		return nil, fmt.Errorf("service guard: invalid IPv4 Service CIDR")
+	}
+	if !nodeIP.Is4() || !nodeIP.IsGlobalUnicast() || cidr.Contains(nodeIP) ||
+		!vtep.Is4() || !vtep.IsGlobalUnicast() || cidr.Contains(vtep) {
+		return nil, fmt.Errorf("service guard: expected unicast IPv4 node and VTEP addresses outside the Service CIDR")
+	}
+	if generations == nil {
+		return nil, fmt.Errorf("service guard: generation storage is required")
+	}
+	return &Guard{
+		serviceCIDR: cidr.Masked(), nodeIP: nodeIP, vtep: vtep, generations: generations,
+		selectBackends: loader.ReplaceNativeServices, checkSelectors: loader.RenewNativeServices,
+	}, nil
 }
 
-// EnableServiceProxy must be called before the first deny-only installation
-// and before constructing the watcher.
-func (g *Guard) EnableServiceProxy() {
-	g.selectBackends = loader.ReplaceServiceSelectors
-	g.checkSelectors = loader.CheckServiceSelectors
+// Publish all grants together, including an empty snapshot when the worker
+// is fenced. A source may belong to several independent grants.
+func (g *Guard) replaceNative(ctx context.Context, policy Policy, generations map[netip.Addr]uint16) error {
+	snapshot := loader.ServiceSnapshot{
+		CIDR: g.serviceCIDR, NodeIP: g.nodeIP, VTEP: g.vtep, Nodes: policy.nodeIPs,
+		Frontends: []loader.ServiceFrontend{},
+	}
+	addNativeSources(&snapshot, policy)
+	if err := addPodProxy(&snapshot, policy.Services, generations); err != nil {
+		return err
+	}
+	if err := g.addHostProxy(ctx, &snapshot, policy.host); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := g.selectBackends(snapshot); err != nil {
+		return fmt.Errorf("publish native Service policy: %w", err)
+	}
+	return nil
+}
+
+// Egress exceptions must match an exact verified source. Tenant names on
+// sources and observed VIPs are used only to attribute denied requests.
+func addNativeSources(snapshot *loader.ServiceSnapshot, policy Policy) {
+	snapshot.Sources = make([]loader.ServiceSource, len(policy.Sources))
+	sources := make(map[Source]*loader.ServiceSource, len(policy.Sources))
+	for i, source := range policy.Sources {
+		snapshot.Sources[i] = loader.ServiceSource{IP: source.IP, IfIndex: uint32(source.IfIndex)}
+		sources[source] = &snapshot.Sources[i]
+	}
+	for _, source := range policy.LegacyEgress {
+		if row := sources[source]; row != nil {
+			row.Legacy = true
+		}
+	}
+	for _, client := range policy.HostAPI {
+		if row := sources[client.Source]; row != nil {
+			row.API = client.Destination
+		}
+	}
+	for tenant, clients := range policy.observed.sources {
+		for _, source := range clients {
+			if row := sources[source]; row != nil {
+				row.Tenant = tenant
+			}
+		}
+	}
+	owners := make(map[netip.Addr]string)
+	for tenant, vips := range policy.observed.owned {
+		for _, vip := range vips {
+			owners[vip] = tenant
+		}
+	}
+	for _, vip := range policy.observed.vips {
+		snapshot.VIPs = append(snapshot.VIPs, loader.ServiceVIP{IP: vip, Tenant: owners[vip]})
+	}
 }
 
 // Only tenant ClusterIPs use the TC affinity cache. Infrastructure and
@@ -101,82 +158,81 @@ func affinityID(fields ...string) uint64 {
 	return binary.BigEndian.Uint64(digest[:8])
 }
 
+func serviceProtocol(protocol corev1.Protocol) uint8 {
+	switch protocol {
+	case corev1.ProtocolTCP:
+		return unix.IPPROTO_TCP
+	case corev1.ProtocolUDP:
+		return unix.IPPROTO_UDP
+	default:
+		return 0
+	}
+}
+
+func addServiceTarget(frontend *loader.ServiceFrontend, backend Backend, cidr netip.Prefix) error {
+	if !backend.IP.Is4() || !backend.IP.IsGlobalUnicast() || cidr.Contains(backend.IP) || backend.TargetPort == 0 ||
+		backend.localIfIndex < 0 || frontend.Count == loader.ServiceSlotMax {
+		return fmt.Errorf("invalid or oversized Service backend group for %s:%d", frontend.VIP, frontend.Port)
+	}
+	index := uint32(backend.localIfIndex)
+	// Host-network listeners can also have a Pod UID. Only the DNS host
+	// frontend uses a managed Pod. NodePorts always target managed Pods.
+	if index == 0 && backend.PodUID != "" && (frontend.Path != loader.ServiceHost || frontend.Port == dnsPort) {
+		index = loader.RemotePodIfIndex
+	}
+	frontend.Targets = append(frontend.Targets, loader.ServiceTarget{IP: backend.IP, Port: backend.TargetPort, IfIndex: index})
+	frontend.Count++
+	return nil
+}
+
 // Give each grant its own ephemeral group, including shared DNS and the
 // restricted CoreDNS-to-API path. Separate frontend and membership keys
 // avoid multiplying the number of sources by the number of Services.
-func (g *Guard) addPodProxy(tx *knftables.Transaction, policies []TenantPolicy) (serviceSelectors, error) {
-	out := serviceSelectors{frontends: []loader.ServiceFrontend{}}
-	tx.Add(&knftables.Map{Name: serviceSlots, Type: "ipv4_addr . inet_proto . inet_service . mark : ipv4_addr . inet_service"})
-	tx.Add(&knftables.Set{Name: "hairpin_pairs", Type: "ipv4_addr . ipv4_addr"})
+func addPodProxy(out *loader.ServiceSnapshot, policies []TenantPolicy, generations map[netip.Addr]uint16) error {
 	type tuple struct {
 		addr     netip.AddrPort
 		protocol uint8
 	}
 	index := make(map[tuple]int)
-	hairpins := make(map[netip.Addr]bool)
 	for i, policy := range policies {
 		if len(policy.Sources) == 0 || len(policy.Backends) == 0 {
 			continue
 		}
 		group := uint32(i + 1)
 		for _, source := range policy.Sources {
-			out.members = append(out.members, loader.ServiceMember{IP: source.IP, IfIndex: uint32(source.IfIndex), Group: group})
+			out.Members = append(out.Members, loader.ServiceMember{IP: source.IP, IfIndex: uint32(source.IfIndex), Group: group})
 		}
 		for _, b := range policy.Backends {
-			if !g.serviceCIDR.Contains(b.VIP) || !b.IP.Is4() || !b.IP.IsGlobalUnicast() || g.serviceCIDR.Contains(b.IP) ||
-				b.Port == 0 || b.TargetPort == 0 || !supportedProtocol(b.Protocol) {
-				return out, fmt.Errorf("invalid Service translation for %s:%d", b.VIP, b.Port)
-			}
-			proto, name := uint8(unix.IPPROTO_TCP), "tcp"
-			if b.Protocol == corev1.ProtocolUDP {
-				proto, name = unix.IPPROTO_UDP, "udp"
+			proto := serviceProtocol(b.Protocol)
+			if !out.CIDR.Contains(b.VIP) || b.Port == 0 || proto == 0 || generations[b.VIP] == 0 {
+				return fmt.Errorf("invalid Service translation for %s:%d", b.VIP, b.Port)
 			}
 			key := tuple{netip.AddrPortFrom(b.VIP, b.Port), proto}
 			pos, found := index[key]
 			if !found {
-				pos = len(out.frontends)
+				pos = len(out.Frontends)
 				index[key] = pos
-				frontend := loader.ServiceFrontend{VIP: b.VIP, Port: b.Port, Protocol: proto, Group: group, AffinityTimeoutSeconds: b.affinitySeconds}
+				frontend := loader.ServiceFrontend{
+					Path: loader.ServicePod, VIP: b.VIP, Port: b.Port, Protocol: proto, Group: group,
+					Generation: uint32(generations[b.VIP]), AffinityTimeoutSeconds: b.affinitySeconds,
+				}
 				if b.affinitySeconds != 0 {
 					id := b.allocation
 					frontend.AffinityID = affinityID(id.Tenant, string(id.TenantUID), string(id.ServiceUID), string(id.AddressUID))
 				}
-				out.frontends = append(out.frontends, frontend)
+				out.Frontends = append(out.Frontends, frontend)
 			}
-			f := &out.frontends[pos]
-			if f.Group != group || f.AffinityTimeoutSeconds != b.affinitySeconds || f.Count == loader.ServiceSlotMax {
-				return out, fmt.Errorf("ambiguous or oversized Service backend group for %s/%s", key.addr, name)
+			f := &out.Frontends[pos]
+			if f.Group != group || f.AffinityTimeoutSeconds != b.affinitySeconds {
+				return fmt.Errorf("ambiguous Service backend group for %s/%s", key.addr, b.Protocol)
 			}
-			f.Count++
+			if err := addServiceTarget(f, b, out.CIDR); err != nil {
+				return err
+			}
 			if b.affinitySeconds != 0 {
 				f.BackendIDs = append(f.BackendIDs, affinityID(string(b.PodUID), b.IP.String(), strconv.Itoa(int(b.TargetPort))))
 			}
-			tx.Add(&knftables.Element{Map: serviceSlots,
-				Key:   []string{b.VIP.String(), name, strconv.Itoa(int(b.Port)), fmt.Sprintf("%#x", uint32(f.Count)<<slotShift)},
-				Value: []string{b.IP.String(), strconv.Itoa(int(b.TargetPort))}})
-			if b.localIfIndex > 0 && !hairpins[b.IP] {
-				tx.Add(&knftables.Element{Set: "hairpin_pairs", Key: []string{b.IP.String(), b.IP.String()}})
-				hairpins[b.IP] = true
-			}
 		}
 	}
-
-	// Only the first packet of a flow traverses the NAT hook. Linux retains
-	// the original VIP and handles the reverse tuple, including port reuse.
-	tx.Add(&knftables.Chain{Name: podDNAT, Type: knftables.PtrTo(knftables.NATType),
-		Hook: knftables.PtrTo(knftables.PreroutingHook), Priority: knftables.PtrTo(knftables.BaseChainPriority("-100"))})
-	tx.Add(&knftables.Rule{Chain: podDNAT, Rule: fmt.Sprintf(
-		"meta iifgroup %d ip daddr %s meta l4proto { tcp, udp } meta mark & %#x != 0 counter "+
-			"dnat ip to ip daddr . meta l4proto . th dport . (meta mark & %#x) map @%s",
-		g.podInterfaceGroup, g.serviceCIDR, slotMask, slotMask, serviceSlots)})
-	// Clear the transient field on subsequent packets as well.
-	tx.Add(&knftables.Rule{Chain: guardPreroute, Rule: fmt.Sprintf(
-		"meta iifgroup %d meta mark & %#x != 0 meta mark set meta mark & %#x", g.podInterfaceGroup, slotMask, ^slotMask)})
-	// A Pod selected as its own backend must reply through this node.
-	tx.Add(&knftables.Chain{Name: podHairpin, Type: knftables.PtrTo(knftables.NATType),
-		Hook: knftables.PtrTo(knftables.PostroutingHook), Priority: knftables.PtrTo(knftables.BaseChainPriority("100"))})
-	tx.Add(&knftables.Rule{Chain: podHairpin, Rule: fmt.Sprintf(
-		"meta iifgroup %d ct direction original ct status dnat ct mark & %#x != 0 ip saddr . ip daddr @hairpin_pairs counter masquerade",
-		g.podInterfaceGroup, serviceConntrackMark)})
-	return out, nil
+	return nil
 }

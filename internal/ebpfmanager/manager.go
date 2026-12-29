@@ -33,7 +33,7 @@ func New() *Manager {
 	return newWithDependencies(defaultDependencies())
 }
 
-// NewWithServiceReplies enables the Pod program's conntrack-aware reply path.
+// NewWithServiceReplies enables Service reply verification on Pod interfaces.
 func NewWithServiceReplies() *Manager {
 	deps := defaultDependencies()
 	deps.attachPodProgram = func(ifName, tenant string) (podProgram, error) {

@@ -10,7 +10,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Keep in sync with service_selector.h and the NAT slot map.
+// Keep in sync with service_selector.h and service_nat.h.
 const (
 	serviceSelectorsName = "tc_svc_select"
 	serviceAffinityName  = "tc_svc_affinity"
@@ -28,14 +28,17 @@ const (
 )
 
 // ServiceFrontend identifies one IPv4 TCP or UDP Service port. Group is the
-// nonzero ID of its source grant in this snapshot. Count is the number of
+// nonzero source grant for Pod clients and zero for other paths. Count is the number of
 // one-based backend slots available to the NAT hook.
 type ServiceFrontend struct {
-	VIP      netip.Addr
-	Protocol uint8
-	Port     uint16
-	Group    uint32
-	Count    uint16
+	Path       uint8
+	Generation uint32
+	Targets    []ServiceTarget
+	VIP        netip.Addr
+	Protocol   uint8
+	Port       uint16
+	Group      uint32
+	Count      uint16
 
 	// ClientIP affinity uses the Service allocation and stable backend IDs.
 	// BackendIDs follows the NAT slot order. Leave all three fields zero
@@ -148,7 +151,7 @@ func CheckServiceSelectors() error {
 		return fmt.Errorf("lookup active Service selectors: %w", err)
 	}
 	if id == 0 || id != activeSelectorID {
-		return fmt.Errorf("Service selector snapshot changed: got ID %d, want %d", id, activeSelectorID)
+		return fmt.Errorf("service selector snapshot changed: got ID %d, want %d", id, activeSelectorID)
 	}
 	cache, err := serviceAffinity.open(false)
 	if err != nil {
@@ -191,13 +194,13 @@ func publishServiceSelectors(outer *ebpf.Map, rows map[selectorKey]selectorValue
 func serviceSelectorRows(frontends []ServiceFrontend, members []ServiceMember) (map[selectorKey]selectorValue, error) {
 	if frontends == nil {
 		if len(members) != 0 {
-			return nil, errors.New("Service selectors disabled with nonempty members")
+			return nil, errors.New("service selectors disabled with nonempty members")
 		}
 		return nil, nil
 	}
 	size := len(frontends) + len(members)
 	if size > selectorCapacity {
-		return nil, fmt.Errorf("Service selectors exceed capacity %d", selectorCapacity)
+		return nil, fmt.Errorf("service selectors exceed capacity %d", selectorCapacity)
 	}
 	for _, f := range frontends {
 		if f.AffinityTimeoutSeconds == 0 {
@@ -211,7 +214,7 @@ func serviceSelectorRows(frontends []ServiceFrontend, members []ServiceMember) (
 		}
 		size += 1 + 2*len(f.BackendIDs)
 		if size > selectorCapacity {
-			return nil, fmt.Errorf("Service selectors including affinity exceed capacity %d", selectorCapacity)
+			return nil, fmt.Errorf("service selectors including affinity exceed capacity %d", selectorCapacity)
 		}
 	}
 	rows := make(map[selectorKey]selectorValue, size)

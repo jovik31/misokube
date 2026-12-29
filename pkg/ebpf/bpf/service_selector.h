@@ -1,9 +1,9 @@
 #ifndef MISOKUBE_SERVICE_SELECTOR_H
 #define MISOKUBE_SERVICE_SELECTOR_H
 
-// TC chooses a one-based slot for the first packet of a Service flow.
-// The NAT hook consumes this field and conntrack retains the chosen tuple.
-// This is an skb mark, independent of the allocation generation in ct mark.
+// Both variants use one-based slot numbers. The native programs resolve
+// the slot in the same snapshot and retain the tuple in tc_svc_fwd.
+// Only the legacy selector exports its result through an skb mark.
 #define SERVICE_SLOT_SHIFT 16
 #define SERVICE_SLOT_BITS 12
 #define SERVICE_SLOT_MAX ((1U << SERVICE_SLOT_BITS) - 1)
@@ -49,6 +49,7 @@ static __always_inline void *active_service_selectors(void)
 
 #ifdef MISOKUBE_POD_SELECTOR
 #include "service_affinity.h"
+#endif
 
 static __always_inline int valid_service_packet(struct __sk_buff *skb,
                                                 const struct iphdr *ip,
@@ -78,6 +79,7 @@ static __always_inline int valid_service_packet(struct __sk_buff *skb,
     return 0;
 }
 
+#if defined(MISOKUBE_POD_SELECTOR) && !defined(MISOKUBE_NATIVE)
 static __always_inline void select_service_slot(struct __sk_buff *skb,
                                                  void *selectors,
                                                  const struct iphdr *ip,

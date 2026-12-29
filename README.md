@@ -25,9 +25,8 @@ flowchart TD
     Agent -->|Policy heartbeat| Lease["Host Lease for worker eligibility"]
     CNI["Local CNI attachments"] --> Agent
     Agent --> Direct["eBPF checks Pod identity and tenant"]
-    Agent --> Selector["Optional eBPF Service selection without kube-proxy"]
-    Selector --> Service
-    Agent --> Service["nftables checks Service access and replies"]
+    Agent -->|With kube-proxy| Guard["nftables checks Service access and replies"]
+    Agent -->|Without kube-proxy| Native["TC eBPF authorizes and translates requests and replies"]
 ```
 
 When a tenant adds a replica, the NodeAgent verifies the new Pod's identity
@@ -61,7 +60,7 @@ and [incident response](docs/threat-model.md#incident-response).
 ## Validation
 
 These results apply to the builds named below. They predate the current
-Namespace enrollment rules and Pod update checks.
+Namespace enrollment rules, Pod update checks and kube-proxy-free mode.
 
 The [two-worker host checks](docs/service-review-findings.md#host-network-checks-at-c3554aa)
 at `c3554aa` exercised the worker policy changes together with the UDP
@@ -86,8 +85,10 @@ matched expectations through Service changes and worker joins and removals.
 
 This checkout includes an **experimental kube-proxy-free mode**. On a
 fresh IPv4 kind cluster, set `MISOKUBE_KUBE_PROXY_MODE=none` for creation
-and deployment. MisoKube selects authorized Pod Service backends in TC
-eBPF and uses nftables and conntrack for translation and reply checks.
+and deployment. TC eBPF checks tenant access, selects eligible backends
+and translates requests and replies using pinned flow maps. This mode
+installs no netfilter Service NAT rules. Ordinary outbound Pod traffic
+still uses a separate iptables masquerade rule.
 See [setup, supported Services and kernel tests](docs/ebpf-service-proxy.md).
 The published builds below predate this mode.
 
@@ -142,8 +143,10 @@ publication. [Test selection, job dependencies and local commands](docs/producti
 - [Proxy modes, isolation tests and grant lookup timings](docs/nftables-kube-proxy.md)
 - [Service decisions and packet counters](docs/vcluster-service-specification.md#inspect-a-decision)
 
-NodeAgents write Service policy decisions and reconciliation summaries to their
-logs. Packet and byte counters are available in worker-local nftables chains.
+NodeAgents log Service decisions and reconciliation summaries. With
+kube-proxy, inspect packet and byte counters in worker-local nftables chains.
+In the experimental mode, run [`/daemon --service-status`](docs/ebpf-service-proxy.md#inspect-a-node)
+in a NodeAgent container to read the Service lease, packet counters and flows.
 
 For installations that used an older admission webhook, check the cluster's
 CA bundle for the [historical public key and recovery procedure](docs/webhook-credential-exposure.md).

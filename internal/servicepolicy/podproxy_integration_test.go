@@ -3,7 +3,6 @@
 package servicepolicy
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -41,21 +40,19 @@ func TestIntegrationPodProxy(t *testing.T) {
 	}
 	defer state.Close()
 	cidr := netip.MustParsePrefix("10.96.0.0/12")
-	guard, err := NewGuard(cidr, group, "misokube-vxlan0", state)
+	loader.EnableNativeServices()
+	guard, err := NewBPFGuard(cidr, netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("10.244.1.1"), state)
 	if err != nil {
 		t.Fatal(err)
 	}
-	guard.EnableServiceProxy()
 	if _, err := guard.Replace(t.Context(), Policy{}); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		if t.Failed() {
-			dump, _ := exec.Command("nft", "list", "table", "ip", guardTable).CombinedOutput()
-			t.Logf("%s", dump)
+	t.Cleanup(func() {
+		if out, err := exec.Command("nft", "list", "tables").CombinedOutput(); err != nil || len(out) > 0 {
+			t.Errorf("expected no nftables tables, got %q (%v)", out, err)
 		}
-	}()
-
+	})
 	f := newPolicyFixture()
 	f.service.Spec.Ports = append(f.service.Spec.Ports, corev1.ServicePort{Name: "tcp", Protocol: corev1.ProtocolTCP,
 		Port: 90, TargetPort: f.service.Spec.Ports[0].TargetPort})
@@ -73,6 +70,9 @@ func TestIntegrationPodProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := loader.EnsureServiceHooks(cidr, guard.nodeIP); err != nil {
+		t.Fatalf("%+v", err)
+	}
 	ops := network.NewLinux()
 	ops.SetPodInterfaceGroup(group)
 	var clients []ns.NetNS
@@ -157,7 +157,7 @@ func TestIntegrationPodProxy(t *testing.T) {
 	ports, endpointPorts := f.service.Spec.Ports, f.slice.Ports
 	f.service.Spec.Ports, f.slice.Ports = ports[1:], endpointPorts[1:]
 	refresh()
-	// A delayed reply still matches conntrack, but no longer has a grant.
+	// A delayed reply still has a reverse mapping, but no longer has a grant.
 	if _, err := udp.WriteTo([]byte("late"), bluePeer); err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +203,7 @@ func TestIntegrationPodProxy(t *testing.T) {
 	}
 	defer fresh.Close()
 	checkProxyUDP(t, fresh, udp, true)
-	checkHostListeners(t, guard, node, clients[0], clients[2], w.last)
+	checkHostListeners(t, guard, f.locals, clients[0], clients[2], w.last)
 }
 
 func proxyDial(client ns.NetNS, proto, address string) (net.Conn, error) {
@@ -285,10 +285,16 @@ func checkProxyAffinityAndLocality(t *testing.T, client, foreign ns.NetNS, input
 	}
 	defer peer.Close()
 	ip := netip.MustParseAddr("10.244.3.8")
-	if _, err := network.NewLinux().SetupVeth(fmt.Sprintf("/proc/self/fd/%d", peer.Fd()), "eth0",
-		ip, netip.MustParseAddr("10.244.3.1"), 1450); err != nil {
+	veth, err := network.NewLinux().SetupVeth(fmt.Sprintf("/proc/self/fd/%d", peer.Fd()), "eth0",
+		ip, netip.MustParseAddr("10.244.3.1"), 1450)
+	if err != nil {
 		t.Fatal(err)
 	}
+	tunnel, err := loader.NewServiceNodeRouter(veth.HostName)
+	if err != nil {
+		t.Fatalf("%+v", err)
+	}
+	defer tunnel.Close()
 	var remote net.Listener
 	var remoteUDP net.PacketConn
 	if err := peer.Do(func(ns.NetNS) error {
@@ -333,6 +339,18 @@ func checkProxyAffinityAndLocality(t *testing.T, client, foreign ns.NetNS, input
 	svc.Spec.SessionAffinity = corev1.ServiceAffinityClientIP
 	input.pods, input.slices = append(pods, pod), []*discoveryv1.EndpointSlice{slice}
 	refresh()
+	// A reachable endpoint without a remote identity must not be sent
+	// traffic as a host listener, even if its EndpointSlice is ready.
+	unbound, err := proxyDial(client, "udp4", vip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unbound.Close()
+	checkProxyUDP(t, unbound, remoteUDP, false)
+	if err := loader.WritePodTenantVeth(ip.AsSlice(), "blue", -1); err != nil {
+		t.Fatal(err)
+	}
+	checkProxyUDP(t, unbound, remoteUDP, true)
 	probe(remote, remoteUDP)
 	// The new local backend sorts first. The remote affinity binding
 	// must follow its endpoint from slot one to slot two on both transports.
@@ -372,15 +390,19 @@ func proxyTCPExchange(t *testing.T, client, server net.Conn) {
 	}
 }
 
-func checkHostListeners(t *testing.T, guard *Guard, node netlink.Link, managed, backend ns.NetNS, policy Policy) {
+func checkHostListeners(t *testing.T, guard *Guard, locals []LocalPod, managed, backend ns.NetNS, policy Policy) {
 	// Use a separate, unmanaged interface to model an external API client.
 	external, err := ns.TempNetNS()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer external.Close()
-	if _, err := network.NewLinux().SetupVeth(fmt.Sprintf("/proc/self/fd/%d", external.Fd()), "eth0",
-		netip.MustParseAddr("198.51.100.2"), netip.MustParseAddr("198.51.100.1"), 1450); err != nil {
+	underlayVeth, err := network.NewLinux().SetupVeth(fmt.Sprintf("/proc/self/fd/%d", external.Fd()), "eth0",
+		netip.MustParseAddr("198.51.100.2"), netip.MustParseAddr("198.51.100.1"), 1450)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := loader.EnsureServiceHooks(guard.serviceCIDR, guard.nodeIP, underlayVeth.HostIfIndex); err != nil {
 		t.Fatal(err)
 	}
 	// Before registration, the simulated second worker is reachable through
@@ -405,11 +427,6 @@ func checkHostListeners(t *testing.T, guard *Guard, node netlink.Link, managed, 
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	// Host OUTPUT needs an initial route before netfilter translates the VIP.
-	_, dst, _ := net.ParseCIDR(guard.serviceCIDR.String())
-	if err := netlink.RouteAdd(&netlink.Route{LinkIndex: node.Attrs().Index, Dst: dst, Scope: netlink.SCOPE_LINK}); err != nil {
-		t.Fatal(err)
-	}
 	api, err := net.Listen("tcp4", "192.0.2.1:6443")
 	if err != nil {
 		t.Fatal(err)
@@ -419,6 +436,7 @@ func checkHostListeners(t *testing.T, guard *Guard, node netlink.Link, managed, 
 	np.nodeIP = netip.MustParseAddr("192.0.2.1")
 	policy.nodeIPs = []netip.Addr{np.nodeIP, netip.MustParseAddr("198.51.100.2")}
 	policy.host = compileHostProxy(guard.serviceCIDR, np)
+	bindLocalHostBackends(policy.host, locals)
 	host := hostProxyFixture()
 	host.slices[2].Endpoints[0].Addresses[0] = np.nodeIP.String()
 	for key, rows := range compileHostProxy(guard.serviceCIDR, host) {
@@ -426,18 +444,6 @@ func checkHostListeners(t *testing.T, guard *Guard, node netlink.Link, managed, 
 	}
 	if _, err := guard.Replace(t.Context(), policy); err != nil {
 		t.Fatal(err)
-	}
-	// Listing the populated table sorts concatenated keys. Some nft versions
-	// abort here for long keys even when installation and forwarding succeed.
-	if len(policy.host) < 2 {
-		t.Fatal("expected multiple host grants for nft table listing")
-	}
-	for _, mode := range []string{"-n", "-j"} {
-		dump, err := exec.Command("nft", mode, "list", "table", "ip", guardTable).CombinedOutput()
-		if err != nil || !bytes.Contains(dump, []byte(hostGrants)) ||
-			!bytes.Contains(dump, []byte("host_mark_18000")) || !bytes.Contains(dump, []byte("host_mark_80010000")) {
-			t.Fatalf("nft %s list table failed or omitted host grants: %v\n%s", mode, err, dump)
-		}
 	}
 	expectProxyTCPDenied(t, managed, "192.0.2.1:31443")
 	expectProxyTCPDenied(t, managed, secondWorker)
@@ -488,6 +494,7 @@ func checkHostListeners(t *testing.T, guard *Guard, node netlink.Link, managed, 
 	// A fresh flow should work while an old reply fails its mark check.
 	np.addresses[0].UID = "replacement"
 	policy.host = compileHostProxy(guard.serviceCIDR, np)
+	bindLocalHostBackends(policy.host, locals)
 	if _, err := guard.Replace(t.Context(), policy); err != nil {
 		t.Fatal(err)
 	}

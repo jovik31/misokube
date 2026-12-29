@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/netip"
 	"slices"
-	"strings"
 	"testing"
 
 	"github/misokube/pkg/ebpf/loader"
@@ -19,29 +18,68 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
-	"sigs.k8s.io/knftables"
 )
 
-func proxyGuard(t *testing.T) (*Guard, *knftables.Fake, *serviceSelectors) {
+func proxyGuard(t *testing.T) (*Guard, *loader.ServiceSnapshot) {
 	t.Helper()
 	state, err := filestore.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = state.Close() })
-	nft := knftables.NewFake(knftables.IPv4Family, guardTable)
-	g := &Guard{nft: nft, serviceCIDR: netip.MustParsePrefix("10.96.0.0/12"), podInterfaceGroup: 42, vxlanInterface: "vxlan0", generations: state}
-	current := &serviceSelectors{}
-	g.selectBackends = func(frontends []loader.ServiceFrontend, members []loader.ServiceMember) error {
-		*current = serviceSelectors{frontends: frontends, members: members}
+	g, err := NewBPFGuard(netip.MustParsePrefix("10.96.0.0/12"), netip.MustParseAddr("172.18.0.3"),
+		netip.MustParseAddr("10.244.1.1"), state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.nft != nil || g.selectBackends == nil || g.checkSelectors == nil {
+		t.Fatal("expected a native guard without any nftables dependency")
+	}
+	current := &loader.ServiceSnapshot{}
+	g.selectBackends = func(snapshot loader.ServiceSnapshot) error {
+		*current = snapshot
 		return nil
 	}
 	g.checkSelectors = func() error { return nil }
-	return g, nft, current
+	return g, current
+}
+
+func frontendsForPath(snapshot *loader.ServiceSnapshot, path uint8) []loader.ServiceFrontend {
+	var out []loader.ServiceFrontend
+	for _, frontend := range snapshot.Frontends {
+		if frontend.Path == path {
+			out = append(out, frontend)
+		}
+	}
+	return out
+}
+
+func TestNewBPFGuardValidatesConfiguration(t *testing.T) {
+	g, _ := proxyGuard(t)
+	for _, invalid := range []struct {
+		cidr         netip.Prefix
+		nodeIP, vtep netip.Addr
+		generations  generationStorage
+	}{
+		{netip.Prefix{}, g.nodeIP, g.vtep, g.generations},
+		{netip.MustParsePrefix("fd00::/64"), g.nodeIP, g.vtep, g.generations},
+		{g.serviceCIDR, netip.Addr{}, g.vtep, g.generations},
+		{g.serviceCIDR, g.nodeIP, netip.MustParseAddr("127.0.0.1"), g.generations},
+		{g.serviceCIDR, g.serviceCIDR.Addr(), g.vtep, g.generations},
+		{g.serviceCIDR, g.nodeIP, g.serviceCIDR.Addr(), g.generations},
+		{g.serviceCIDR, g.nodeIP, g.vtep, nil},
+	} {
+		if _, err := NewBPFGuard(invalid.cidr, invalid.nodeIP, invalid.vtep, invalid.generations); err == nil {
+			t.Fatalf("accepted invalid native configuration: %+v", invalid)
+		}
+	}
+	if loader.NativeServiceLease != policyLease {
+		t.Fatal("native Service lease and Pod IP reuse timing disagree")
+	}
 }
 
 func TestProxyPublishesOnlyVerifiedGroups(t *testing.T) {
-	g, nft, current := proxyGuard(t)
+	g, current := proxyGuard(t)
 	f := newDNSFixture()
 	input := policyInputs{tenants: f.tenants, namespaces: f.namespaces, pods: f.pods,
 		services: []*corev1.Service{f.service, f.dns, f.api}, slices: []*discoveryv1.EndpointSlice{f.slice, f.dnsSlice, f.apiSlice}}
@@ -58,30 +96,39 @@ func TestProxyPublishesOnlyVerifiedGroups(t *testing.T) {
 		}
 	}
 	apply()
-	if len(current.frontends) != 4 || len(current.members) != 5 {
+	pods := func() []loader.ServiceFrontend { return frontendsForPath(current, loader.ServicePod) }
+	if len(pods()) != 4 || len(current.Members) != 5 || len(frontendsForPath(current, loader.ServiceHost)) != 3 {
 		t.Fatalf("unexpected selection snapshot %+v", current)
 	}
-	for _, fnt := range current.frontends {
+	for _, fnt := range pods() {
 		// Native clients can use DNS, only the blue client can reach echo,
 		// and only a verified CoreDNS Pod can use the host API.
 		vip := fnt.VIP.String()
-		if fnt.Count != 1 {
+		if fnt.Count != 1 || len(fnt.Targets) != 1 || fnt.Generation != 1 || fnt.Group == 0 {
 			t.Fatalf("unexpected slots for %v", fnt)
 		}
 		for i, local := range f.locals {
 			member := loader.ServiceMember{IP: local.IP, IfIndex: uint32(local.IfIndex), Group: fnt.Group}
 			want := (vip == f.dns.Spec.ClusterIP && i < 3) || (vip == f.service.Spec.ClusterIP && i == 0) || (vip == f.api.Spec.ClusterIP && i == 2)
-			if slices.Contains(current.members, member) != want {
+			if slices.Contains(current.Members, member) != want {
 				t.Fatalf("source %v grant to %s should be %t", local.IP, vip, want)
 			}
 		}
 	}
-	slot := nft.Table.Maps[serviceSlots].FindElement("10.96.0.30", "udp", "90", "0x10000")
-	if slot == nil || !slices.Equal(slot.Value, []string{"10.244.2.7", "9090"}) {
-		t.Fatalf("bad slot: %v", slot)
+	wantSources := []loader.ServiceSource{
+		{IP: f.locals[0].IP, IfIndex: 10, Tenant: "blue", Legacy: true},
+		{IP: f.locals[1].IP, IfIndex: 11, Tenant: "red", Legacy: true},
+		{IP: f.locals[2].IP, IfIndex: 12, Legacy: true},
 	}
-	if len(nft.Table.Maps[hostDNAT+"_targets"].Elements) != 3 {
-		t.Fatal("missing host DNS or API routes")
+	wantVIPs := []loader.ServiceVIP{
+		{IP: netip.MustParseAddr(f.api.Spec.ClusterIP)}, {IP: netip.MustParseAddr(f.dns.Spec.ClusterIP)},
+		{IP: netip.MustParseAddr(f.service.Spec.ClusterIP), Tenant: "blue"},
+	}
+	if !slices.Equal(current.Sources, wantSources) || !slices.Equal(current.VIPs, wantVIPs) {
+		t.Fatalf("unexpected sources or VIP attribution: %+v", current)
+	}
+	if slot := pods()[0].Targets[0]; slot != (loader.ServiceTarget{IP: netip.MustParseAddr("10.244.2.7"), Port: 9090, IfIndex: loader.RemotePodIfIndex}) {
+		t.Fatalf("bad slot: %v", slot)
 	}
 
 	name := types.NamespacedName{Namespace: f.service.Namespace, Name: f.service.Name}
@@ -90,23 +137,23 @@ func TestProxyPublishesOnlyVerifiedGroups(t *testing.T) {
 	// the same filtered tenant policies as the final publication.
 	input.slices = []*discoveryv1.EndpointSlice{f.slice, f.apiSlice}
 	apply()
-	if len(current.frontends) != 0 {
+	if len(pods()) != 0 {
 		t.Fatal("Local or DNS backend survived intermediate withdrawal")
 	}
 	input.slices = append(input.slices, f.dnsSlice)
 	apply()
-	if len(current.frontends) != 3 || w.decisions[name].reason != "no_local_backends" {
+	if len(pods()) != 3 || w.decisions[name].reason != "no_local_backends" {
 		t.Fatal("Local selected remote backend")
 	}
 	f.locals = append(f.locals, LocalPod{UID: "backend", IP: netip.MustParseAddr("10.244.2.7"), IfIndex: 18, IfName: "local"})
 	apply()
-	if len(current.frontends) != 4 || w.decisions[name].reason != "granted" {
-		t.Fatal("verified Local backend missing")
+	if len(pods()) != 4 || w.decisions[name].reason != "granted" || pods()[0].Targets[0].IfIndex != 18 {
+		t.Fatal("verified Local backend missing its CNI binding")
 	}
 	f.service.Spec.SessionAffinity = corev1.ServiceAffinityClientIP
 	apply()
-	if len(current.frontends) != 4 || w.decisions[name].reason != "granted" ||
-		current.frontends[0].AffinityTimeoutSeconds != uint32(corev1.DefaultClientIPServiceAffinitySeconds) {
+	if len(pods()) != 4 || w.decisions[name].reason != "granted" ||
+		pods()[0].AffinityTimeoutSeconds != uint32(corev1.DefaultClientIPServiceAffinitySeconds) {
 		t.Fatal("verified local backend missing default ClientIP affinity")
 	}
 	f.service.Spec.SessionAffinityConfig = &corev1.SessionAffinityConfig{ClientIP: &corev1.ClientIPConfig{}}
@@ -114,10 +161,10 @@ func TestProxyPublishesOnlyVerifiedGroups(t *testing.T) {
 		f.service.Spec.SessionAffinityConfig.ClientIP.TimeoutSeconds = &seconds
 		apply()
 		if seconds > 0 && seconds <= 86400 {
-			if len(current.frontends) != 4 || current.frontends[0].AffinityTimeoutSeconds != uint32(seconds) {
+			if len(pods()) != 4 || pods()[0].AffinityTimeoutSeconds != uint32(seconds) {
 				t.Fatalf("timeout %d was not applied", seconds)
 			}
-		} else if len(current.frontends) != 3 || w.decisions[name].reason != "unsupported_session_affinity" {
+		} else if len(pods()) != 3 || w.decisions[name].reason != "unsupported_session_affinity" {
 			t.Fatalf("invalid timeout %d did not withhold the Service", seconds)
 		}
 	}
@@ -126,14 +173,15 @@ func TestProxyPublishesOnlyVerifiedGroups(t *testing.T) {
 	if err := w.reconcile(t.Context()); err == nil || !w.fenced || w.AttachmentEpoch() != 0 {
 		t.Fatal("worker remained eligible after losing selector map")
 	}
-	if current.frontends == nil || len(current.frontends) != 0 || len(current.members) != 0 || len(nft.Table.Maps[serviceSlots].Elements) != 0 ||
-		len(nft.Table.Maps[hostDNAT+"_targets"].Elements) != 0 {
+	if current.Frontends == nil || len(current.Frontends) != 0 || len(current.Members) != 0 ||
+		len(current.Sources)+len(current.VIPs)+len(current.Nodes) != 0 ||
+		current.CIDR != g.serviceCIDR || current.NodeIP != g.nodeIP || current.VTEP != g.vtep {
 		t.Fatal("fence did not publish an active, empty selection snapshot")
 	}
 }
 
 func TestProxyAffinityTracksAllocationAndBackendIdentity(t *testing.T) {
-	g, nft, current := proxyGuard(t)
+	g, current := proxyGuard(t)
 	f := newPolicyFixture()
 	f.service.Spec.SessionAffinity = corev1.ServiceAffinityClientIP
 	address := &networkingv1.IPAddress{ObjectMeta: metav1.ObjectMeta{Name: f.service.Spec.ClusterIP, UID: "address"},
@@ -150,11 +198,11 @@ func TestProxyAffinityTracksAllocationAndBackendIdentity(t *testing.T) {
 		if err := w.apply(t.Context(), input); err != nil {
 			t.Fatal(err)
 		}
-		if len(current.frontends) != 1 || len(current.members) != 1 || current.members[0].IP != f.locals[0].IP {
+		if len(current.Frontends) != 1 || len(current.Members) != 1 || current.Members[0].IP != f.locals[0].IP {
 			t.Fatalf("unexpected affinity grants: %+v", current)
 		}
-		frontend := current.frontends[0]
-		if frontend.AffinityID == 0 || frontend.Count != uint16(count) || len(frontend.BackendIDs) != count ||
+		frontend := current.Frontends[0]
+		if frontend.AffinityID == 0 || frontend.Count != uint16(count) || len(frontend.Targets) != count || len(frontend.BackendIDs) != count ||
 			slices.Contains(frontend.BackendIDs, 0) {
 			t.Fatalf("invalid affinity metadata: %+v", frontend)
 		}
@@ -170,8 +218,7 @@ func TestProxyAffinityTracksAllocationAndBackendIdentity(t *testing.T) {
 	input.pods = append(input.pods, pod)
 	f.slice.Endpoints = append(f.slice.Endpoints, *ep)
 	moved := apply(2)
-	slot := nft.Table.Maps[serviceSlots].FindElement(f.service.Spec.ClusterIP, "udp", "90", "0x20000")
-	if slot == nil || slot.Value[0] != f.pods[2].Status.PodIP || moved.AffinityID != original.AffinityID ||
+	if moved.Targets[1] != original.Targets[0] || moved.Generation != original.Generation || moved.AffinityID != original.AffinityID ||
 		moved.BackendIDs[1] != original.BackendIDs[0] || moved.BackendIDs[0] == moved.BackendIDs[1] {
 		t.Fatalf("backend identity did not follow its slot: %+v -> %+v", original, moved)
 	}
@@ -182,7 +229,7 @@ func TestProxyAffinityTracksAllocationAndBackendIdentity(t *testing.T) {
 	f.pods[2].UID = "replacement"
 	f.slice.Endpoints[0].TargetRef.UID = "replacement"
 	replaced := apply(1)
-	if replaced.BackendIDs[0] == original.BackendIDs[0] {
+	if replaced.Generation != original.Generation+1 || replaced.BackendIDs[0] == original.BackendIDs[0] {
 		t.Fatal("replacement Pod inherited a binding to the same IP")
 	}
 	f.service.Spec.Ports[0].TargetPort = intstr.FromInt32(9080)
@@ -193,12 +240,12 @@ func TestProxyAffinityTracksAllocationAndBackendIdentity(t *testing.T) {
 	}
 	f.service.UID, f.slice.OwnerReferences[0].UID = "new-service", "new-service"
 	recreated := apply(1)
-	if recreated.AffinityID == retargeted.AffinityID {
+	if recreated.Generation != retargeted.Generation+1 || recreated.AffinityID == retargeted.AffinityID {
 		t.Fatal("recreated Service inherited old affinity")
 	}
 	address.UID = "new-address"
 	reallocated := apply(1)
-	if reallocated.AffinityID == recreated.AffinityID {
+	if reallocated.Generation != recreated.Generation+1 || reallocated.AffinityID == recreated.AffinityID {
 		t.Fatal("reallocated VIP inherited old affinity")
 	}
 	f.tenants[0].UID = "new-tenant"
@@ -209,14 +256,14 @@ func TestProxyAffinityTracksAllocationAndBackendIdentity(t *testing.T) {
 	if err := w.apply(t.Context(), input); err != nil {
 		t.Fatal(err)
 	}
-	if len(current.frontends) != 1 || current.frontends[0].AffinityID != 0 ||
-		current.frontends[0].AffinityTimeoutSeconds != 0 || current.frontends[0].BackendIDs != nil {
+	if len(current.Frontends) != 1 || current.Frontends[0].AffinityID != 0 ||
+		current.Frontends[0].AffinityTimeoutSeconds != 0 || current.Frontends[0].BackendIDs != nil {
 		t.Fatalf("affinity metadata survived disabling ClientIP: %+v", current)
 	}
 }
 
 func TestProxyClientIPExcludesInfrastructureAndNodePorts(t *testing.T) {
-	g, _, current := proxyGuard(t)
+	g, current := proxyGuard(t)
 	host := hostProxyFixture()
 	host.services, host.slices = host.services[1:], host.slices[1:] // only kube-dns and kubernetes
 	for _, input := range []policyInputs{host, nodePortFixture()} {
@@ -234,7 +281,7 @@ func TestProxyClientIPExcludesInfrastructureAndNodePorts(t *testing.T) {
 		if err := w.apply(t.Context(), input); err != nil {
 			t.Fatal(err)
 		}
-		if len(w.last.host) == 0 || len(current.frontends) == 0 {
+		if len(w.last.host) == 0 || len(frontendsForPath(current, loader.ServicePod)) == 0 {
 			t.Fatal("fixture missing expected host and managed frontends")
 		}
 		for _, service := range input.services {
@@ -243,14 +290,14 @@ func TestProxyClientIPExcludesInfrastructureAndNodePorts(t *testing.T) {
 		if err := w.apply(t.Context(), input); err != nil {
 			t.Fatal(err)
 		}
-		if len(w.last.host) != 0 || len(current.frontends) != 0 {
-			t.Fatalf("published unsupported infrastructure or NodePort affinity: %+v, %+v", w.last.host, current.frontends)
+		if len(w.last.host) != 0 || len(current.Frontends) != 0 {
+			t.Fatalf("published unsupported infrastructure or NodePort affinity: %+v, %+v", w.last.host, current.Frontends)
 		}
 	}
 }
 
 func TestProxyBackendSlotsAndIsolation(t *testing.T) {
-	g, nft, current := proxyGuard(t)
+	g, current := proxyGuard(t)
 	f := newPolicyFixture()
 	policies := f.compile()
 	backends := policies[0].Backends
@@ -264,42 +311,50 @@ func TestProxyBackendSlotsAndIsolation(t *testing.T) {
 	if _, err := g.Replace(t.Context(), policy); err != nil {
 		t.Fatal(err)
 	}
-	if len(current.frontends) != 2 || current.frontends[0].Protocol != unix.IPPROTO_UDP || current.frontends[0].Count != 2 ||
-		current.frontends[1].Protocol != unix.IPPROTO_TCP || current.frontends[1].Count != 1 {
+	if len(current.Frontends) != 2 || current.Frontends[0].Protocol != unix.IPPROTO_UDP || current.Frontends[0].Count != 2 ||
+		current.Frontends[1].Protocol != unix.IPPROTO_TCP || current.Frontends[1].Count != 1 {
 		t.Fatalf("bad frontend counts: %+v", current)
 	}
-	if row := nft.Table.Maps[serviceSlots].FindElement("10.96.0.30", "udp", "90", "0x20000"); row == nil || row.Value[0] != other.IP.String() {
-		t.Fatal("missing second backend")
-	}
-	for _, want := range []string{"type nat hook prerouting priority -100", "meta mark set meta mark & 0xf000ffff", "(meta mark & 0xfff0000) map @service_slots", "ct original ip daddr @tenant_service_vips iif . ip saddr vmap @source_tenant_checks"} {
-		if !strings.Contains(nft.Dump(), want) {
-			t.Fatalf("missing proxy rule %q", want)
-		}
+	if !slices.Equal(current.Frontends[0].Targets, []loader.ServiceTarget{
+		{IP: backends[0].IP, Port: backends[0].TargetPort, IfIndex: loader.RemotePodIfIndex},
+		{IP: other.IP, Port: other.TargetPort, IfIndex: loader.RemotePodIfIndex},
+	}) || !slices.Equal(current.Frontends[1].Targets, []loader.ServiceTarget{{IP: tcp.IP, Port: tcp.TargetPort, IfIndex: loader.RemotePodIfIndex}}) {
+		t.Fatalf("incorrect transport-specific target order: %+v", current.Frontends)
 	}
 	// A frontend must never combine the backends of independent groups.
 	policy.Services = append(policy.Services, policies[0])
 	if _, err := g.Replace(t.Context(), policy); err == nil {
 		t.Fatal("accepted conflicting frontend ownership")
 	}
-	policy.Services = policies
-	g.selectBackends = nil
-	if _, err := g.Replace(t.Context(), policy); err != nil {
-		t.Fatal(err)
-	}
-	if nft.Table.Chains[podDNAT] != nil || nft.Table.Chains[hostDNAT] != nil || nft.Table.Maps[serviceSlots] != nil {
-		t.Fatal("kube-proxy mode retained translation hooks")
-	}
 }
 
 func TestPodNodePortDeniedBeforeMasquerade(t *testing.T) {
-	g, nft, _ := proxyGuard(t)
+	g, current := proxyGuard(t)
 	input := nodePortFixture()
 	policy := Policy{host: compileHostProxy(g.serviceCIDR, input), nodeIPs: []netip.Addr{input.nodeIP, netip.MustParseAddr("192.0.2.33")}}
 	if _, err := g.Replace(t.Context(), policy); err != nil {
 		t.Fatal(err)
 	}
-	if nft.Table.Sets["proxy_nodes"].FindElement("192.0.2.33") == nil || nft.Table.Sets["external_ports"].FindElement("31443") == nil ||
-		!strings.Contains(nft.Table.Chains[guardAuthorize].Rules[1].Rule, "ip daddr @proxy_nodes tcp dport @external_ports counter drop") {
-		t.Fatal("managed Pod can use another node's API NodePort via general egress")
+	frontends := frontendsForPath(current, loader.ServiceNodePort)
+	if !slices.Equal(current.Nodes, policy.nodeIPs) || len(frontends) != 1 || frontends[0].VIP != input.nodeIP ||
+		frontends[0].Port != 31443 || frontends[0].Protocol != unix.IPPROTO_TCP || len(current.Members) != 0 {
+		t.Fatalf("missing node or NodePort denial inputs: %+v", current)
+	}
+}
+
+func TestProxyEgressRequiresExactSource(t *testing.T) {
+	g, current := proxyGuard(t)
+	source := Source{IP: netip.MustParseAddr("10.244.1.5"), IfIndex: 12, IfName: "syncer"}
+	other := Source{IP: source.IP, IfIndex: 33, IfName: "stale"}
+	api := netip.MustParseAddrPort("192.0.2.10:6443")
+	policy := Policy{Sources: []Source{source}, LegacyEgress: []Source{other}, HostAPI: []HostAPIClient{
+		{Source: source, Destination: api},
+		{Source: other, Destination: netip.MustParseAddrPort("192.0.2.11:6443")},
+	}}
+	if _, err := g.Replace(t.Context(), policy); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(current.Sources, []loader.ServiceSource{{IP: source.IP, IfIndex: 12, API: api}}) {
+		t.Fatalf("stale attachment changed the egress grant: %+v", current.Sources)
 	}
 }

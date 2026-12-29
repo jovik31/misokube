@@ -34,11 +34,22 @@ expect workflow_dispatch full "$both"
 expect push smoke "$both"
 expect merge_group smoke "$both"
 for path in hack/e2e/kind-nodeport.py hack/e2e/kind-proxy-config.py hack/e2e/kind-nftables.py \
-            hack/e2e/kind-ebpf.py hack/e2e/kind-runtime.py hack/e2e/kind-agent-recovery.py; do
+            hack/e2e/kind-ebpf.py hack/e2e/kind-runtime.py hack/e2e/kind-agent-recovery.py \
+            hack/e2e/service_status.py pkg/ebpf/loader/service_status.go pkg/ebpf/loader/service_nat.go \
+            pkg/ebpf/bpf/service_nat.h pkg/ebpf/bpf/tc_router.c pkg/ebpf/loader/tcnative_x86_bpfel.o \
+            internal/servicepolicy/podproxy.go internal/servicepolicy/hostproxy.go; do
+    mkdir -p "$(dirname "$path")"
     touch "$path"
     expect pull_request full "$both"
     git rm -q -f "$path"
 done
+touch hack/e2e/test_service_status.py
+expect pull_request integration "$both"
+git rm -q -f hack/e2e/test_service_status.py
+mkdir -p pkg/ebpf/loader
+touch pkg/ebpf/loader/service_nat_test.go
+expect pull_request integration "[$core]"
+git rm -q -f pkg/ebpf/loader/service_nat_test.go
 touch internal/core_test.go README.md
 expect pull_request integration "[$core]"
 git mv internal/core_test.go tenant-api/tenant-api/api_test.go

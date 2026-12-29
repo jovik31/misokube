@@ -77,7 +77,8 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 	if err != nil {
 		return err
 	}
-	if _, err := noderouting.VTEPAddress(nodePodCIDR); err != nil {
+	vtep, err := noderouting.VTEPAddress(nodePodCIDR)
+	if err != nil {
 		return fmt.Errorf("derive local VTEP address: %w", err)
 	}
 	serviceCIDR, err := resolveServiceCIDR(ctx, kubeClient.NetworkingV1().ServiceCIDRs(),
@@ -143,19 +144,33 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 		}
 	}
 	routingConfig := noderouting.DefaultConfig(cfg.mtu)
-	serviceGuard, err := servicepolicy.NewGuard(serviceCIDR, servicePodInterfaceGroup, routingConfig.InterfaceName, stateStore)
+	var serviceGuard *servicepolicy.Guard
+	var nodeIP netip.Addr
+	if cfg.kubeProxyMode == "none" {
+		nodeIP, err = nodewatcher.NodeInternalIPv4(node)
+		if err != nil {
+			return err
+		}
+		loader.EnableNativeServices()
+		serviceGuard, err = servicepolicy.NewBPFGuard(serviceCIDR, nodeIP, vtep.Addr(), stateStore)
+	} else {
+		if err := loader.ReplaceServiceSelectors(nil, nil); err != nil {
+			return fmt.Errorf("disable eBPF Service selection: %w", err)
+		}
+		serviceGuard, err = servicepolicy.NewGuard(serviceCIDR, servicePodInterfaceGroup, routingConfig.InterfaceName, stateStore)
+	}
 	if err != nil {
 		return fmt.Errorf("create Service guard: %w", err)
 	}
-	if cfg.kubeProxyMode == "none" {
-		serviceGuard.EnableServiceProxy()
-		logger.Info("enabling tenant-aware eBPF Service selection", "serviceCIDR", serviceCIDR)
-	} else if err := loader.ReplaceServiceSelectors(nil, nil); err != nil {
-		return fmt.Errorf("disable eBPF Service selection: %w", err)
-	}
-	// Replace any rules left by a previous process before restoring Pod veths.
+	// Fence surviving hooks before restoring any interface or accepting ADDs.
 	if _, err := serviceGuard.Replace(ctx, servicepolicy.Policy{}); err != nil {
 		return fmt.Errorf("install deny-only Service guard: %w", err)
+	}
+	if cfg.kubeProxyMode == "none" {
+		if err := loader.EnsureServiceHooks(serviceCIDR, nodeIP); err != nil {
+			return fmt.Errorf("attach eBPF Service hooks: %w", err)
+		}
+		logger.Info("attached tenant-aware eBPF Service routing", "serviceCIDR", serviceCIDR)
 	}
 	if err := loader.ReplaceDNSBackends(nil); err != nil {
 		return fmt.Errorf("clear DNS backend identities: %w", err)
@@ -389,7 +404,6 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 		}
 	}
 
-	vtep, _ := noderouting.VTEPAddress(nodePodCIDR)
 	logger.Info(
 		"daemon started",
 		"node", cfg.nodeName,

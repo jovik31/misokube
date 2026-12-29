@@ -40,14 +40,16 @@ const (
 	vxlanIngressMark uint32 = 1 << 28
 )
 
-// Guard checks Service grants after backend selection and verifies
-// Linux forwarding for TC-authorized Pod traffic.
+// Guard publishes the Service policy to the native TC datapath or the
+// post-DNAT guard used with kube-proxy.
 type Guard struct {
 	nft               knftables.Interface
 	serviceCIDR       netip.Prefix
 	podInterfaceGroup uint32
 	vxlanInterface    string
 	generations       generationStorage
+	nodeIP            netip.Addr
+	vtep              netip.Addr
 	selectBackends    selectorPublisher
 	checkSelectors    func() error
 }
@@ -73,7 +75,7 @@ func NewGuard(serviceCIDR netip.Prefix, podInterfaceGroup uint32, vxlanInterface
 		vxlanInterface: vxlanInterface, generations: generations}, nil
 }
 
-// Replace installs the complete current snapshot in one nftables transaction.
+// Replace installs the complete current snapshot in one publication.
 // An empty snapshot denies managed Pod access to Service frontends and drops
 // tracked Service replies until the Kubernetes caches have reconciled. The
 // returned VIPs were withheld because their generation space was exhausted.
@@ -125,6 +127,13 @@ func (g *Guard) Replace(ctx context.Context, policy Policy) (map[string]struct{}
 		}
 	}
 
+	if g.selectBackends != nil {
+		if err := g.replaceNative(ctx, policy, generations); err != nil {
+			return nil, err
+		}
+		return exhausted, nil
+	}
+
 	tx := g.nft.NewTransaction()
 	// Ensure the table exists before deleting it, then recreate it in the same
 	// transaction so withdrawn sets and elements cannot survive a reconciliation.
@@ -161,17 +170,6 @@ func (g *Guard) Replace(ctx context.Context, policy Policy) (map[string]struct{}
 	tx.Add(&knftables.Rule{Chain: authorizeRequest, Rule: "jump " + guardGeneration})
 	tx.Add(&knftables.Rule{Chain: authorizeRequest, Rule: "counter return"})
 	g.addLocalBackendPolicy(tx, policy.Services)
-	var selectors serviceSelectors
-	if g.selectBackends != nil {
-		selectors, err = g.addPodProxy(tx, policy.Services)
-		if err != nil {
-			return nil, err
-		}
-		if err := g.addHostProxy(ctx, tx, policy.host); err != nil {
-			return nil, err
-		}
-		blockPodNodePorts(tx, policy.nodeIPs, policy.host)
-	}
 	g.addLocalServiceReplies(tx, policy.Sources)
 	tx.Add(&knftables.Rule{
 		Chain: guardPreroute,
@@ -206,14 +204,6 @@ func (g *Guard) Replace(ctx context.Context, policy Policy) (map[string]struct{}
 	tx.Add(&knftables.Rule{Chain: guardReplies, Rule: "goto " + dropReplyGrant})
 	if err := g.nft.Run(ctx, tx); err != nil {
 		return nil, fmt.Errorf("service guard: replace nftables policy: %w", err)
-	}
-	// Publish only after the new guard is enforcing the full tuples. A
-	// packet carrying an old slot can only select a currently allowed row.
-	// The empty deny-only transaction also runs if the BPF pin is lost.
-	if g.selectBackends != nil {
-		if err := g.selectBackends(selectors.frontends, selectors.members); err != nil {
-			return nil, fmt.Errorf("publish eBPF Service selectors: %w", err)
-		}
 	}
 	return exhausted, nil
 }
@@ -285,13 +275,16 @@ func (g *Guard) addLocalBackendPolicy(tx *knftables.Transaction, policies []Tena
 
 // Renew refreshes the kernel lease without resetting the packet counters.
 func (g *Guard) Renew(ctx context.Context, sources []Source) error {
-	tx := g.nft.NewTransaction()
 	if g.selectBackends != nil {
-		if err := g.checkSelectors(); err != nil {
-			return fmt.Errorf("check eBPF Service selectors: %w", err)
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		renewHostProxy(tx)
+		if err := g.checkSelectors(); err != nil {
+			return fmt.Errorf("renew native Service policy: %w", err)
+		}
+		return nil
 	}
+	tx := g.nft.NewTransaction()
 	tx.Flush(&knftables.Set{Name: sourceLeaseSet})
 	addFreshSources(tx, sources)
 	return g.nft.Run(ctx, tx)

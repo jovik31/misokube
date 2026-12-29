@@ -23,7 +23,7 @@ func (w *Watcher) reconcileAll(ctx context.Context) error {
 	if err != nil || cidr != w.localPodCIDR || node.UID != w.localNodeUID || node.DeletionTimestamp != nil {
 		return fmt.Errorf("local Node identity or PodCIDR changed")
 	}
-	underlay, err := nodeInternalIPv4(node)
+	underlay, err := NodeInternalIPv4(node)
 	if err != nil {
 		return err
 	}
@@ -107,7 +107,7 @@ func remoteNodeFor(node *corev1.Node) (noderouting.RemoteNode, bool, error) {
 	if err != nil {
 		return noderouting.RemoteNode{}, false, err
 	}
-	underlayIP, err := nodeInternalIPv4(node)
+	underlayIP, err := NodeInternalIPv4(node)
 	if err != nil {
 		return noderouting.RemoteNode{}, false, err
 	}

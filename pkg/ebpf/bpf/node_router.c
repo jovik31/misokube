@@ -56,6 +56,10 @@ struct {
     __uint(pinning, LIBBPF_PIN_BY_NAME);
 } tc_podIDs SEC(".maps");
 
+#ifdef MISOKUBE_NATIVE
+#include "service_entry.h"
+#endif
+
 static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 direction)
 {
 #ifdef MISOKUBE_SERVICE_REPLIES
@@ -111,12 +115,15 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
     struct veth_tenant *dst_info = bpf_map_lookup_elem(&tc_podIDs, &iph->daddr);
 
 #ifdef MISOKUBE_SERVICE_REPLIES
+#ifndef MISOKUBE_NATIVE
     if (dst_info && dst_info->veth_ifindex != (__u32)-1 && l4_valid &&
         is_authorized_service_reply(skb, iph, src_port, dst_port))
         return TC_ACT_OK;
 
+#endif
     struct veth_tenant *src_info = bpf_map_lookup_elem(&tc_podIDs, &iph->saddr);
     if (is_dns_backend(iph->saddr)) {
+#ifndef MISOKUBE_NATIVE
         // A host-network client has no Pod entry. Require a reply to the
         // host's own DNS translation, never an unsolicited backend packet.
         if (!dst_info && src_info && src_info->veth_ifindex == (__u32)-1 &&
@@ -124,6 +131,7 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
             is_dns_port(iph, src_port) && active_service_selectors() &&
             is_marked_reply(skb, iph, src_port, dst_port, HOST_PROXY_MASK, HOST_PROXY_MARK))
             return TC_ACT_OK;
+#endif
         return drop_service_traffic(stats);
     }
 
@@ -183,8 +191,13 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
 SEC("tc/ingress")
 int tc_node_ingress(struct __sk_buff *skb)
 {
+#ifdef MISOKUBE_NATIVE
+    int service = svc_ingress(skb, FROM_TUNNEL);
+    if (service >= 0)
+        return service;
+#endif
     int action = tc_firewall_core(skb, DIR_INGRESS);
-#ifdef MISOKUBE_SERVICE_REPLIES
+#if defined(MISOKUBE_SERVICE_REPLIES) && !defined(MISOKUBE_NATIVE)
     // The local nftables prerouting hook rejects tunnel packets if this
     // program disappears. Keep this in sync with vxlanIngressMark.
     if (action == TC_ACT_OK)

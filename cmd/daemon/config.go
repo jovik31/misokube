@@ -92,7 +92,7 @@ func parseConfig() config {
 	)
 
 	flag.StringVar(&cfg.kubeProxyMode, "kube-proxy-mode", os.Getenv("MISOKUBE_KUBE_PROXY_MODE"),
-		"set none on a cluster without kube-proxy to enable tenant-aware eBPF Service selection")
+		"set none on a cluster without kube-proxy to enable tenant-aware eBPF Service routing")
 	flag.BoolVar(&cfg.checkReady, "check-ready", false, "check local CNI admission readiness and exit")
 	flag.Parse()
 	return cfg

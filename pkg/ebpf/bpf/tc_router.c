@@ -41,6 +41,11 @@ struct {
     __uint(pinning, LIBBPF_PIN_BY_NAME);
 } tc_vxlan_ifindex SEC(".maps");
 
+#ifdef MISOKUBE_NATIVE
+#define MISOKUBE_NATIVE_POD
+#include "service_entry.h"
+#endif
+
 static __always_inline int redirect_offnode_neigh(struct __sk_buff *skb,
                                                   struct iphdr *iph)
 {
@@ -139,20 +144,21 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
     if (selectors && !same_service_tenant(my_tenant, src_info->tenant))
         return drop_service_traffic(stats);
 
+#ifndef MISOKUBE_NATIVE
     // Local Service replies go through the client's conntrack entry. Require
     // the assigned source address to have arrived on its own host-side veth.
     if (dst_info && dst_info->veth_ifindex != (__u32)-1 &&
         l4_valid && is_authorized_service_reply(skb, iph, src_port, dst_port))
         return TC_ACT_OK;
 
+#endif
     // DNS requests must use the VIP and the host Service guard. tc_router sees
     // the VIP before DNAT, so a CoreDNS Pod address here is a direct request.
     if (is_dns_backend(iph->daddr))
         return drop_service_traffic(stats);
 
     if (dst_info && is_dns_backend(iph->saddr)) {
-        // A remote CoreDNS reply has no Service conntrack entry on the backend
-        // node. The client node requires its authorized reply mark on ingress.
+        // Remote CoreDNS replies are translated and verified on the client node.
         if (is_service_default_tenant(src_info->tenant) &&
             dst_info->veth_ifindex == (__u32)-1 && l4_valid && is_dns_port(iph, src_port))
             return redirect_offnode_neigh(skb, iph);
@@ -165,8 +171,7 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
         if (!same_service_tenant(my_tenant, dst_info->tenant) ||
             !is_current_direct_pair(iph, my_tenant))
             return drop_service_traffic(stats);
-        // Linux must see direct and Service flows for NAT to assign unique
-        // reply tuples when a client reuses a port for the same backend.
+        // Mark validated direct flows before normal Linux forwarding.
         if (is_tcp_or_udp(iph)) {
             if (bpf_skb_change_type(skb, 0) < 0)
                 return drop_service_traffic(stats);
@@ -190,10 +195,12 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
     }
 
 #ifdef MISOKUBE_SERVICE_REPLIES
+#ifndef MISOKUBE_NATIVE
     // Only on the Linux path, after the Pod IP and ingress interface check.
     // A zero slot leaves an untranslated VIP for the Service guard to deny.
     if (selectors && l4_valid && src_port && dst_port)
         select_service_slot(skb, selectors, iph, data_end, dst_port);
+#endif
 #endif
     return TC_ACT_OK;
 
@@ -203,16 +210,25 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
 SEC("tc/ingress")
 int tc_firewall_ingress(struct __sk_buff *skb)
 {
+#ifdef MISOKUBE_NATIVE
+    int action = svc_ingress(skb, FROM_POD);
+    if (action >= 0)
+        return action;
+#endif
     return tc_firewall_core(skb, DIR_INGRESS);
 }
 
 SEC("tc/egress")
 int tc_firewall_egress(struct __sk_buff *skb)
 {
+#ifdef MISOKUBE_NATIVE
+    return svc_ingress(skb, TO_POD);
+#else
     // Routing/isolation decisions are enforced on ingress.
     // Keeping egress passive avoids veth recirculation artifacts.
     (void)skb;
     return TC_ACT_OK;
+#endif
 }
 
 char _license[] SEC("license") = "GPL";

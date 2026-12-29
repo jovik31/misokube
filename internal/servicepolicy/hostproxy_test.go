@@ -1,21 +1,21 @@
 package servicepolicy
 
 import (
-	"fmt"
 	"net/netip"
-	"strings"
+	"slices"
 	"testing"
 
-	filestore "github/misokube/pkg/store/file"
+	"github/misokube/pkg/ebpf/loader"
 	"github/misokube/pkg/tenantmeta"
+	"golang.org/x/sys/unix"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
-	"sigs.k8s.io/knftables"
 )
 
 var hostProxyCIDR = netip.MustParsePrefix("10.96.0.0/16")
@@ -174,29 +174,21 @@ func TestOnlyRegisteredHTTPSNodePort(t *testing.T) {
 	}
 }
 
-func TestHostProxyNATLeaseAndRevocation(t *testing.T) {
-	state, err := filestore.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
+func TestHostProxyLeaseAndRevocation(t *testing.T) {
+	g, current := proxyGuard(t)
+	renewals := 0
+	g.checkSelectors = func() error {
+		renewals++
+		return nil
 	}
-	t.Cleanup(func() { _ = state.Close() })
-	nft := knftables.NewFake(knftables.IPv4Family, guardTable)
-	g := &Guard{nft: nft, serviceCIDR: hostProxyCIDR, podInterfaceGroup: 42, vxlanInterface: "vxlan0", generations: state}
 	replace := func(host hostProxyPolicy) {
 		t.Helper()
-		tx := nft.NewTransaction()
-		tx.Add(&knftables.Table{})
-		tx.Delete(&knftables.Table{})
-		tx.Add(&knftables.Table{})
-		if err := g.addHostProxy(t.Context(), tx, host); err != nil {
-			t.Fatal(err)
-		}
-		if err := nft.Run(t.Context(), tx); err != nil {
+		if _, err := g.Replace(t.Context(), Policy{host: host}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	input := nodePortFixture()
-	publish := func(generation int) {
+	publish := func(generation uint32) {
 		t.Helper()
 		policy := compileHostProxy(hostProxyCIDR, input)
 		host := hostProxyFixture()
@@ -205,44 +197,94 @@ func TestHostProxyNATLeaseAndRevocation(t *testing.T) {
 			policy[k] = v
 		}
 		replace(policy)
-		mark := nodePortMark | uint32(generation)<<generationShift
-		check := fmt.Sprintf("host_mark_%x", mark)
-		grant := nft.Table.Maps[hostGrants].FindElement("172.18.0.3", "tcp", "31443", "10.244.2.7", "8443")
-		if len(nft.Table.Maps[hostDNAT+"_targets"].Elements) != 3 || len(nft.Table.Maps[nodePortDNAT+"_targets"].Elements) != 1 ||
-			grant == nil || len(grant.Value) != 1 || grant.Value[0] != "goto "+check {
-			t.Fatalf("wrong frontend or generation: %s", nft.Dump())
+		hosts := frontendsForPath(current, loader.ServiceHost)
+		edge := frontendsForPath(current, loader.ServiceNodePort)
+		if len(hosts) != 3 || len(edge) != 1 || len(current.Members) != 0 || len(current.Frontends) != 4 {
+			t.Fatalf("unexpected host grants: %+v", current)
 		}
-		rules := nft.Table.Chains[check].Rules
-		if len(rules) != 2 || rules[0].Rule != fmt.Sprintf("ct mark & %#x == %#x counter return", proxyMarkMask, mark) ||
-			rules[1].Rule != "counter drop" {
-			t.Fatalf("mark check did not require exact match: %s", nft.Dump())
+		if f := edge[0]; f.VIP != input.nodeIP || f.Protocol != unix.IPPROTO_TCP || f.Port != 31443 ||
+			f.Generation != generation || f.Group != 0 || f.Count != 1 ||
+			!slices.Equal(f.Targets, []loader.ServiceTarget{{IP: netip.MustParseAddr("10.244.2.7"), Port: 8443, IfIndex: loader.RemotePodIfIndex}}) {
+			t.Fatalf("wrong NodePort or generation: %+v", f)
+		}
+		for _, f := range hosts {
+			if f.Group != 0 || f.Generation != 1 || int(f.Count) != len(f.Targets) {
+				t.Fatalf("invalid host grant: %+v", f)
+			}
+			if f.Port == dnsPort && !slices.Equal(f.Targets, []loader.ServiceTarget{
+				{IP: netip.MustParseAddr("10.244.0.10"), Port: 53, IfIndex: loader.RemotePodIfIndex},
+				{IP: netip.MustParseAddr("10.244.1.8"), Port: 53, IfIndex: loader.RemotePodIfIndex},
+			}) {
+				t.Fatalf("wrong host DNS targets: %+v", f)
+			}
 		}
 	}
 	publish(1)
-	for _, rule := range []string{
-		"meta iifgroup 42 return", "iifname \"vxlan0\" return", "masquerade", "dnat to 10.244.2.7:8443",
-		"numgen random mod 2 == 0", "meta l4proto @fresh_host_proxy", "ct reply proto-src vmap @host_proxy_grants", "verify_host_proxy counter drop",
-	} {
-		if !strings.Contains(nft.Dump(), rule) {
-			t.Fatalf("missing %q: %s", rule, nft.Dump())
-		}
-	}
-	tx := nft.NewTransaction()
-	renewHostProxy(tx)
-	if err := nft.Run(t.Context(), tx); err != nil {
-		t.Fatal(err)
-	}
-	if len(nft.Table.Sets[hostLease].Elements) != 2 || *nft.Table.Sets[hostLease].Timeout != policyLease {
-		t.Fatal("proxy lease renewal failed")
+	if err := g.Renew(t.Context(), nil); err != nil || renewals != 1 {
+		t.Fatalf("proxy lease renewal count %d, error %v", renewals, err)
 	}
 	replace(nil)
-	if len(nft.Table.Maps[hostGrants].Elements) != 0 || len(nft.Table.Maps[nodePortDNAT+"_targets"].Elements) != 0 ||
-		!strings.Contains(nft.Dump(), "jump verify_host_proxy") {
-		t.Fatalf("withdrawal still permits tracked traffic: %s", nft.Dump())
+	if len(current.Frontends) != 0 || len(current.Members) != 0 || renewals != 1 {
+		t.Fatalf("withdrawal preserved a listener or renewed its lease: %+v", current)
 	}
 	input.addresses[0].UID = "renewed"
 	publish(2)
 	input.pods[0].UID = "replacement"
 	input.slices[0].Endpoints[0].TargetRef.UID = "replacement"
 	publish(3)
+}
+
+func TestProxyBindsHostTargetsToExactLocalPod(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		input   policyInputs
+		path    uint8
+		backend string
+		count   int
+	}{
+		{"CoreDNS", hostProxyFixture(), loader.ServiceHost, "10.244.0.10", 2},
+		{"vCluster", nodePortFixture(), loader.ServiceNodePort, "10.244.2.7", 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			g, current := proxyGuard(t)
+			ip := netip.MustParseAddr(test.backend)
+			local := LocalPod{IP: ip, IfIndex: 18, IfName: "local"}
+			for _, pod := range test.input.pods {
+				if pod.Status.PodIP == test.backend {
+					local.UID = pod.UID
+				}
+			}
+			w, err := newWatcher(klog.Background(), g.serviceCIDR, nil, nil, func() []LocalPod { return []LocalPod{local} },
+				g, func([]netip.Addr) error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.proxy = true
+			check := func(want uint32) {
+				t.Helper()
+				if err := w.apply(t.Context(), test.input); err != nil {
+					t.Fatal(err)
+				}
+				found := 0
+				for _, f := range frontendsForPath(current, test.path) {
+					for _, target := range f.Targets {
+						if target.IP == ip {
+							found++
+							if target.IfIndex != want {
+								t.Fatalf("got target %+v, want interface %d", target, want)
+							}
+						} else if target.IfIndex != 0 && target.IfIndex != loader.RemotePodIfIndex {
+							t.Fatalf("unrelated target acquired local interface: %+v", target)
+						}
+					}
+				}
+				if found != test.count {
+					t.Fatalf("got %d matching targets, want %d", found, test.count)
+				}
+			}
+			check(18)
+			local.UID = "replacement"
+			check(loader.RemotePodIfIndex)
+		})
+	}
 }

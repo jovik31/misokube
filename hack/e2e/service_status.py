@@ -1,0 +1,50 @@
+"""Read evidence from the NodeAgent's pinned eBPF Service maps in kind labs."""
+
+import ipaddress
+import json
+import re
+
+
+CRICTL = ("crictl", "--runtime-endpoint", "unix:///run/containerd/containerd.sock")
+COUNTERS = ("authorize_service_request", "drop_tenant_mismatch", "drop_unknown_vip")
+
+
+def proxy_free(daemonset):
+    containers = daemonset["spec"]["template"]["spec"]["containers"]
+    agent, = (container for container in containers if container["name"] == "daemon")
+    modes = [env.get("value") for env in agent.get("env", []) if env["name"] == "MISOKUBE_KUBE_PROXY_MODE"]
+    if modes not in ([], ["none"], ["iptables"], ["nftables"], ["auto"]):
+        raise ValueError(f"unexpected NodeAgent proxy mode {modes}")
+    return modes == ["none"]
+
+
+def agent_container(pod):
+    agent, = (c for c in pod["status"]["containerStatuses"] if c["name"] == "daemon")
+    match = re.fullmatch(r"containerd://([0-9a-f]{64})", agent["containerID"])
+    if not match or "running" not in agent["state"]:
+        raise ValueError("expected a running kind NodeAgent container")
+    return match[1]
+
+
+def parse_status(raw):
+    # Missing maps, failed reads and uninitialized snapshots must never
+    # count as withdrawal of a Service or a worker's source permissions.
+    status = json.loads(raw)
+    if (status["mode"] != "ebpf" or type(status["mapID"]) is not int or status["mapID"] <= 0
+            or type(status["leaseActive"]) is not bool or type(status["leaseSeconds"]) is not int
+            or not 1 <= status["leaseSeconds"] <= 90):
+        raise ValueError("expected pinned eBPF Service maps with a bounded lease")
+    if (not isinstance(status["generations"], dict) or not isinstance(status["sources"], list)
+            or not isinstance(status["hostFrontends"], list) or not isinstance(status["flows"], list)
+            or not isinstance(status["counters"], dict)):
+        raise ValueError("incomplete eBPF Service snapshot")
+    for ip in (*status["generations"], *status["sources"]):
+        if not isinstance(ip, str) or str(ipaddress.IPv4Address(ip)) != ip:
+            raise ValueError(f"unexpected eBPF Service address {ip!r}")
+    if any(type(g) is not int or g <= 0 for g in status["generations"].values()):
+        raise ValueError("invalid eBPF Service generation")
+    for name in COUNTERS:
+        value = status["counters"][name]
+        if type(value) is not int or value < 0:
+            raise ValueError(f"invalid eBPF Service counter {name}")
+    return status

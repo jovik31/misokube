@@ -29,7 +29,7 @@ func NewPodPolicy(
 	return newPodPolicy(ifaceName, tenantName, false)
 }
 
-// NewServicePodPolicy also passes authorized Service replies to Linux conntrack.
+// NewServicePodPolicy enables the selected Service datapath on a Pod veth.
 func NewServicePodPolicy(ifaceName, tenantName string) (*PodPolicy, error) {
 	return newPodPolicy(ifaceName, tenantName, true)
 }

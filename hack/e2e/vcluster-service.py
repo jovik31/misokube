@@ -14,9 +14,12 @@ import tempfile
 import time
 import uuid
 
+from service_status import CRICTL, agent_container, parse_status, proxy_free
+
 
 COLORS = ("blue", "red")
 PLATFORM_NAMESPACE = "default"
+BPF_SERVICES = False
 TENANT = "misokube.com/tenant"
 OBJECT_NAME = "vcluster.loft.sh/object-name"
 OBJECT_NAMESPACE = "vcluster.loft.sh/object-namespace"
@@ -26,19 +29,26 @@ BASE_CASES = tuple(f"S{number}" for number in range(1, 13)) + ("D1", "D2", "D3",
 LIFECYCLE_CASES = ("L1", "L2", "L3", "L4")
 PROBE_IMAGE = "python:3.12-alpine"
 STREAM_ECHO = """
+import os
 import socketserver
 import threading
+
+def record(data, peer):
+    line = data + b"\\n"
+    if b"-D5-" in data:
+        line += data + f" from {peer[0]}:{peer[1]}\\n".encode()
+    os.write(1, line)
 
 class Datagram(socketserver.BaseRequestHandler):
     def handle(self):
         data, server = self.request
-        print(data.decode(), flush=True)
+        record(data, self.client_address)
         server.sendto(data, self.client_address)
 
 class Stream(socketserver.BaseRequestHandler):
     def handle(self):
         while data := self.request.recv(256):
-            print(data.decode(), flush=True)
+            record(data, self.client_address)
             self.request.sendall(data)
 
 with socketserver.ThreadingUDPServer(("0.0.0.0", 18080), Datagram) as udp:
@@ -275,9 +285,10 @@ def apply(cluster, items):
 
 
 def create_fixtures():
+    echo = STREAM_ECHO if BPF_SERVICES else fixture.ECHO
     for color in COLORS:
-        pods = [pod("client", WORKERS[0]), pod("local", WORKERS[0], echo=True),
-                pod("remote", WORKERS[1], echo=True)]
+        pods = [pod("client", WORKERS[0]), pod("local", WORKERS[0], program=echo),
+                pod("remote", WORKERS[1], program=echo)]
         kube(color, "create", "namespace", NS)
         CREATED_NAMESPACES.append(color)
         kube(color, "-n", NS, "create", "serviceaccount", "probe")
@@ -346,9 +357,13 @@ def app(source, address, protocol, tag, port=8080, *, client="client"):
     return exec_probe(source, fixture.CLIENT, protocol, address, str(port), tag, "2", client=client)
 
 
-def received(color, backend, tag):
+def backend_logs(color, backend):
     name = find_host(color, "pods", backend)["metadata"]["name"]
-    return tag in kube("host", "-n", host_ns(color), "logs", name).splitlines()
+    return kube("host", "-n", host_ns(color), "logs", name).splitlines()
+
+
+def received(color, backend, tag):
+    return tag in backend_logs(color, backend)
 
 
 def check_app(source, owner, backend, address, tag, allowed, port=8080, *, client="client"):
@@ -389,12 +404,40 @@ def daemon_kube(node, operation, *args):
     return kube("host", "-n", PLATFORM_NAMESPACE, operation, daemon[0], "-c", "daemon", *args)
 
 
+def daemon_exec(node, *args, container=None):
+    if container:
+        # During L2 the worker cannot reach the API to authenticate
+        # kubectl exec. Use its original running container via the local CRI.
+        return command(("docker", "exec", node, *CRICTL, "exec", container, *args), timeout=4)
+    return daemon_kube(node, "exec", "--", *args)
+
+
+def bpf_status(node, container=None):
+    status = parse_status(daemon_exec(node, "/daemon", "--service-status", container=container))
+    if not container and not status["leaseActive"]:
+        raise RuntimeError(f"inactive eBPF Service lease on {node}")
+    return status
+
+
 def list_guard(node):
+    if BPF_SERVICES:
+        return json.dumps(bpf_status(node), indent=2)
     return daemon_kube(node, "exec", "--", "nft", "list", "table", "ip", "misokube_service")
+
+
+def save_guard(node, phase, container=None):
+    if BPF_SERVICES:
+        status = bpf_status(node, container)
+        (ROOT / f"{phase}-bpf.json").write_text(json.dumps(status, indent=2) + "\n")
+        return status
+    (ROOT / f"{phase}-nftables.txt").write_text(list_guard(node) + "\n")
 
 
 def measure_service_counters(case, probe, *chains):
     def snapshot():
+        if BPF_SERVICES:
+            status = bpf_status(WORKERS[0])
+            return status["mapID"], {name: status["counters"][name] for name in chains}
         table = json.loads(daemon_kube(WORKERS[0], "exec", "--", "nft", "-j", "-a", "list", "table",
                                        "ip", "misokube_service"))["nftables"]
         counts = {name: 0 for name in chains}
@@ -431,6 +474,8 @@ def has_grant(node, address):
 
 
 def service_generation(node, address):
+    if BPF_SERVICES:
+        return bpf_status(node)["generations"].get(address)
     rules = daemon_kube(node, "exec", "--", "nft", "list", "map",
                         "ip", "misokube_service", "service_generations")
     match = re.search(rf"\b{re.escape(address)}\s*:\s*goto generation_(\d+)\b", rules)
@@ -484,7 +529,9 @@ def wrong_backend():
     try:
         apply("host", [obj])
         wait_for("withdraw blue grant", lambda: not has_grant(WORKERS[0], blue_vip))
-        (ROOT / "S7-withdrawn-nftables.txt").write_text(list_guard(WORKERS[0]) + "\n")
+        withdrawn = save_guard(WORKERS[0], "S7-withdrawn")
+        if BPF_SERVICES and blue_vip in withdrawn["generations"]:
+            raise RuntimeError(f"invalid EndpointSlice left an eBPF grant for {blue_vip}")
 
         decision = wait_for_service_decision(blue, "invalid_endpointslice_ownership")
         (ROOT / "S7-nodeagent.log").write_text(decision + "\n")
@@ -510,13 +557,16 @@ def service_delete():
     check_app("blue", "blue", "local", address, "S8-baseline", True)
     kube("blue", "-n", NS, "delete", "service", name)
     wait_for("withdraw deleted Service grant", lambda: not has_grant(WORKERS[0], address))
-    return [f"{address} disappeared from nftables after deleting virtual Service",
+    if BPF_SERVICES and address in save_guard(WORKERS[0], "S8-deleted")["generations"]:
+        raise RuntimeError(f"deleted VIP {address} still has an eBPF grant")
+    datapath = "the pinned eBPF policy" if BPF_SERVICES else "nftables"
+    return [f"{address} disappeared from {datapath} after deleting virtual Service",
             *check_app("blue", "blue", "local", address, "S8-deleted", False)]
 
 
 def restart_agents():
     state = snapshot()
-    (ROOT / "S9-before-nftables.txt").write_text(list_guard(WORKERS[0]) + "\n")
+    before = save_guard(WORKERS[0], "S9-before")
     kube("host", "-n", PLATFORM_NAMESPACE, "rollout", "restart", "daemonset/daemon")
     kube("host", "-n", PLATFORM_NAMESPACE, "rollout", "status", "daemonset/daemon", "--timeout=150s", timeout=155)
     for color in COLORS:
@@ -525,7 +575,14 @@ def restart_agents():
                 raise RuntimeError(f"workload {color}/{name} was replaced during NodeAgent restart")
     wait_for("restore Service policies", lambda: all(
         has_grant(WORKERS[0], vip(color, backend)) for color in COLORS for backend in ("local", "remote")))
-    (ROOT / "S9-after-nftables.txt").write_text(list_guard(WORKERS[0]) + "\n")
+    after = save_guard(WORKERS[0], "S9-after")
+    if BPF_SERVICES:
+        for color in COLORS:
+            for backend in ("local", "remote"):
+                address = state[color][backend]["service"]["spec"]["clusterIP"]
+                if (address not in before["generations"] or
+                        after["generations"].get(address) != before["generations"][address]):
+                    raise RuntimeError(f"eBPF Service generation changed for {address} during NodeAgent restart")
     return [detail for color in COLORS for backend in ("local", "remote") for detail in
             check_app(color, color, backend, vip(color, backend), "S9", True)]
 
@@ -841,9 +898,12 @@ def verify_pod_admission(namespace, name, node):
     expect_denial("create", "-f", "-", data=obj, policy="misokube-vcluster-api-pods")
 
 
-def worker_policy_entries(node):
+def worker_policy_entries(node, container=None):
     # kubectl exec can block on kubelet authentication during the very
     # partition we are timing. Read one local snapshot through kind instead.
+    if BPF_SERVICES:
+        status = bpf_status(node, container)
+        return set(status["generations"]), set(status["sources"])
     raw = command(("docker", "exec", node, "nft", "-j", "list", "table", "ip", "misokube_service"), timeout=4)
     objects = {(kind, obj["name"]): obj.get("elem", []) for item in json.loads(raw)["nftables"]
                for kind, obj in item.items() if kind in ("map", "set")}
@@ -936,7 +996,12 @@ def check_worker_fencing(probe_name):
         backend_uid = find_host("blue", "pods", "local")["metadata"]["uid"]
         client_ip = find_host("blue", "pods", "client")["status"]["podIP"]
         service_vip = vip("blue", "local")
-        grants, sources = worker_policy_entries(node)
+        container = None
+        if BPF_SERVICES:
+            agent, = objects("host", "pods", PLATFORM_NAMESPACE, "-l", "app=daemon",
+                             "--field-selector", f"spec.nodeName={node},status.phase=Running")
+            container = agent_container(agent)
+        grants, sources = worker_policy_entries(node, container)
         if not {service_vip, address} <= grants or client_ip not in sources:
             raise RuntimeError("Missing Service grants or source lease before partition")
         comment = ("-m", "comment", "--comment", NS)
@@ -958,19 +1023,19 @@ def check_worker_fencing(probe_name):
         kube("host", "-n", host_namespace, "delete", "service", name, "--wait=false")
         # A kernel timeout alone cannot remove the unchanged VIP from the map.
         wait_for("actively withdraw the isolated worker's policy",
-                 lambda: worker_policy_entries(node) == (set(), set()), timeout=28)
+                 lambda: worker_policy_entries(node, container) == (set(), set()), timeout=28)
         withdrawal = time.monotonic() - lost
         if withdrawal >= 30:
             raise RuntimeError(f"Active withdrawal took {withdrawal:.1f}s")
         stopped = heartbeat()
         try:
-            daemon_kube(node, "exec", "--", "/daemon", "--check-ready")
+            daemon_exec(node, "/daemon", "--check-ready", container=container)
         except RuntimeError as error:
             if "worker policy is unavailable or stale" not in str(error):
                 raise
         else:
             raise RuntimeError("CNI still reported ready after active withdrawal")
-        (ROOT / "L2-fenced-nftables.txt").write_text(list_guard(node) + "\n")
+        save_guard(node, "L2-fenced", container)
         wait_for("withdraw grant on connected worker", lambda: not has_grant(WORKERS[1], address), timeout=30)
         denied = check_app("blue", "blue", "local", service_vip, "L2-fenced", False)
         for backend, target in direct.items():
@@ -1022,10 +1087,17 @@ def check_worker_fencing(probe_name):
             raise RuntimeError("Worker was no longer isolated during the scheduling probe")
     began = time.monotonic()
     wait_for("connect to host API", lambda: api_status() == "reachable")
-    wait_for("restore current grants and scheduling eligibility", lambda: (
-        heartbeat() != stopped and policy_eligible(worker_state(node)) and
-        has_grant(node, service_vip) and not has_grant(node, address) and client_ip in daemon_kube(
-            node, "exec", "--", "nft", "list", "set", "ip", "misokube_service", "fresh_sources")), timeout=120)
+
+    def restored():
+        if heartbeat() == stopped or not policy_eligible(worker_state(node)):
+            return False
+        if BPF_SERVICES:
+            grants, sources = worker_policy_entries(node)
+            return service_vip in grants and address not in grants and client_ip in sources
+        return has_grant(node, service_vip) and not has_grant(node, address) and client_ip in daemon_kube(
+            node, "exec", "--", "nft", "list", "set", "ip", "misokube_service", "fresh_sources")
+
+    wait_for("restore current grants and scheduling eligibility", restored, timeout=120)
     elapsed = time.monotonic() - began
     daemon_kube(node, "exec", "--", "/daemon", "--check-ready")
     kube("host", "-n", host_namespace, "wait", f"pod/{probe_name}", "--for=condition=Ready",
@@ -1039,7 +1111,7 @@ def check_worker_fencing(probe_name):
         recovered_direct.extend(check_app("blue", "blue", backend, target,
                                           "L2-direct-recovered", True, port=18080))
     receiver_recovered = healthy_probe("local", "recovered")
-    (ROOT / "L2-reconnected-nftables.txt").write_text(list_guard(node) + "\n")
+    save_guard(node, "L2-reconnected")
     return [f"{node} withdrew both grants within {withdrawal:.1f}s of observing the API outage.",
             "The host admitted an ordinary Pod, denied the reserved API labels, and blocked explicit and "
             "wildcard policy tolerations at creation and a later toleration update.",
@@ -1224,6 +1296,30 @@ def direct_isolation():
     return check_isolation("D1", lambda color, backend: state[color]["pods"][backend]["spec"]["podIP"], 18080)
 
 
+def bpf_reply_ports(status, logs, token, protocol, client, source_port, service_ip, pod_ip):
+    original = f"{client}:{source_port}"
+    frontend = f"{service_ip}:8080"
+    backend = f"{pod_ip}:18080"
+    flows = [flow for flow in status["flows"]
+             if flow["protocol"] == protocol and flow["client"] == original
+             and flow["frontend"] in (frontend, backend)]
+    if (len(flows) != 1 or flows[0]["frontend"] != frontend or flows[0]["backend"] != backend
+            or service_ip not in status["generations"] or flows[0]["generation"] != status["generations"][service_ip]):
+        raise RuntimeError(f"{token} expected one current eBPF Service translation, got {flows!r}")
+    translated = flows[0]["translated"]
+    address, _, port = translated.partition(":")
+    if address != client or not port.isdecimal() or not 0 < int(port) <= 65535 or port == source_port:
+        raise RuntimeError(f"{token} invalid translated source {translated!r} for {original}")
+    # Direct Pod traffic has no Service NAT record. Check both source tuples
+    # independently at the receiving socket, including across the overlay.
+    for path, peer in (("direct", original), ("service", translated)):
+        payload = f"{token}-{path}"
+        observed = [line for line in logs if line.startswith(f"{payload} from ")]
+        if payload not in logs or observed != [f"{payload} from {peer}"]:
+            raise RuntimeError(f"{token} expected {path} backend delivery from {peer}, got {observed}")
+    return {source_port, port}
+
+
 def check_shared_client_port(state, color, backend, protocol, first):
     client = state[color]["pods"]["client"]["spec"]["podIP"]
     pod_ip = state[color]["pods"][backend]["spec"]["podIP"]
@@ -1232,6 +1328,11 @@ def check_shared_client_port(state, color, backend, protocol, first):
     source_port = exec_probe(color, PAIRED_CLIENT, client, protocol, pod_ip, service_ip, first, token)
     if not source_port.isdecimal() or not 0 < int(source_port) <= 65535:
         raise RuntimeError(f"invalid client port {source_port!r}")
+    if BPF_SERVICES:
+        ports = bpf_reply_ports(bpf_status(WORKERS[0]), backend_logs(color, backend), token,
+                                protocol, client, source_port, service_ip, pod_ip)
+        return (f"{color}/{backend} {protocol}, {first} first, eBPF {client}:{source_port} → "
+                f"{service_ip}:8080 → {pod_ip}:18080, backend verified reply ports {sorted(ports)}")
     reply_ports = set()
     for path, address, port, mark in (("direct", pod_ip, 18080, "0/0x40000000"),
                                       ("service", service_ip, 8080, "0x40000000/0x40000000")):
@@ -1261,7 +1362,11 @@ def direct_and_service_conntrack():
         for protocol in ("tcp", "udp")
         for first in ("direct", "service")
     ]
-    details.append("The client worker tracked direct and Service flows separately for TCP and UDP and preserved client Pod IPs.")
+    if BPF_SERVICES:
+        details.append("Direct TCP and UDP peers kept the original client tuple. "
+                       "Service peers matched the translated ports in the current eBPF flows.")
+    else:
+        details.append("The client worker tracked direct and Service flows separately for TCP and UDP and preserved client Pod IPs.")
     return details
 
 
@@ -1328,6 +1433,9 @@ def collect_evidence(capture_packets):
 
 
 def registered_workers(tenants=COLORS, worker_count=2):
+    global BPF_SERVICES
+    daemonset = json.loads(kube("host", "-n", PLATFORM_NAMESPACE, "get", "daemonset", "daemon", "-o", "json"))
+    BPF_SERVICES = proxy_free(daemonset)
     for color in tenants:
         namespace = json.loads(kube("host", "get", "namespace", host_ns(color), "-o", "json"))
         annotations = namespace["metadata"].get("annotations", {})

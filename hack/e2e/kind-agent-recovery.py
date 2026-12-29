@@ -1,9 +1,35 @@
 """Exercise control-plane Service lease expiry in a disposable proxy-free Helm lab."""
 
 import argparse
+from contextlib import contextmanager
 import json
+import re
 import subprocess
 import time
+
+from service_status import CRICTL, agent_container, parse_status, proxy_free
+
+
+@contextmanager
+def independent_reader(node, pod):
+    # The upstream kind image has crictl but no bpftool. Keep just a
+    # temporary copy of the running static binary in this disposable node
+    # so we can inspect its pinned maps after removing the NodeAgent Pod.
+    def execute(*args):
+        return subprocess.check_output(["docker", "exec", node, *args], text=True, timeout=12).strip()
+
+    pid = json.loads(execute(*CRICTL, "inspect", agent_container(pod)))["info"]["pid"]
+    if type(pid) is not int or pid <= 1:
+        raise ValueError(f"invalid NodeAgent PID {pid!r}")
+    path = execute("mktemp", "/var/lib/misokube-status-XXXXXX")
+    if not re.fullmatch(r"/var/lib/misokube-status-[a-zA-Z0-9]{6}", path):
+        raise ValueError(f"unexpected temporary reader path {path!r}")
+    try:
+        execute("cp", f"/proc/{pid}/root/daemon", path)
+        execute("chmod", "0700", path)
+        yield lambda: parse_status(execute(path, "--service-status"))
+    finally:
+        execute("rm", "-f", path)
 
 
 def wait_for(description, check, timeout=90):
@@ -30,14 +56,10 @@ def check(cluster):
         pods = get("pods", "-n", platform, "-l", "app=daemon", "--field-selector", f"spec.nodeName={node}")
         return pods["items"]
 
-    def nft(kind, name):
-        listing = subprocess.check_output(["docker", "exec", node, "nft", "-j", "list", kind,
-                                           "ip", "misokube_service", name], timeout=10)
-        obj, = [entry[kind] for entry in json.loads(listing)["nftables"] if kind in entry]
-        return obj
-
-    def lease():
-        return nft("set", "fresh_host_proxy")
+    def live_status():
+        agent, = control_agent()
+        return parse_status(kube("-n", platform, "exec", agent["metadata"]["name"],
+                                 "-c", "daemon", "--", "/daemon", "--service-status"))
 
     def dns_ready():
         # CoreDNS may run on the control plane. Its readiness probes can
@@ -45,9 +67,9 @@ def check(cluster):
         deployment = get("deployment", "coredns", "-n", "kube-system")
         if deployment["status"].get("readyReplicas", 0) != deployment["spec"]["replicas"]:
             return False
-        targets = nft("map", "host_dnat_targets")
-        keys = {tuple(key["concat"]) for key, _ in targets.get("elem", [])}
-        return all((dns, protocol, 53) in keys for protocol in ("udp", "tcp"))
+        status = live_status()
+        return status["leaseActive"] and all(f"{protocol}/{dns}:53" in status["hostFrontends"]
+                                             for protocol in ("udp", "tcp"))
 
     def patch(changes):
         kube("-n", platform, "patch", "daemonset/daemon", "--type=json", "-p", json.dumps(changes))
@@ -65,11 +87,11 @@ def check(cluster):
         raise ValueError("platform admission policy must be enforced")
     ds = get("daemonset", "daemon", "-n", platform)
     spec = ds["spec"]["template"]["spec"]
-    if [v.get("value") for v in spec["containers"][0]["env"] if v["name"] == "MISOKUBE_KUBE_PROXY_MODE"] != ["none"]:
+    if not proxy_free(ds):
         raise ValueError("expected a proxy-free NodeAgent")
     original, = control_agent()
-    before = lease()
-    if not before.get("elem") or not 1 <= before["timeout"] <= 90:
+    before = live_status()
+    if not before["leaseActive"]:
         raise ValueError("expected an active, bounded control-plane Service lease")
     dns = get("service", "kube-dns", "-n", "kube-system")["spec"]["clusterIP"]
     wait_for("ready CoreDNS replicas and host DNS routes before the outage", dns_ready)
@@ -93,24 +115,29 @@ def check(cluster):
                 {"key": "node-role.kubernetes.io/control-plane", "operator": "DoesNotExist"}]}
     strategy = "/spec/updateStrategy"
     identity = {"op": "test", "path": "/metadata/uid", "value": ds["metadata"]["uid"]}
-    patch([identity, {"op": "test", "path": "/metadata/resourceVersion", "value": ds["metadata"]["resourceVersion"]},
-           {"op": "replace", "path": strategy, "value": {"type": "OnDelete"}},
-           {"op": "replace", "path": path, "value": [narrowed]}])
-    try:
-        wait_for("control-plane agent to stop", lambda: not control_agent())
-        print(f"Waiting past the {before['timeout']}s host routing lease", flush=True)
-        time.sleep(before["timeout"] + 2)
-        if control_agent() or lease().get("elem"):
-            raise RuntimeError("control-plane agent or host Service lease unexpectedly present")
-        for label, probe, manifest in probes:
-            denied = subprocess.run([*kubectl, *probe], input=manifest, text=True, capture_output=True, timeout=18)
-            if not denied.returncode or 'failed calling webhook "pods.misokube.com"' not in denied.stderr:
-                raise RuntimeError(f"expected fail-closed admission for {label}, got {denied.stderr}")
-            print(f"Expired host lease blocked {label} admission", flush=True)
-    finally:
-        patch([identity, {"op": "test", "path": path, "value": [narrowed]},
-               {"op": "replace", "path": path, "value": [term]},
-               {"op": "replace", "path": strategy, "value": ds["spec"]["updateStrategy"]}])
+    with independent_reader(node, original) as read:
+        pinned = read()
+        if not pinned["leaseActive"] or pinned["mapID"] != before["mapID"]:
+            raise RuntimeError("independent reader did not find the active NodeAgent maps")
+        patch([identity, {"op": "test", "path": "/metadata/resourceVersion", "value": ds["metadata"]["resourceVersion"]},
+               {"op": "replace", "path": strategy, "value": {"type": "OnDelete"}},
+               {"op": "replace", "path": path, "value": [narrowed]}])
+        try:
+            wait_for("control-plane agent to stop", lambda: not control_agent())
+            print(f"Waiting past the {before['leaseSeconds']}s host routing lease", flush=True)
+            time.sleep(before["leaseSeconds"] + 2)
+            expired = read()
+            if control_agent() or expired["leaseActive"] or expired["mapID"] != before["mapID"]:
+                raise RuntimeError("expected the original pinned Service maps with an expired host lease")
+            for label, probe, manifest in probes:
+                denied = subprocess.run([*kubectl, *probe], input=manifest, text=True, capture_output=True, timeout=18)
+                if not denied.returncode or 'failed calling webhook "pods.misokube.com"' not in denied.stderr:
+                    raise RuntimeError(f"expected fail-closed admission for {label}, got {denied.stderr}")
+                print(f"Expired host lease blocked {label} admission", flush=True)
+        finally:
+            patch([identity, {"op": "test", "path": path, "value": [narrowed]},
+                   {"op": "replace", "path": path, "value": [term]},
+                   {"op": "replace", "path": strategy, "value": ds["spec"]["updateStrategy"]}])
 
     def recovered():
         pods = control_agent()
@@ -120,7 +147,7 @@ def check(cluster):
         return any(c["type"] == "Ready" and c["status"] == "True" for c in status.get("conditions", []))
 
     wait_for("replacement control-plane agent", recovered, timeout=150)
-    wait_for("new host Service lease", lambda: lease().get("elem"))
+    wait_for("new host Service lease", lambda: live_status()["leaseActive"])
     for _, probe, manifest in probes:
         kube(*probe, manifest=manifest)
     if get("mutatingwebhookconfiguration", "misokube-pod-admission")["webhooks"] != [webhook]:

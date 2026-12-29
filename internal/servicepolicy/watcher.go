@@ -338,6 +338,7 @@ func (w *Watcher) apply(ctx context.Context, input policyInputs) error {
 	next.observed = observed
 	if w.proxy {
 		next.host = compileHostProxy(w.serviceCIDR, input)
+		bindLocalHostBackends(next.host, local)
 		next.nodeIPs = input.nodeIPs
 	}
 	dnsChanged := !w.installed || !reflect.DeepEqual(w.lastDNS, dns.Backends)

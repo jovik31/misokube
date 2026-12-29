@@ -93,7 +93,8 @@ func nodeIPv4PodCIDR(node *corev1.Node) (netip.Prefix, error) {
 	return netip.Prefix{}, fmt.Errorf("node %s does not have an IPv4 PodCIDR", node.Name)
 }
 
-func nodeInternalIPv4(node *corev1.Node) (netip.Addr, error) {
+// NodeInternalIPv4 returns the primary IPv4 used by node routing and host Services.
+func NodeInternalIPv4(node *corev1.Node) (netip.Addr, error) {
 	if node == nil {
 		return netip.Addr{}, fmt.Errorf("node is nil")
 	}

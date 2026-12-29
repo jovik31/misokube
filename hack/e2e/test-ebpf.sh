@@ -48,6 +48,11 @@ LIST
     fi
     "${kernel[@]}" "${module_caps[@]}" "$image" /tests/loader.test \
         -test.v -test.run "$service_tests" -test.timeout 2m | tee "$work/results"
+    # Reopening an existing TC program by its kernel ID needs SYS_ADMIN.
+    # Keep route and hook ownership tests in their own network namespace.
+    "${kernel[@]}" --cap-add SYS_ADMIN "$image" /tests/loader.test \
+        -test.v -test.run '^TestIntegrationServiceHookRecovery$' -test.timeout 30s | tee -a "$work/results"
+    service_tests='^TestIntegration(DirectForwarding|ReceiverDelivery|ServiceHookRecovery)$'
     for suite in /tests/loader.test /tests/ebpfmanager.test; do
         "${kernel[@]}" "${bpffs[@]}" "$image" "$suite" \
             -test.v -test.run '^TestIntegration' -test.skip "$service_tests" -test.timeout 2m | tee -a "$work/results"

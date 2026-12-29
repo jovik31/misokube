@@ -180,9 +180,12 @@ def wait_for_inventory(tenants, workers, expected, retired):
         if len(set(addresses)) != len(addresses):
             raise RuntimeError("Two fixture Services share a host VIP")
         for worker in workers:
-            rules = review.daemon_kube(worker, "exec", "--", "nft", "list", "map",
-                                      "ip", "misokube_service", "service_generations")
-            grants = set(re.findall(r"(\d+\.\d+\.\d+\.\d+)\s*:\s*goto generation_\d+", rules))
+            if review.BPF_SERVICES:
+                grants = set(review.bpf_status(worker)["generations"])
+            else:
+                rules = review.daemon_kube(worker, "exec", "--", "nft", "list", "map",
+                                          "ip", "misokube_service", "service_generations")
+                grants = set(re.findall(r"(\d+\.\d+\.\d+\.\d+)\s*:\s*goto generation_\d+", rules))
             if not grants.issuperset(addresses) or not grants.isdisjoint(retired_vips):
                 raise LookupError(f"Service verdicts have not converged on {worker}")
         return state

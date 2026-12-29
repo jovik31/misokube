@@ -31,16 +31,21 @@ case "$1" in
             if [[ $owner != "$module" ]]; then owner=both; fi
 
             case "$path" in
+                *_test.go|hack/install/test_*.py|hack/e2e/test_*.py) ;;
+                # The smoke cluster uses kube-proxy. Changes to the native
+                # hooks or their policy compiler need the proxy-free jobs.
+                pkg/ebpf/bpf/*.c|pkg/ebpf/bpf/*.h|pkg/ebpf/loader/service_*.go|pkg/ebpf/loader/*native_x86_bpfel.*|\
+                internal/servicepolicy/podproxy.go|internal/servicepolicy/hostproxy.go|\
                 .github/workflows/ci.yml|.github/workflows/e2e.yml|.github/workflows/release-rehearsal.yml|\
                 .github/workflows/publish.yml|.github/workflows/verify-release.yml|.github/actions/cluster-tools/*|\
                 hack/ci/select-suite.sh|hack/ci/load-chart.sh|hack/e2e/kind-release*.sh|hack/e2e/kind-worker-lifecycle.py|\
                 hack/e2e/kind-nodeport.py|hack/e2e/kind-proxy-config.py|hack/e2e/kind-nftables.py|\
                 hack/e2e/kind-ebpf.py|hack/e2e/kind-runtime.py|hack/e2e/kind-agent-recovery.py|internal/webhook/registration.go|\
+                hack/e2e/service_status.py|\
                 hack/install/preflight.sh|internal/bootstrap/checks.go|charts/misokube/templates/bootstrap.yaml|\
                 hack/e2e/kind-vcluster-restore.sh|hack/e2e/vcluster-*.py|hack/e2e/service-policy.py|\
                 hack/e2e/release-images.sh|config/cluster/kind_cluster_release.yaml)
                     suite=full; owner=both; break ;;
-                *_test.go|hack/install/test_*.py|hack/e2e/test_*.py) ;;
                 *) suite=smoke ;;
             esac
         done < "$paths"

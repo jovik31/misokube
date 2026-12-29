@@ -2,13 +2,17 @@
 
 import importlib.util
 import json
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location("service", Path(__file__).with_name("vcluster-service.py"))
 service = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(service)
+with patch.object(sys, "path", [str(Path(__file__).parent), *sys.path]):
+    from test_service_status import status_fixture
+    SPEC.loader.exec_module(service)
 
 
 class ForwardingEvidenceTest(unittest.TestCase):
@@ -76,3 +80,94 @@ class ForwardingEvidenceTest(unittest.TestCase):
             delivered.return_value = False
             with self.assertRaisesRegex(RuntimeError, "missing direct backend delivery"):
                 probe()
+
+
+class BPFForwardingEvidenceTest(unittest.TestCase):
+    def setUp(self):
+        mode = patch.object(service, "BPF_SERVICES", True)
+        mode.start()
+        self.addCleanup(mode.stop)
+
+    def test_worker_withdrawal_uses_running_container_while_partitioned(self):
+        container = "a" * 64
+        withdrawn = json.dumps(status_fixture(leaseActive=False, generations={}, sources=[], hostFrontends=[]))
+        with (patch.object(service, "daemon_kube", return_value=json.dumps(status_fixture())) as live,
+              patch.object(service, "command", return_value=withdrawn) as local):
+            self.assertEqual(service.service_generation("worker", "10.96.0.4"), 9)
+            self.assertFalse(service.has_grant("worker", "10.96.0.5"))
+            self.assertEqual(service.worker_policy_entries("worker"), ({"10.96.0.4"}, {"10.244.0.8"}))
+            live.assert_called_with("worker", "exec", "--", "/daemon", "--service-status")
+            self.assertEqual(service.worker_policy_entries("worker", container), (set(), set()))
+            local.assert_called_once_with(("docker", "exec", "worker", *service.CRICTL, "exec", container,
+                                           "/daemon", "--service-status"), timeout=4)
+            live.return_value = withdrawn
+            with self.assertRaisesRegex(RuntimeError, "inactive"):
+                service.has_grant("worker", "10.96.0.4")
+            local.return_value = "{}"
+            with self.assertRaises(KeyError):
+                service.worker_policy_entries("worker", container)
+
+    def test_counters_require_positive_deltas_on_the_same_bpf_map(self):
+        allow = "authorize_service_request"
+        for case, drop in (("S3", "drop_tenant_mismatch"), ("S4", "drop_unknown_vip")):
+            baseline = status_fixture()
+            counts = baseline["counters"]
+            after = status_fixture(counters={**counts, allow: counts[allow] + 1, drop: counts[drop] + 2})
+            with (self.subTest(case=case), tempfile.TemporaryDirectory() as work,
+                  patch.object(service, "WORKERS", ["worker"], create=True),
+                  patch.object(service, "ROOT", Path(work), create=True),
+                  patch.object(service, "bpf_status") as read):
+                read.side_effect = [status_fixture(mapID=1), after, baseline, after]
+                service.measure_service_counters(case, lambda: [], allow, drop)
+                self.assertEqual(read.call_count, 4)
+                evidence = (Path(work) / f"{case}-service-counters.json").read_text()
+                self.assertEqual(json.loads(evidence), {allow: 1, drop: 2})
+                read.side_effect = [baseline, status_fixture(counters={**counts, allow: counts[allow] + 1})]
+                with self.assertRaisesRegex(RuntimeError, "expected Service counters to increase"):
+                    service.measure_service_counters(case, lambda: [], allow, drop)
+
+    def test_restart_requires_unchanged_generations_in_saved_snapshots(self):
+        addresses = {"local": "10.96.0.4", "remote": "10.96.0.5"}
+        state = {"blue": {"pods": {name: {"uid": name} for name in ("local", "remote", "client")}}}
+        for backend, vip in addresses.items():
+            state["blue"][backend] = {"service": {"spec": {"clusterIP": vip}}}
+        before = status_fixture(generations={"10.96.0.4": 9, "10.96.0.5": 3})
+        with (tempfile.TemporaryDirectory() as work,
+              patch.object(service, "ROOT", Path(work), create=True),
+              patch.object(service, "WORKERS", ["worker"], create=True),
+              patch.object(service, "COLORS", ("blue",)),
+              patch.object(service, "snapshot", return_value=state),
+              patch.object(service, "describe", side_effect=lambda color, kind, name: {"uid": name}),
+              patch.object(service, "kube"), patch.object(service, "wait_for"),
+              patch.object(service, "vip", side_effect=lambda color, backend: addresses[backend]),
+              patch.object(service, "check_app", return_value=["ok"]),
+              patch.object(service, "bpf_status") as read):
+            read.side_effect = [before, before]
+            self.assertEqual(service.restart_agents(), ["ok", "ok"])
+            for phase in ("before", "after"):
+                self.assertEqual(json.loads((Path(work) / f"S9-{phase}-bpf.json").read_text()), before)
+            for remote in ({"10.96.0.5": 4}, {}):
+                read.side_effect = [before, status_fixture(generations={"10.96.0.4": 9, **remote})]
+                with self.assertRaisesRegex(RuntimeError, "generation changed"):
+                    service.restart_agents()
+
+    def test_shared_port_matches_service_nat_and_both_observed_backend_peers(self):
+        flow = {"protocol": "udp", "client": "10.244.0.8:41000", "frontend": "10.96.0.4:8080",
+                "backend": "10.244.0.9:18080", "translated": "10.244.0.8:50000", "generation": 9}
+        logs = ["probe-direct", "probe-direct from 10.244.0.8:41000",
+                "probe-service", "probe-service from 10.244.0.8:50000"]
+
+        def verify(flows, lines):
+            return service.bpf_reply_ports(status_fixture(flows=flows), lines, "probe", "udp",
+                                           "10.244.0.8", "41000", "10.96.0.4", "10.244.0.9")
+
+        self.assertEqual(verify([flow], logs), {"41000", "50000"})
+        for bad in ([], [flow, flow], [flow, {**flow, "frontend": flow["backend"]}],
+                    [{**flow, "generation": 8}], [{**flow, "protocol": "tcp"}],
+                    [{**flow, "client": "10.244.0.8:41001"}], [{**flow, "backend": "10.244.0.5:18080"}],
+                    [{**flow, "translated": flow["client"]}], [{**flow, "translated": "10.244.0.7:50000"}]):
+            with self.subTest(flows=bad), self.assertRaises(RuntimeError):
+                verify(bad, logs)
+        for bad in (logs[1:], logs[:-1], [logs[0], *logs[2:]], [*logs[:-1], "probe-service from 10.244.0.8:50001"]):
+            with self.subTest(logs=bad), self.assertRaises(RuntimeError):
+                verify([flow], bad)

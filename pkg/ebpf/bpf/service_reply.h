@@ -101,6 +101,7 @@ static __always_inline int drop_service_traffic(struct pkt_stats *stats)
     return TC_ACT_SHOT;
 }
 
+#ifndef MISOKUBE_NATIVE
 struct nf_conn {
     __u32 mark;
 } __attribute__((preserve_access_index));
@@ -159,5 +160,7 @@ static __always_inline int is_authorized_service_reply(struct __sk_buff *skb,
     return is_marked_reply(skb, ip, src_port, dst_port,
                            SERVICE_CONNTRACK_MARK, SERVICE_CONNTRACK_MARK);
 }
+
+#endif
 
 #endif
