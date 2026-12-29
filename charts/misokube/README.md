@@ -2,7 +2,7 @@
 
 ## Quick start for the automatic chart
 
-Start with a **fresh IPv4 cluster waiting for its first CNI**. You need a labeled control plane, two Linux amd64 workers, kernel BTF and kube-proxy. This chart supports native nftables and iptables. The older public `0.2.0-rc.2` example requires iptables. Review the host requirements in step 1 before installing. The platform namespace must allow privileged workloads. On a restrictive host, have an administrator prepare that namespace first. The chart never relaxes a host security policy.
+Start with a **fresh IPv4 cluster waiting for its first CNI**. You need a labeled control plane, two Linux amd64 workers and kernel BTF. The standard modes use nftables or iptables kube-proxy. The older public `0.2.0-rc.2` example requires iptables. Review the host requirements in step 1 before installing. The platform namespace must allow privileged workloads. On a restrictive host, have an administrator prepare that namespace first. The chart never relaxes a host security policy.
 
 Use a published OCI chart with automatic setup. It includes the four image digests. You need Helm and a host administrator kubeconfig. The commands below use kubectl to find your cluster settings. You can also get the same information from your cluster administrator.
 
@@ -24,6 +24,9 @@ helm show values oci://registry-1.docker.io/jovik31/misokube --version "$VERSION
 | `tenantKubeconfigHost` | `vclusterExternalHost` | The DNS name or IPv4 address tenant users connect to |
 
 **1. Find the cluster Pod range.** Read `clusterCIDR` from kube-proxy.
+For an experimental source build on a fresh host without kube-proxy,
+use the cluster creation settings for this range and skip the ConfigMap
+checks. See the proxy mode section below.
 
 ```bash
 kubectl --context "$HOST" -n kube-system get configmap kube-proxy \
@@ -163,7 +166,7 @@ hostctl get crd tenants.misokube.com --ignore-not-found
 ### Conditions for a first install
 
 - Confirm a labeled control plane and at least two Linux amd64 workers. Nodes may show `NotReady` while waiting for the first CNI. Investigate other causes first. Stop if MisoKube resources already exist.
-- Each node needs one distinct IPv4 Pod range within the cluster Pod CIDR. Keep the IPv4 Service CIDR separate. Confirm kube-proxy, ServiceCIDR and ValidatingAdmissionPolicy support.
+- Each node needs one distinct IPv4 Pod range within the cluster Pod CIDR. Keep the IPv4 Service CIDR separate. Confirm the selected proxy mode, ServiceCIDR and ValidatingAdmissionPolicy support.
 - On each node check `x86_64`, readable `/sys/kernel/btf/vmlinux`, eBPF and TC support, VXLAN, nftables, IP forwarding and `/opt/cni/bin`. Check `/etc/cni/net.d` for a competing network. Preserve existing configuration.
 - Allow UDP 4789 only between trusted nodes. Check tunnel MTU, API access on TCP 6443, host ports 8443 for the webhook and 8080 for the Tenant API. Restrict virtual API NodePorts to authorized clients.
 - Reserve packet mark bits 28 and 29 and conntrack mark bits 16–30. Verify registry reachability and synchronized clocks. Confirm effective Baseline or Restricted Pod Security for tenant workloads.
@@ -176,6 +179,15 @@ in the host kube-proxy ConfigMap. Set `network.kubeProxyMode` to `iptables`
 or `nftables` to require an exact match. The chart leaves kube-proxy unchanged.
 Use the worker's primary IPv4 or a load balancer that reaches the HTTPS
 NodePort. Verify routing and firewall access from the tenant network.
+
+**Experimental source builds** can set `network.kubeProxyMode: "none"`
+on a fresh host created without kube-proxy. Use matching daemon and
+orchestrator images. MisoKube selects Pod Service backends in eBPF and
+requires nftables and conntrack. Reserve packet mark bits 16–29 and
+conntrack mark bits 15–31. Supply a directly reachable Kubernetes API
+IPv4 address on TCP 6443. The bootstrap check rejects a kube-proxy
+DaemonSet or labeled Pods. This mode has limited Service coverage and
+has not been qualified for production.
 
 > **Plan for add-ons.** Only `default`, `kube-system`, `kube-public`, `kube-node-lease` and `misokube-system` receive the infrastructure tenant automatically. Review storage, metrics and monitoring placements before rollout. The stock `local-path-storage` namespace has no automatic exemption.
 

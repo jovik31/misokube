@@ -73,6 +73,11 @@ func (g *Guard) addDropAttribution(tx *knftables.Transaction, observed serviceOb
 	tx.Add(&knftables.Rule{Chain: classifyDNAT, Rule: "ct original ip daddr @" + knownVIPs + " goto " + dropUngrantedVIP})
 	tx.Add(&knftables.Rule{Chain: classifyDNAT, Rule: fmt.Sprintf("ct original ip daddr %s goto %s", g.serviceCIDR, dropUnknownVIP)})
 	tx.Add(&knftables.Rule{Chain: classifyDNAT, Rule: "goto " + dropDNAT})
+	if g.selectBackends != nil {
+		// TC leaves unauthorized requests untranslated. Attribute those
+		// tenant mismatches just as we do for translated requests.
+		tx.Add(&knftables.Rule{Chain: classifyVIP, Rule: "ct original ip daddr @" + ownedVIPs + " iif . ip saddr vmap @" + sourceTenants})
+	}
 	tx.Add(&knftables.Rule{Chain: classifyVIP, Rule: "ip daddr @" + knownVIPs + " goto " + dropUngrantedVIP})
 	tx.Add(&knftables.Rule{Chain: classifyVIP, Rule: "ct original ip daddr @" + knownVIPs + " goto " + dropUngrantedVIP})
 	tx.Add(&knftables.Rule{Chain: classifyVIP, Rule: "goto " + dropUnknownVIP})

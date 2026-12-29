@@ -21,6 +21,8 @@ type Policy struct {
 	LegacyEgress []Source
 	HostAPI      []HostAPIClient
 	observed     serviceObservations
+	host         hostProxyPolicy
+	nodeIPs      []netip.Addr
 }
 
 type HostAPIClient struct {

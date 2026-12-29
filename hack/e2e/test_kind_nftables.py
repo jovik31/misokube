@@ -64,7 +64,8 @@ esac
                 ])
 
     def test_default_and_explicit_fallback(self):
-        for args, mode in (([], "nftables"), (["MISOKUBE_KUBE_PROXY_MODE=iptables"], "iptables")):
+        for args, mode in (([], "nftables"), (["MISOKUBE_KUBE_PROXY_MODE=iptables"], "iptables"),
+                           (["MISOKUBE_KUBE_PROXY_MODE=none"], "none")):
             result = self.make("kind-cluster", *args)
             self.assertEqual(result.returncode, 0, result.stderr)
             profile = yaml.safe_load((self.work / "profile").read_text())
@@ -108,12 +109,56 @@ esac
     def test_release_render_changes_only_mode(self):
         profile = CONFIG / "kind_cluster_release.yaml"
         expected = yaml.safe_load(profile.read_text())
-        for mode in ("nftables", "iptables"):
+        for mode in ("nftables", "iptables", "none"):
             result = subprocess.run(["python3", "hack/e2e/kind-proxy-config.py", profile],
                                     cwd=ROOT, env={**self.env, "MISOKUBE_KUBE_PROXY_MODE": mode},
                                     text=True, capture_output=True, check=True, timeout=10)
             expected["networking"]["kubeProxyMode"] = mode
             self.assertEqual(yaml.safe_load(result.stdout), expected)
+
+    def test_proxy_free_apply_uses_direct_api_before_service_startup(self):
+        stub = self.work / "kubectl"
+        stub.write_text("""#!/bin/sh
+set -eu
+case " $* " in
+    *" get nodes "*) echo '{"items":[{"metadata":{"name":"node"},"status":{"nodeInfo":{"architecture":"amd64","operatingSystem":"linux"}},"spec":{"podCIDR":"10.244.1.0/24"}}]}' ;;
+    *" get service kubernetes "*) echo '{"spec":{"clusterIP":"10.96.0.1"}}' ;;
+    *" get servicecidr kubernetes "*) echo '{"spec":{"cidrs":["10.96.0.0/16"]}}' ;;
+    *" get daemonset kube-proxy "*) printf '%s' "${PROXY_DAEMONSET:-}" ;;
+    *" get pods -l k8s-app=kube-proxy "*) printf '%s' "${PROXY_PODS:-}" ;;
+    *" get configmap kube-proxy "*) exit 99 ;;
+    *" get endpointslice kubernetes "*) echo "192.0.2.3 6443" ;;
+    *" get deployment/local-path-provisioner "*) ;;
+    *" get "*) echo '{"items":[]}' ;;
+    *" apply -f "*) cp "$5" "$TMPDIR/applied" ;;
+    *) exit 99 ;;
+esac
+""")
+        stub.chmod(0o755)
+        # Record the nested make invocation that would write the platform
+        # manifests and TLS credentials, without touching a real cluster.
+        install = self.work / "install"
+        install.write_text('#!/bin/sh\necho "$*" > "$TMPDIR/installed"\n')
+        install.chmod(0o755)
+        args = ("kind-apply", "EXISTING=misokube-cluster", f"MAKE={install}", "MISOKUBE_KUBE_PROXY_MODE=none")
+        applied = self.work / "applied"
+        for conflict in ("PROXY_DAEMONSET", "PROXY_PODS"):
+            result = self.make(*args, **{conflict: "kube-proxy"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("requires a cluster without kube-proxy", result.stderr)
+            self.assertFalse(applied.exists())
+            self.assertFalse((self.work / "installed").exists())
+        result = self.make(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("kind-install-manifests kind-webhook-tls", (self.work / "installed").read_text())
+        objects = yaml.safe_load_all(applied.read_text())
+        env = {obj["metadata"]["name"]: {e["name"]: e.get("value")
+               for e in obj["spec"]["template"]["spec"]["containers"][0]["env"]}
+               for obj in objects if obj["kind"] in ("DaemonSet", "Deployment")}
+        self.assertEqual(env["daemon"]["MISOKUBE_KUBE_PROXY_MODE"], "none")
+        for name in ("daemon", "orchestrator"):
+            self.assertEqual(env[name]["KUBERNETES_SERVICE_HOST"], "192.0.2.3")
+            self.assertEqual(env[name]["KUBERNETES_SERVICE_PORT"], "6443")
 
 
 class NftablesLabTest(unittest.TestCase):

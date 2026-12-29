@@ -37,16 +37,25 @@ type serviceLifetime struct {
 // when a VIP disappears so a delayed connection never matches a recycled tag.
 // Exhausted VIPs have no verdict entry and stay retired across restarts.
 func serviceGenerations(ctx context.Context, storage generationStorage, lifetimes map[netip.Addr]serviceLifetime) (map[netip.Addr]uint16, error) {
+	return serviceGenerationsWithPrefix(ctx, storage, lifetimes, generationKeyPrefix)
+}
+
+// Host listeners can share a node address. Include their port in the durable
+// key and keep their generations separate from managed Pod connections.
+func serviceGenerationsWithPrefix[K interface {
+	comparable
+	String() string
+}](ctx context.Context, storage generationStorage, lifetimes map[K]serviceLifetime, prefix string) (map[K]uint16, error) {
 	if len(lifetimes) == 0 {
 		return nil, nil
 	}
 	if storage == nil {
 		return nil, fmt.Errorf("service generation storage is required")
 	}
-	result := make(map[netip.Addr]uint16, len(lifetimes))
+	result := make(map[K]uint16, len(lifetimes))
 	err := storage.Update(ctx, func(tx store.WriteTx) error {
 		for vip, lifetime := range lifetimes {
-			key := []byte(generationKeyPrefix + vip.String())
+			key := []byte(prefix + vip.String())
 			record, err := readGeneration(tx, key)
 			if err != nil {
 				return fmt.Errorf("read allocation for %s: %w", vip, err)

@@ -25,6 +25,8 @@ flowchart TD
     Agent -->|Policy heartbeat| Lease["Host Lease for worker eligibility"]
     CNI["Local CNI attachments"] --> Agent
     Agent --> Direct["eBPF checks Pod identity and tenant"]
+    Agent --> Selector["Optional eBPF Service selection without kube-proxy"]
+    Selector --> Service
     Agent --> Service["nftables checks Service access and replies"]
 ```
 
@@ -81,6 +83,13 @@ matched expectations through Service changes and worker joins and removals.
 [Results and scope](docs/service-review-findings.md#qualified-kind-release)
 
 ## Install and verify
+
+This checkout includes an **experimental kube-proxy-free mode**. On a
+fresh IPv4 kind cluster, set `MISOKUBE_KUBE_PROXY_MODE=none` for creation
+and deployment. MisoKube selects authorized Pod Service backends in TC
+eBPF and uses nftables and conntrack for translation and reply checks.
+See [setup, supported Services and kernel tests](docs/ebpf-service-proxy.md).
+The published builds below predate this mode.
 
 The [public Helm chart](charts/misokube/README.md#quick-start-for-the-automatic-chart)
 includes four image digests. Prepare the required [site.yaml](charts/misokube/README.md#find-your-cluster-settings)

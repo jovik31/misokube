@@ -8,10 +8,13 @@ import (
 	"testing"
 	"time"
 
+	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	networking "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 )
 
 func TestWaitForRollout(t *testing.T) {
@@ -164,6 +167,49 @@ func TestProxyMismatchStopsEveryChartAction(t *testing.T) {
 			if call.GetVerb() != "get" && call.GetVerb() != "list" {
 				t.Fatalf("%s wrote to the cluster before verifying the proxy: %s", action, call.GetVerb())
 			}
+		}
+	}
+}
+
+func TestProxyFreeHostRequiresExplicitModeAndNoProxy(t *testing.T) {
+	ctx := t.Context()
+	const cidr = "10.244.0.0/16"
+	client := host()
+	if err := client.CoreV1().ConfigMaps("kube-system").Delete(ctx, "kube-proxy", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"auto", "iptables", "nftables"} {
+		if err := CheckHost(ctx, client, cidr, mode, true); err == nil {
+			t.Errorf("%s unexpectedly allowed an absent kube-proxy", mode)
+		}
+	}
+	if err := CheckHost(ctx, client, cidr, "none", true); err != nil {
+		t.Fatal(err)
+	}
+	metadata := metav1.ObjectMeta{Name: "kube-proxy", Namespace: "kube-system"}
+	for _, conflict := range []runtime.Object{
+		&apps.DaemonSet{ObjectMeta: metadata},
+		&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "old-proxy", Namespace: "kube-system", Labels: map[string]string{"k8s-app": "kube-proxy"}}},
+	} {
+		c := host()
+		if err := c.Tracker().Add(conflict); err != nil {
+			t.Fatal(err)
+		}
+		for _, action := range []string{"install", "upgrade", "test"} {
+			err := Run(ctx, c, action, cidr, "none", nil)
+			if err == nil || !strings.Contains(err.Error(), "conflicts") {
+				t.Errorf("%s accepted %T: %v", action, conflict, err)
+			}
+		}
+	}
+	for _, resource := range []string{"daemonsets", "pods"} {
+		c := host()
+		denied := errors.New("permission denied")
+		c.PrependReactor("*", resource, func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, denied
+		})
+		if err := CheckHost(ctx, c, cidr, "none", true); !errors.Is(err, denied) {
+			t.Errorf("expected a %s read failure, got %v", resource, err)
 		}
 	}
 }

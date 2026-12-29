@@ -63,7 +63,7 @@ three network settings below and choose one image source.
 | `MISOKUBE_CNI_IMAGE` | Registry image reference with `@sha256:` digest |
 | `MISOKUBE_TENANT_API_IMAGE` | Registry image reference with `@sha256:` digest |
 | `MISOKUBE_POD_CIDR` | Host cluster's IPv4 Pod CIDR |
-| `MISOKUBE_KUBE_PROXY_MODE` | Installer expectation. Defaults to `auto`. Pin `nftables` or `iptables` to require that host mode. |
+| `MISOKUBE_KUBE_PROXY_MODE` | Defaults to `auto`. Pin `nftables` or `iptables` to require that host mode. The experimental `none` option enables MisoKube Service routing on a fresh host without kube-proxy. |
 | `VCLUSTER_HOST_API_IP` | Host API's IPv4 address reachable from the syncer on TCP 6443 |
 | `VCLUSTER_EXTERNAL_HOST` | DNS name or IPv4 address clients use for virtual API NodePorts |
 | `MISOKUBE_IMAGE_PULL_SECRET` | Optional name of an existing registry Secret in `misokube-system` |
@@ -84,7 +84,7 @@ when creating a cluster. To create a new kind cluster with the previous
 mode, run `MISOKUBE_KUBE_PROXY_MODE=iptables make kind-cluster`. The
 creation command leaves a cluster of the same name untouched.
 
-On an existing cluster the installer reads the kube-proxy ConfigMap and
+In the standard modes the installer reads the kube-proxy ConfigMap and
 leaves the proxy unchanged. Use a matching chart, installer and orchestrator.
 The published `0.2.0-rc.2` chart still requires iptables.
 
@@ -93,6 +93,12 @@ The published `0.2.0-rc.2` chart still requires iptables.
 | Accept either supported mode | Unset or `MISOKUBE_KUBE_PROXY_MODE=auto` | Omit the field or use `auto` |
 | Require native nftables | `MISOKUBE_KUBE_PROXY_MODE=nftables` | `nftables` |
 | Require iptables | `MISOKUBE_KUBE_PROXY_MODE=iptables` | `iptables` |
+| Fresh test cluster without kube-proxy | `MISOKUBE_KUBE_PROXY_MODE=none` | `none` |
+
+Use the [experimental eBPF mode](ebpf-service-proxy.md) only with images
+and a chart built from the same checkout. Its preflight checks for a
+conflicting kube-proxy DaemonSet or Pods. It leaves existing clusters
+and their proxy rules in place.
 
 An omitted or empty mode in Kubernetes' own proxy configuration means
 iptables. An explicit mode mismatch or unsupported proxy fails preflight.

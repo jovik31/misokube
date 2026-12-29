@@ -11,6 +11,7 @@ import (
 	"github/misokube/pkg/tenantmeta"
 	admission "k8s.io/api/admissionregistration/v1"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/util/yaml"
@@ -23,7 +24,7 @@ func CheckHost(ctx context.Context, client kubernetes.Interface, cidr, proxyMode
 	if proxyMode == "" {
 		proxyMode = "auto"
 	}
-	if proxyMode != "auto" && proxyMode != "iptables" && proxyMode != "nftables" {
+	if proxyMode != "auto" && proxyMode != "iptables" && proxyMode != "nftables" && proxyMode != "none" {
 		return fmt.Errorf("unsupported kube-proxy mode %q", proxyMode)
 	}
 	network, err := netip.ParsePrefix(cidr)
@@ -74,6 +75,25 @@ func CheckHost(ctx context.Context, client kubernetes.Interface, cidr, proxyMode
 	service, err := netip.ParsePrefix(services.Spec.CIDRs[0])
 	if err != nil || !service.Addr().Is4() || service.Overlaps(network) {
 		return fmt.Errorf("invalid or overlapping Service CIDR %s", services.Spec.CIDRs[0])
+	}
+	if proxyMode == "none" {
+		// Only an explicit opt-in permits a missing proxy. Check the workload
+		// itself, since a ConfigMap may be absent or retained independently.
+		_, err := client.AppsV1().DaemonSets("kube-system").Get(ctx, "kube-proxy", metav1.GetOptions{})
+		if err == nil {
+			return fmt.Errorf("kube-proxy mode none conflicts with the kube-proxy DaemonSet")
+		}
+		if !apierrors.IsNotFound(err) {
+			return fmt.Errorf("check kube-proxy DaemonSet: %w", err)
+		}
+		pods, err := client.CoreV1().Pods("kube-system").List(ctx, metav1.ListOptions{LabelSelector: "k8s-app=kube-proxy", Limit: 1})
+		if err != nil {
+			return fmt.Errorf("check kube-proxy Pods: %w", err)
+		}
+		if len(pods.Items) > 0 {
+			return fmt.Errorf("kube-proxy mode none conflicts with kube-proxy Pods")
+		}
+		return nil
 	}
 	proxy, err := client.CoreV1().ConfigMaps("kube-system").Get(ctx, "kube-proxy", metav1.GetOptions{})
 	if err != nil {

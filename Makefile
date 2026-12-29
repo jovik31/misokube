@@ -181,7 +181,7 @@ kind-node-image: ## Build the custom kind node image with networking/eBPF tools
 	$(build_kind_node)
 
 .PHONY: kind-cluster
-kind-cluster: ## Create a local cluster with nftables by default or MISOKUBE_KUBE_PROXY_MODE=iptables
+kind-cluster: ## Create a local cluster with MISOKUBE_KUBE_PROXY_MODE=nftables (default), iptables or none
 	@set -eu; \
 	clusters=$$(kind get clusters); \
 	if grep -Fxq -- "$(KIND_CLUSTER_NAME)" <<< "$$clusters"; then \
@@ -259,9 +259,20 @@ kind-webhook-tls: kind-cluster-check ## Issue the disposable kind cluster webhoo
 	bash hack/e2e/kind-webhook-tls.sh "$(KIND_CONTEXT)"
 
 .PHONY: kind-apply
-kind-apply: kind-install-manifests kind-webhook-tls ## Apply daemon + orchestrator local E2E manifest
+kind-apply: kind-validate-proxy-mode ## Apply daemon + orchestrator local E2E manifest
+ifeq ($(MISOKUBE_KUBE_PROXY_MODE),none)
+kind-apply: kind-cluster-check
+	python3 hack/e2e/kind-runtime.py --preflight "$(KIND_CONTEXT)" "$(LOCAL_DEPLOYMENT)"
+	$(MAKE) kind-install-manifests kind-webhook-tls
+	@set -eu; runtime=$$(mktemp); trap 'rm -f -- "$$runtime"' EXIT; \
+	python3 hack/e2e/kind-runtime.py "$(KIND_CONTEXT)" "$(LOCAL_DEPLOYMENT)" > "$$runtime"; \
+	bash hack/e2e/kind-storage-api.sh "$(KIND_CONTEXT)"; \
+	kubectl --context "$(KIND_CONTEXT)" apply -f "$$runtime"
+else
+kind-apply: kind-install-manifests kind-webhook-tls
 	bash hack/e2e/kind-storage-api.sh "$(KIND_CONTEXT)"
 	kubectl --context $(KIND_CONTEXT) apply -f $(LOCAL_DEPLOYMENT)
+endif
 
 .PHONY: kind-rollout
 kind-rollout: kind-cluster-check ## Restart daemon/orchestrator so newly loaded local images are used

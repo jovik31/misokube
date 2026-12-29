@@ -40,7 +40,7 @@ const (
 	vxlanIngressMark uint32 = 1 << 28
 )
 
-// Guard checks Service grants after kube-proxy selects a backend and verifies
+// Guard checks Service grants after backend selection and verifies
 // Linux forwarding for TC-authorized Pod traffic.
 type Guard struct {
 	nft               knftables.Interface
@@ -48,6 +48,8 @@ type Guard struct {
 	podInterfaceGroup uint32
 	vxlanInterface    string
 	generations       generationStorage
+	selectBackends    selectorPublisher
+	checkSelectors    func() error
 }
 
 func NewGuard(serviceCIDR netip.Prefix, podInterfaceGroup uint32, vxlanInterface string, generations generationStorage) (*Guard, error) {
@@ -159,6 +161,17 @@ func (g *Guard) Replace(ctx context.Context, policy Policy) (map[string]struct{}
 	tx.Add(&knftables.Rule{Chain: authorizeRequest, Rule: "jump " + guardGeneration})
 	tx.Add(&knftables.Rule{Chain: authorizeRequest, Rule: "counter return"})
 	g.addLocalBackendPolicy(tx, policy.Services)
+	var selectors serviceSelectors
+	if g.selectBackends != nil {
+		selectors, err = g.addPodProxy(tx, policy.Services)
+		if err != nil {
+			return nil, err
+		}
+		if err := g.addHostProxy(ctx, tx, policy.host); err != nil {
+			return nil, err
+		}
+		blockPodNodePorts(tx, policy.nodeIPs, policy.host)
+	}
 	g.addLocalServiceReplies(tx, policy.Sources)
 	tx.Add(&knftables.Rule{
 		Chain: guardPreroute,
@@ -193,6 +206,14 @@ func (g *Guard) Replace(ctx context.Context, policy Policy) (map[string]struct{}
 	tx.Add(&knftables.Rule{Chain: guardReplies, Rule: "goto " + dropReplyGrant})
 	if err := g.nft.Run(ctx, tx); err != nil {
 		return nil, fmt.Errorf("service guard: replace nftables policy: %w", err)
+	}
+	// Publish only after the new guard is enforcing the full tuples. A
+	// packet carrying an old slot can only select a currently allowed row.
+	// The empty deny-only transaction also runs if the BPF pin is lost.
+	if g.selectBackends != nil {
+		if err := g.selectBackends(selectors.frontends, selectors.members); err != nil {
+			return nil, fmt.Errorf("publish eBPF Service selectors: %w", err)
+		}
 	}
 	return exhausted, nil
 }
@@ -265,6 +286,12 @@ func (g *Guard) addLocalBackendPolicy(tx *knftables.Transaction, policies []Tena
 // Renew refreshes the kernel lease without resetting the packet counters.
 func (g *Guard) Renew(ctx context.Context, sources []Source) error {
 	tx := g.nft.NewTransaction()
+	if g.selectBackends != nil {
+		if err := g.checkSelectors(); err != nil {
+			return fmt.Errorf("check eBPF Service selectors: %w", err)
+		}
+		renewHostProxy(tx)
+	}
 	tx.Flush(&knftables.Set{Name: sourceLeaseSet})
 	addFreshSources(tx, sources)
 	return g.nft.Run(ctx, tx)

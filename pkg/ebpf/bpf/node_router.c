@@ -1,6 +1,12 @@
 #include "common.h"
 #ifdef MISOKUBE_SERVICE_REPLIES
 #include "service_reply.h"
+#include "service_selector.h"
+
+// Keep in sync with hostProxyMark. Pod Service and NodePort tags exclude
+// a host OUTPUT translation, whose generation is checked by the guard.
+#define HOST_PROXY_MARK (1U << 15)
+#define HOST_PROXY_MASK ((1U << 31) | SERVICE_CONNTRACK_MARK | HOST_PROXY_MARK)
 
 struct peer_mac {
     __u8 bytes[ETH_ALEN];
@@ -109,24 +115,34 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
         is_authorized_service_reply(skb, iph, src_port, dst_port))
         return TC_ACT_OK;
 
-    // Cross-node DNS replies must match a marked client connection above.
-    if (is_dns_backend(iph->saddr))
-        return drop_service_traffic(stats);
-
     struct veth_tenant *src_info = bpf_map_lookup_elem(&tc_podIDs, &iph->saddr);
+    if (is_dns_backend(iph->saddr)) {
+        // A host-network client has no Pod entry. Require a reply to the
+        // host's own DNS translation, never an unsolicited backend packet.
+        if (!dst_info && src_info && src_info->veth_ifindex == (__u32)-1 &&
+            is_service_default_tenant(src_info->tenant) && l4_valid &&
+            is_dns_port(iph, src_port) && active_service_selectors() &&
+            is_marked_reply(skb, iph, src_port, dst_port, HOST_PROXY_MASK, HOST_PROXY_MARK))
+            return TC_ACT_OK;
+        return drop_service_traffic(stats);
+    }
+
     if (is_dns_backend(iph->daddr)) {
         // The trusted origin node enforces the Service VIP and backend before
         // routing over VXLAN. Decapsulation sees only the translated tuple.
-        if (src_info && src_info->veth_ifindex == (__u32)-1 && dst_info &&
-            dst_info->veth_ifindex != (__u32)-1 &&
+        if (dst_info && dst_info->veth_ifindex != (__u32)-1 &&
             is_service_default_tenant(dst_info->tenant) &&
-            l4_valid && is_dns_port(iph, dst_port))
-            return bpf_redirect_peer(dst_info->veth_ifindex, 0);
+            l4_valid && is_dns_port(iph, dst_port)) {
+            if (src_info && src_info->veth_ifindex == (__u32)-1)
+                return bpf_redirect_peer(dst_info->veth_ifindex, 0);
+            if (!src_info && active_service_selectors() && is_peer_vtep(eth, iph->saddr))
+                return TC_ACT_OK;
+        }
         return drop_service_traffic(stats);
     }
 
     if (dst_info && dst_info->veth_ifindex != (__u32)-1) {
-        // kube-proxy can SNAT cross-node host ingress to the sending VTEP.
+        // Cross-node host ingress can be SNATed to the sending VTEP.
         // Keep verified node traffic in Linux and isolate ordinary Pod flows.
         if (!src_info && is_peer_vtep(eth, iph->saddr))
             return TC_ACT_OK;

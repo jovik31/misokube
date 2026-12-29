@@ -44,6 +44,7 @@ type Watcher struct {
 	read          func(context.Context) (policyInputs, error)
 	localPods     func() []LocalPod
 	guard         policyGuard
+	proxy         bool
 	replaceDNS    func([]netip.Addr) error
 	replaceDirect func(map[netip.Addr]string, uint64) error
 	changed       chan struct{}
@@ -78,8 +79,10 @@ func NewWatcher(logger klog.Logger, serviceCIDR netip.Prefix, reader SnapshotRea
 		routingEpoch == nil || endpointEpoch == nil {
 		return nil, errors.New("incomplete worker policy publisher")
 	}
+	reader.proxy = guard.selectBackends != nil
 	w, err := newWatcher(logger, serviceCIDR, reader.read, informers, localPods, guard, replaceDNS)
 	if err == nil {
+		w.proxy = reader.proxy
 		w.replaceDirect = replaceDirect
 		w.heartbeat = heartbeat
 		w.datapath = func() datapathEpoch {
@@ -306,6 +309,15 @@ func (w *Watcher) apply(ctx context.Context, input policyInputs) error {
 	servicesByIP, _, _ := indexServices(services)
 	tenantsByName, _ := indexOwnership(tenants, nil)
 	policies = bindAllocations(policies, servicesByIP, tenantsByName, allocations)
+	dns.Policies = bindAllocations(dns.Policies, servicesByIP, tenantsByName, allocations)
+	combined := append(policies, dns.Policies...)
+	bindLocalBackends(combined, local)
+	if w.proxy {
+		restrictProxyBackends(combined, servicesByIP, decisions)
+	}
+	// append may have copied the policy structs. Use the filtered slice
+	// headers for both the decision log and the DNS transition below.
+	policies = combined[:len(policies)]
 	bound := make(map[string]struct{})
 	for _, policy := range policies {
 		for _, backend := range policy.Backends {
@@ -321,13 +333,13 @@ func (w *Watcher) apply(ctx context.Context, input policyInputs) error {
 			decisions[name] = decision
 		}
 	}
-	dns.Policies = bindAllocations(dns.Policies, servicesByIP, tenantsByName, allocations)
-	combined := append(policies, dns.Policies...)
-	bindLocalBackends(combined, local)
-
 	next := compileEgress(tenants, namespaces, pods, local, workloads)
 	next.Services = combined
 	next.observed = observed
+	if w.proxy {
+		next.host = compileHostProxy(w.serviceCIDR, input)
+		next.nodeIPs = input.nodeIPs
+	}
 	dnsChanged := !w.installed || !reflect.DeepEqual(w.lastDNS, dns.Backends)
 	if !dnsChanged && reflect.DeepEqual(w.last, next) {
 		if err := w.guard.Renew(ctx, next.Sources); err != nil {

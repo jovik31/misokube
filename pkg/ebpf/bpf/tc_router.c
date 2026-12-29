@@ -1,6 +1,7 @@
 #include "common.h"
 #ifdef MISOKUBE_SERVICE_REPLIES
 #include "service_reply.h"
+#include "service_selector.h"
 #endif
 
 volatile const char my_tenant[64] __attribute__((aligned(8)));
@@ -59,8 +60,16 @@ static __always_inline int redirect_local_peer(struct __sk_buff *skb, __u32 dst_
 
 static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 direction)
 {
+    int malformed = TC_ACT_OK;
 #ifdef MISOKUBE_SERVICE_REPLIES
     skb->mark &= ~POD_FORWARD_MARK;
+    // A missing snapshot means kube-proxy mode. An empty snapshot means
+    // selection is enabled, with all grants withdrawn.
+    void *selectors = active_service_selectors();
+    if (selectors) {
+        skb->mark &= ~SERVICE_SLOT_MASK;
+        malformed = TC_ACT_SHOT;
+    }
 #endif
     void *data     = (void *)(long)skb->data;
     void *data_end = (void *)(long)skb->data_end;
@@ -68,7 +77,7 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
     // Parse Ethernet header
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end)
-        return TC_ACT_OK;
+        return malformed;
 
     // Managed veths carry IPv4 and its ARP adjacency traffic.
 #ifdef MISOKUBE_SERVICE_REPLIES
@@ -82,10 +91,10 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
     // Parse IP header
     struct iphdr *iph = (void *)(eth + 1);
     if ((void *)(iph + 1) > data_end)
-        return TC_ACT_OK;
+        return malformed;
 
     if (iph->ihl < 5)
-        return TC_ACT_OK;
+        return malformed;
 
     // Parse L4
     __u16 src_port = 0, dst_port = 0;
@@ -126,6 +135,8 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
     // Managed veths may only originate their assigned IPv4 address. In
     // particular, they cannot impersonate a worker's reserved VXLAN address.
     struct veth_tenant *src_info = src_endpoint;
+    if (selectors && !same_service_tenant(my_tenant, src_info->tenant))
+        return drop_service_traffic(stats);
 
     // Local Service replies go through the client's conntrack entry. Require
     // the assigned source address to have arrived on its own host-side veth.
@@ -177,6 +188,12 @@ static __always_inline int tc_firewall_core(struct __sk_buff *skb, __u32 directi
         return redirect_local_peer(skb, dst_info->veth_ifindex);
     }
 
+#ifdef MISOKUBE_SERVICE_REPLIES
+    // Only on the Linux path, after the Pod IP and ingress interface check.
+    // A zero slot leaves an untranslated VIP for the Service guard to deny.
+    if (selectors && l4_valid && src_port && dst_port)
+        select_service_slot(skb, selectors, iph, data_end, dst_port);
+#endif
     return TC_ACT_OK;
 
 }

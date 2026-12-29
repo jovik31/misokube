@@ -11,9 +11,10 @@ bootstrap: automatic
 imagePullSecret: ""
 
 network:
-  # Auto accepts an existing iptables or nftables proxy. Pin a mode to require it.
+  # Auto accepts an existing iptables or nftables proxy. Set "none" only on a
+  # fresh cluster without kube-proxy to enable MisoKube Service translation.
   kubeProxyMode: auto
-  # Cluster-wide IPv4 range for Pods. See kube-proxy's clusterCIDR.
+  # Cluster-wide IPv4 range for Pods from the host network configuration.
   clusterPodCIDR: ""
   # IPv4 address of the host Kubernetes API on TCP 6443, without the port.
   kubernetesAPIIPv4: ""

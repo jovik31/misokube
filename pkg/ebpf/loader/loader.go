@@ -231,24 +231,25 @@ func openOrCreateSharedTcPodIDsMap() (*ebpf.Map, error) {
 	return m, nil
 }
 
-// Pod TC programs retain a reference to their original redirect map even if
-// the pin is removed. Only startup recovery reloads all surviving programs,
-// so Pod attachment, tunnel repair and probes must agree on one kernel ID
-// for the lifetime of the daemon.
-var vxlanRedirect = vxlanMapPin{path: tcVXLANIfIndexMapPath}
+var vxlanRedirect = tcMapPin{path: tcVXLANIfIndexMapPath, spec: tcVXLANIfIndexMapSpec()}
 
-type vxlanMapPin struct {
+// TC programs retain a reference to their original map even if the pin is
+// removed. Only startup recovery reloads all surviving programs, so loaders
+// and policy publishers must agree on one kernel ID for the daemon lifetime.
+type tcMapPin struct {
 	mu   sync.Mutex
 	path string
+	spec *ebpf.MapSpec
 	id   ebpf.MapID
 }
 
-func (p *vxlanMapPin) open(bootstrap bool) (*ebpf.Map, error) {
+func (p *tcMapPin) open(bootstrap bool) (*ebpf.Map, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	name := filepath.Base(p.path)
 	if p.id == 0 {
 		if !bootstrap {
-			return nil, errors.New("tc_vxlan_ifindex has not been initialized")
+			return nil, fmt.Errorf("%s has not been initialized", name)
 		}
 		if err := ensureBPFFSMounted(BPFFSRoot); err != nil {
 			return nil, err
@@ -259,34 +260,34 @@ func (p *vxlanMapPin) open(bootstrap bool) (*ebpf.Map, error) {
 	}
 	m, err := ebpf.LoadPinnedMap(p.path, nil)
 	if p.id == 0 && errors.Is(err, os.ErrNotExist) {
-		m, err = ebpf.NewMap(tcVXLANIfIndexMapSpec())
+		m, err = ebpf.NewMap(p.spec)
 		if err != nil {
-			return nil, fmt.Errorf("create tc_vxlan_ifindex: %w", err)
+			return nil, fmt.Errorf("create %s: %w", name, err)
 		}
 		if err = m.Pin(p.path); err != nil {
 			m.Close()
 			if !errors.Is(err, os.ErrExist) {
-				return nil, fmt.Errorf("pin tc_vxlan_ifindex: %w", err)
+				return nil, fmt.Errorf("pin %s: %w", name, err)
 			}
 			m, err = ebpf.LoadPinnedMap(p.path, nil)
 		}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("open tc_vxlan_ifindex (expected map ID %d): %w", p.id, err)
+		return nil, fmt.Errorf("open %s (expected map ID %d): %w", name, p.id, err)
 	}
-	if err := tcVXLANIfIndexMapSpec().Compatible(m); err != nil {
+	if err := p.spec.Compatible(m); err != nil {
 		m.Close()
-		return nil, fmt.Errorf("incompatible tc_vxlan_ifindex: %w", err)
+		return nil, fmt.Errorf("incompatible %s: %w", name, err)
 	}
 	info, err := m.Info()
 	if err != nil {
 		m.Close()
-		return nil, fmt.Errorf("read tc_vxlan_ifindex info: %w", err)
+		return nil, fmt.Errorf("read %s info: %w", name, err)
 	}
 	id, ok := info.ID()
 	if !ok || id == 0 || (p.id != 0 && id != p.id) {
 		m.Close()
-		return nil, fmt.Errorf("tc_vxlan_ifindex identity lost (expected %d, got %d), restart daemon to reload Pod TC", p.id, id)
+		return nil, fmt.Errorf("%s identity lost (expected %d, got %d), restart daemon to reload Pod TC", name, p.id, id)
 	}
 	p.id = id
 	return m, nil
@@ -488,6 +489,11 @@ func newTCFirewall(ifaceName, tenant string, serviceReplies bool) (*TCFirewall, 
 			return nil, err
 		}
 		defer identities.Close()
+		selectors, err := addServiceSelectorsReplacement(opts)
+		if err != nil {
+			return nil, err
+		}
+		defer selectors.Close()
 	}
 
 	if err := loadTcFirewallObjectsWithTenant(
@@ -594,6 +600,11 @@ func newNodeRouter(ifaceName string, serviceReplies bool) (*NodeRouter, error) {
 			return nil, err
 		}
 		defer identities.Close()
+		selectors, err := addServiceSelectorsReplacement(opts)
+		if err != nil {
+			return nil, err
+		}
+		defer selectors.Close()
 		peerVTEPs, err = newPeerVTEPsMap()
 		if err != nil {
 			return nil, err

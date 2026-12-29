@@ -14,8 +14,8 @@ case "$mode" in
 esac
 
 case "${MISOKUBE_KUBE_PROXY_MODE:-auto}" in
-    auto|iptables|nftables) ;;
-    *) echo 'MISOKUBE_KUBE_PROXY_MODE must be auto, iptables or nftables' >&2; exit 2 ;;
+    auto|iptables|nftables|none) ;;
+    *) echo 'MISOKUBE_KUBE_PROXY_MODE must be auto, iptables, nftables or none' >&2; exit 2 ;;
 esac
 
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -172,6 +172,32 @@ patches:
               - name: tenant-api
                 imagePullPolicy: IfNotPresent
 EOF
+
+if [[ ${MISOKUBE_KUBE_PROXY_MODE:-auto} == none ]]; then
+    cat >> "$stage/kustomization.yaml" <<EOF
+  - target:
+      group: apps
+      version: v1
+      kind: "DaemonSet|Deployment"
+      name: "daemon|orchestrator|tenant-api"
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: KUBERNETES_SERVICE_HOST, value: "$VCLUSTER_HOST_API_IP"}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: KUBERNETES_SERVICE_PORT, value: "6443"}
+  - target:
+      group: apps
+      version: v1
+      kind: DaemonSet
+      name: daemon
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: MISOKUBE_KUBE_PROXY_MODE, value: "none"}
+EOF
+fi
 
 if [[ -n ${MISOKUBE_IMAGE_PULL_SECRET:-} ]]; then
     # One Pod-level reference also covers the DaemonSet's CNI init container.

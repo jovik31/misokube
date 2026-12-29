@@ -60,23 +60,46 @@ helm template misokube "$chart" --namespace misokube-system -f "$work/helm-value
     -f charts/misokube/site.example.yaml --set-string bootstrap=automatic > "$work/example.yaml"
 grep -q 'VCLUSTER_EXTERNAL_HOST: "tenants.example.org"' "$work/example.yaml"
 grep -q 'VCLUSTER_HOST_API_IP: "192.0.2.10"' "$work/example.yaml"
-for proxy in iptables nftables; do
+for proxy in iptables nftables none; do
     helm template misokube "$chart" --namespace misokube-system -f "$work/helm-values.yaml" \
         --set-string "bootstrap=automatic,network.kubeProxyMode=$proxy" --is-upgrade > "$work/$proxy.yaml"
 done
-python3 - "$work/example.yaml" "$work/iptables.yaml" "$work/nftables.yaml" <<'PY'
+python3 - "$work/example.yaml" "$work/iptables.yaml" "$work/nftables.yaml" "$work/none.yaml" <<'PY'
+import os
 import sys
 import yaml
 
-for path, mode in zip(sys.argv[1:], ("auto", "iptables", "nftables")):
+for path, mode in zip(sys.argv[1:], ("auto", "iptables", "nftables", "none")):
     with open(path) as manifest:
-        hooks = {item["metadata"]["name"]: item["spec"]["containers"][0]["env"]
-                 for item in yaml.safe_load_all(manifest) if item and item["kind"] == "Pod"}
+        items = [item for item in yaml.safe_load_all(manifest) if item]
+    hooks = {item["metadata"]["name"]: item["spec"]["containers"][0]["env"]
+             for item in items if item["kind"] == "Pod"}
+    roles = {item["metadata"]["name"]: item["rules"] for item in items
+             if item["kind"] == "Role" and item["metadata"]["namespace"] == "kube-system"}
     for action in ("setup", "test"):
         env = hooks[f"misokube-helm-{action}"]
         if [v["value"] for v in env if v["name"] == "MISOKUBE_KUBE_PROXY_MODE"] != [mode]:
             sys.exit(f"Expected {mode} for {action} hook")
+        resources = {name for rule in roles[f"misokube-helm-{action}"] for name in rule["resources"]}
+        if resources != ({"daemonsets", "pods"} if mode == "none" else {"configmaps"}):
+            sys.exit(f"Wrong kube-system permissions for {mode} {action} hook")
+    workloads = {item["metadata"]["name"]: item["spec"]["template"]["spec"]["containers"][0]["env"]
+                 for item in items if item["kind"] in ("DaemonSet", "Deployment")}
+    for name in ("daemon", "orchestrator", "tenant-api"):
+        expected = {}
+        if mode == "none":
+            expected = {"KUBERNETES_SERVICE_HOST": os.environ["VCLUSTER_HOST_API_IP"],
+                        "KUBERNETES_SERVICE_PORT": "6443"}
+            if name == "daemon":
+                expected["MISOKUBE_KUBE_PROXY_MODE"] = "none"
+        actual = {v["name"]: v["value"] for v in workloads[name]
+                  if v["name"] in ("MISOKUBE_KUBE_PROXY_MODE", "KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT")}
+        if actual != expected:
+            sys.exit(f"Unexpected {mode} bootstrap settings in {name}: {actual}")
 PY
+MISOKUBE_KUBE_PROXY_MODE=none make render-production > "$work/none-install.yaml"
+MISOKUBE_KUBE_PROXY_MODE=none MISOKUBE_HELM_CHART="$chart" make render-helm > "$work/none-helm.yaml"
+python3 hack/install/check-chart-parity.py "$work/none-install.yaml" "$work/none-helm.yaml"
 for secret in "" "misokube-dockerhub"; do
     MISOKUBE_IMAGE_PULL_SECRET="$secret" make render-production > "$work/misokube.yaml"
     helm template misokube "$chart" --namespace misokube-system --include-crds \

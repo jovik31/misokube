@@ -68,7 +68,7 @@ type serviceObservations struct {
 
 // Compile compiles grants from the current informer and local CNI snapshots.
 // Namespace labels and EndpointSlice writes are administrator-controlled.
-// The dataplane checks both tuples so kube-proxy still selects the endpoint.
+// The dataplane checks both the original and the translated tuples.
 func Compile(
 	serviceCIDR netip.Prefix,
 	tenants []*misokubev1.Tenant,

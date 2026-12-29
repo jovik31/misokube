@@ -41,4 +41,4 @@ rule=(-s "$cidr" '!' -d "$cidr" -m comment --comment misokube-pod-egress -j MASQ
 if iptables -w 5 -t nat -C POSTROUTING "${rule[@]}" 2>/dev/null; then
     iptables -w 5 -t nat -D POSTROUTING "${rule[@]}"
 fi
-rm -f -- "$config" "$pins/tc_podIDs" "$pins/tc_vxlan_ifindex" "$pins/tc_dns_backends" "$pins/tc_direct_ids"
+rm -f -- "$config" "$pins/tc_podIDs" "$pins/tc_vxlan_ifindex" "$pins/tc_dns_backends" "$pins/tc_direct_ids" "$pins/tc_svc_select"

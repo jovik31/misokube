@@ -35,6 +35,11 @@ import (
 )
 
 func run(ctx context.Context, cfg config, logger klog.Logger) error {
+	switch cfg.kubeProxyMode {
+	case "", "auto", "iptables", "nftables", "none":
+	default:
+		return fmt.Errorf("unsupported kube-proxy mode %q", cfg.kubeProxyMode)
+	}
 	if cfg.nodeName == "" {
 		return fmt.Errorf("node name is empty; set --node-name or NODE_NAME")
 	}
@@ -141,6 +146,12 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 	serviceGuard, err := servicepolicy.NewGuard(serviceCIDR, servicePodInterfaceGroup, routingConfig.InterfaceName, stateStore)
 	if err != nil {
 		return fmt.Errorf("create Service guard: %w", err)
+	}
+	if cfg.kubeProxyMode == "none" {
+		serviceGuard.EnableServiceProxy()
+		logger.Info("enabling tenant-aware eBPF Service selection", "serviceCIDR", serviceCIDR)
+	} else if err := loader.ReplaceServiceSelectors(nil, nil); err != nil {
+		return fmt.Errorf("disable eBPF Service selection: %w", err)
 	}
 	// Replace any rules left by a previous process before restoring Pod veths.
 	if _, err := serviceGuard.Replace(ctx, servicepolicy.Policy{}); err != nil {

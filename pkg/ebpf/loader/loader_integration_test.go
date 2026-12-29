@@ -24,7 +24,7 @@ func TestIntegrationVXLANRedirectPinLoss(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.Remove(dir)
-	pin := vxlanMapPin{path: dir + "/redirect"}
+	pin := tcMapPin{path: dir + "/redirect", spec: tcVXLANIfIndexMapSpec()}
 	// Keep the old reference open, like an already attached Pod TC program.
 	original, err := pin.open(true)
 	if err != nil {
@@ -57,7 +57,7 @@ func TestIntegrationVXLANRedirectPinLoss(t *testing.T) {
 		t.Fatalf("repair recreated an unlinked pin: %v", err)
 	}
 	// Simulate a fresh agent that reloads every Pod onto the new map.
-	restart := vxlanMapPin{path: pin.path}
+	restart := tcMapPin{path: pin.path, spec: pin.spec}
 	next, err := restart.open(true)
 	if err != nil {
 		t.Fatal(err)

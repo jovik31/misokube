@@ -30,6 +30,7 @@ type config struct {
 	// masquerading for traffic leaving the cluster-wide Pod CIDR.
 	clusterPodCIDR string
 	serviceCIDR    string
+	kubeProxyMode  string
 
 	resyncPeriod time.Duration
 }
@@ -90,6 +91,8 @@ func parseConfig() config {
 		"shared informer resync period; 0 disables periodic resync",
 	)
 
+	flag.StringVar(&cfg.kubeProxyMode, "kube-proxy-mode", os.Getenv("MISOKUBE_KUBE_PROXY_MODE"),
+		"set none on a cluster without kube-proxy to enable tenant-aware eBPF Service selection")
 	flag.BoolVar(&cfg.checkReady, "check-ready", false, "check local CNI admission readiness and exit")
 	flag.Parse()
 	return cfg

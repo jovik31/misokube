@@ -13,8 +13,8 @@ def main():
     parser.add_argument("profile", type=Path)
     args = parser.parse_args()
     mode = os.environ.get("MISOKUBE_KUBE_PROXY_MODE") or "nftables"
-    if mode not in ("iptables", "nftables"):
-        parser.error("MISOKUBE_KUBE_PROXY_MODE must be iptables or nftables")
+    if mode not in ("iptables", "nftables", "none"):
+        parser.error("MISOKUBE_KUBE_PROXY_MODE must be iptables, nftables or none")
     try:
         profile = yaml.safe_load(args.profile.read_text())
     except (OSError, yaml.YAMLError) as error:

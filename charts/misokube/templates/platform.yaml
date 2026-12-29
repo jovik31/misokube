@@ -28,6 +28,17 @@
       {{- if and $.Values.imagePullSecret (or (eq $object.kind "Deployment") (eq $object.kind "DaemonSet")) -}}
         {{- $_ := set $object.spec.template.spec "imagePullSecrets" (list (dict "name" $.Values.imagePullSecret)) -}}
       {{- end -}}
+      {{- if and (eq $.Values.network.kubeProxyMode "none") (or (eq $object.kind "Deployment") (eq $object.kind "DaemonSet")) -}}
+        {{- /* The host-networked control plane must start before Service routing exists. */ -}}
+        {{- range $container := $object.spec.template.spec.containers -}}
+          {{- $_ := set $container "env" (concat $container.env (list
+              (dict "name" "KUBERNETES_SERVICE_HOST" "value" $network.kubernetesAPIIPv4)
+              (dict "name" "KUBERNETES_SERVICE_PORT" "value" "6443"))) -}}
+          {{- if eq $container.name "daemon" -}}
+            {{- $_ := set $container "env" (append $container.env (dict "name" "MISOKUBE_KUBE_PROXY_MODE" "value" "none")) -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
       {{- if and (eq $object.kind "DaemonSet") (eq $object.metadata.name "daemon") -}}
         {{- range $container := $object.spec.template.spec.initContainers -}}
           {{- $_ := set $container "image" $.Values.images.cni -}}

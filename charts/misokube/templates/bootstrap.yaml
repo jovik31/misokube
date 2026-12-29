@@ -93,10 +93,20 @@ metadata:
   annotations: {{ $annotations | toJson }}
 rules:
   {{- if eq $namespace "kube-system" }}
+  {{- if eq $.Values.network.kubeProxyMode "none" }}
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    resourceNames: ["kube-proxy"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+  {{- else }}
   - apiGroups: [""]
     resources: ["configmaps"]
     resourceNames: ["kube-proxy"]
     verbs: ["get"]
+  {{- end }}
   {{- else if $test }}
   - apiGroups: [""]
     resources: ["pods"]

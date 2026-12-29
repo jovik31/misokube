@@ -120,9 +120,10 @@ extern struct nf_conn *bpf_skb_ct_lookup(struct __sk_buff *skb,
                                          __u32 opts_size) __ksym;
 extern void bpf_ct_release(struct nf_conn *ct) __ksym;
 
-static __always_inline int is_authorized_service_reply(struct __sk_buff *skb,
-                                                        struct iphdr *ip,
-                                                        __u16 src_port, __u16 dst_port)
+static __always_inline int is_marked_reply(struct __sk_buff *skb,
+                                           struct iphdr *ip,
+                                           __u16 src_port, __u16 dst_port,
+                                           __u32 mask, __u32 mark)
 {
     if (!is_tcp_or_udp(ip))
         return 0;
@@ -146,9 +147,17 @@ static __always_inline int is_authorized_service_reply(struct __sk_buff *skb,
     if (!ct)
         return 0;
 
-    int authorized = opts.dir == SERVICE_CONNTRACK_REPLY && (ct->mark & SERVICE_CONNTRACK_MARK);
+    int authorized = opts.dir == SERVICE_CONNTRACK_REPLY && (ct->mark & mask) == mark;
     bpf_ct_release(ct);
     return authorized;
+}
+
+static __always_inline int is_authorized_service_reply(struct __sk_buff *skb,
+                                                        struct iphdr *ip,
+                                                        __u16 src_port, __u16 dst_port)
+{
+    return is_marked_reply(skb, ip, src_port, dst_port,
+                           SERVICE_CONNTRACK_MARK, SERVICE_CONNTRACK_MARK);
 }
 
 #endif

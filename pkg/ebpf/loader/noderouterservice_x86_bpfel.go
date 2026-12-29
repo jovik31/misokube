@@ -95,6 +95,7 @@ type nodeRouterServiceMapSpecs struct {
 	TcPeerVteps   *ebpf.MapSpec `ebpf:"tc_peer_vteps"`
 	TcPodIDs      *ebpf.MapSpec `ebpf:"tc_podIDs"`
 	TcStats       *ebpf.MapSpec `ebpf:"tc_stats"`
+	TcSvcSelect   *ebpf.MapSpec `ebpf:"tc_svc_select"`
 }
 
 // nodeRouterServiceVariableSpecs contains global variables before they are loaded into the kernel.
@@ -129,6 +130,7 @@ type nodeRouterServiceMaps struct {
 	TcPeerVteps   *ebpf.Map `ebpf:"tc_peer_vteps"`
 	TcPodIDs      *ebpf.Map `ebpf:"tc_podIDs"`
 	TcStats       *ebpf.Map `ebpf:"tc_stats"`
+	TcSvcSelect   *ebpf.Map `ebpf:"tc_svc_select"`
 }
 
 func (m *nodeRouterServiceMaps) Close() error {
@@ -139,6 +141,7 @@ func (m *nodeRouterServiceMaps) Close() error {
 		m.TcPeerVteps,
 		m.TcPodIDs,
 		m.TcStats,
+		m.TcSvcSelect,
 	)
 }
 

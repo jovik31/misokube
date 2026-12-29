@@ -89,6 +89,7 @@ type tcFirewallServiceMapSpecs struct {
 	TcIfaceCfg     *ebpf.MapSpec `ebpf:"tc_iface_cfg"`
 	TcPodIDs       *ebpf.MapSpec `ebpf:"tc_podIDs"`
 	TcStats        *ebpf.MapSpec `ebpf:"tc_stats"`
+	TcSvcSelect    *ebpf.MapSpec `ebpf:"tc_svc_select"`
 	TcVxlanIfindex *ebpf.MapSpec `ebpf:"tc_vxlan_ifindex"`
 }
 
@@ -124,6 +125,7 @@ type tcFirewallServiceMaps struct {
 	TcIfaceCfg     *ebpf.Map `ebpf:"tc_iface_cfg"`
 	TcPodIDs       *ebpf.Map `ebpf:"tc_podIDs"`
 	TcStats        *ebpf.Map `ebpf:"tc_stats"`
+	TcSvcSelect    *ebpf.Map `ebpf:"tc_svc_select"`
 	TcVxlanIfindex *ebpf.Map `ebpf:"tc_vxlan_ifindex"`
 }
 
@@ -134,6 +136,7 @@ func (m *tcFirewallServiceMaps) Close() error {
 		m.TcIfaceCfg,
 		m.TcPodIDs,
 		m.TcStats,
+		m.TcSvcSelect,
 		m.TcVxlanIfindex,
 	)
 }

@@ -16,7 +16,17 @@ trap 'rm -rf -- "$workspace"' EXIT
 k get nodes -o json > "$workspace/nodes"
 k -n default get service kubernetes -o json > "$workspace/api-service"
 k get servicecidr kubernetes -o json > "$workspace/service-cidr"
-k -n kube-system get configmap kube-proxy -o json > "$workspace/kube-proxy"
+if [[ ${MISOKUBE_KUBE_PROXY_MODE:-auto} == none ]]; then
+    # A missing ConfigMap alone does not establish that kube-proxy is absent.
+    daemonset=$(k -n kube-system get daemonset kube-proxy --ignore-not-found -o name)
+    proxies=$(k -n kube-system get pods -l k8s-app=kube-proxy -o name)
+    if [[ -n $daemonset || -n $proxies ]]; then
+        echo 'MISOKUBE_KUBE_PROXY_MODE=none requires a cluster without kube-proxy' >&2
+        exit 1
+    fi
+else
+    k -n kube-system get configmap kube-proxy -o json > "$workspace/kube-proxy"
+fi
 k get namespaces -o json > "$workspace/namespaces"
 k get pods --all-namespaces -o json > "$workspace/pods"
 k get statefulsets,replicasets,deployments --all-namespaces -o json > "$workspace/controllers"
@@ -45,56 +55,60 @@ if services.overlaps(cluster) or api_vip not in services:
     sys.exit(f"Service CIDR {services}, API Service {api_vip}, and Pod CIDR {cluster} are inconsistent")
 
 expected = os.environ.get("MISOKUBE_KUBE_PROXY_MODE") or "auto"
-if expected not in ("auto", "iptables", "nftables"):
-    sys.exit("MISOKUBE_KUBE_PROXY_MODE must be auto, iptables or nftables")
-proxy = json.loads((root / "kube-proxy").read_text())["data"].get("config.conf", "")
-if not isinstance(proxy, str) or not proxy.strip():
-    sys.exit("Cannot read the kube-proxy config.conf")
+if expected not in ("auto", "iptables", "nftables", "none"):
+    sys.exit("MISOKUBE_KUBE_PROXY_MODE must be auto, iptables, nftables or none")
 
-# kubeadm emits block YAML with plain top-level keys. Require single-line
-# mode and clusterCIDR values so continuations cannot look like omissions.
-def unique_fields(pairs):
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        sys.exit("Duplicate field in kube-proxy config.conf")
-    return fields
-
-if proxy.lstrip().startswith("{"):
-    try:
-        config = json.loads(proxy, object_pairs_hook=unique_fields)
-    except json.JSONDecodeError:
-        sys.exit("Invalid JSON in kube-proxy config.conf")
+if expected == "none":
+    actual = "none"
 else:
-    fields = []
-    for line in proxy.splitlines():
-        line = re.sub(r"(^|\s)#.*$", "", line).rstrip()
-        if not line or (not fields and line == "---"):
-            continue
-        if line.startswith((" ", "- ")) and fields and fields[-1][0] not in ("mode", "clusterCIDR"):
-            continue
-        field = re.fullmatch(r"([a-zA-Z0-9_-]+)[ \t]*:(?=[ \t]|$)(.*)", line)
-        if not field:
-            sys.exit("Expected kubeadm block YAML in kube-proxy config.conf")
-        key, value = field.groups()
-        value = value.strip()
-        if value in ("~", "null", "Null", "NULL"):
-            value = None
-        elif len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
-            value = value[1:-1]
-        fields.append((key, value))
-    config = unique_fields(fields)
-if not config:
-    sys.exit("Cannot read the kube-proxy config.conf")
-actual = config.get("mode")
-if actual is None or actual == "":
-    actual = "iptables"
-if actual not in ("iptables", "nftables"):
-    sys.exit(f"Unsupported host kube-proxy mode {actual!r}")
-if expected != "auto" and actual != expected:
-    sys.exit(f"Expected kube-proxy mode {expected}, found {actual}")
-proxy_cidr = config.get("clusterCIDR")
-if proxy_cidr not in (None, "", str(cluster)):
-    sys.exit(f"kube-proxy clusterCIDR {proxy_cidr!r} differs from {cluster}")
+    proxy = json.loads((root / "kube-proxy").read_text())["data"].get("config.conf", "")
+    if not isinstance(proxy, str) or not proxy.strip():
+        sys.exit("Cannot read the kube-proxy config.conf")
+
+    # kubeadm emits block YAML with plain top-level keys. Require single-line
+    # mode and clusterCIDR values so continuations cannot look like omissions.
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            sys.exit("Duplicate field in kube-proxy config.conf")
+        return fields
+
+    if proxy.lstrip().startswith("{"):
+        try:
+            config = json.loads(proxy, object_pairs_hook=unique_fields)
+        except json.JSONDecodeError:
+            sys.exit("Invalid JSON in kube-proxy config.conf")
+    else:
+        fields = []
+        for line in proxy.splitlines():
+            line = re.sub(r"(^|\s)#.*$", "", line).rstrip()
+            if not line or (not fields and line == "---"):
+                continue
+            if line.startswith((" ", "- ")) and fields and fields[-1][0] not in ("mode", "clusterCIDR"):
+                continue
+            field = re.fullmatch(r"([a-zA-Z0-9_-]+)[ \t]*:(?=[ \t]|$)(.*)", line)
+            if not field:
+                sys.exit("Expected kubeadm block YAML in kube-proxy config.conf")
+            key, value = field.groups()
+            value = value.strip()
+            if value in ("~", "null", "Null", "NULL"):
+                value = None
+            elif len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+                value = value[1:-1]
+            fields.append((key, value))
+        config = unique_fields(fields)
+    if not config:
+        sys.exit("Cannot read the kube-proxy config.conf")
+    actual = config.get("mode")
+    if actual is None or actual == "":
+        actual = "iptables"
+    if actual not in ("iptables", "nftables"):
+        sys.exit(f"Unsupported host kube-proxy mode {actual!r}")
+    if expected != "auto" and actual != expected:
+        sys.exit(f"Expected kube-proxy mode {expected}, found {actual}")
+    proxy_cidr = config.get("clusterCIDR")
+    if proxy_cidr not in (None, "", str(cluster)):
+        sys.exit(f"kube-proxy clusterCIDR {proxy_cidr!r} differs from {cluster}")
 
 nodes = json.loads((root / "nodes").read_text())["items"]
 if not nodes:

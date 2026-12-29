@@ -16,6 +16,7 @@ import (
 type directProgram struct {
 	program                 *ebpf.Program
 	pods, identities, stats *ebpf.Map
+	selectors, dns, peers   *ebpf.Map
 	source, dest            tcPodIDValue
 	identity                directIdentity
 }
@@ -37,6 +38,7 @@ func loadDirectProgram(t testing.TB, hook, tenant string) *directProgram {
 		t.Cleanup(func() { _ = pod.Close() })
 		f.program, f.pods, outer = pod.TcFirewallIngress, pod.TcPodIDs, pod.TcDirectIds
 		f.stats = pod.TcStats
+		f.selectors = pod.TcSvcSelect
 		// BPF_PROG_TEST_RUN supplies loopback (ifindex 1) by default.
 		f.source.VethIfindex, f.dest.VethIfindex = 1, remote
 	case "vxlan":
@@ -47,6 +49,7 @@ func loadDirectProgram(t testing.TB, hook, tenant string) *directProgram {
 		t.Cleanup(func() { _ = node.Close() })
 		f.program, f.pods, outer = node.TcNodeIngress, node.TcPodIDs, node.TcDirectIds
 		f.stats = node.TcStats
+		f.selectors, f.dns, f.peers = node.TcSvcSelect, node.TcDnsBackends, node.TcPeerVteps
 		f.source.VethIfindex, f.dest.VethIfindex = remote, 2
 	default:
 		t.Fatal("unknown hook", hook)
@@ -106,6 +109,10 @@ func (f *directFixture) check(t testing.TB, want netlink.TcAct) {
 }
 
 func TestIntegrationDirectForwarding(t *testing.T) {
+	// Run alongside the other Service-aware programs in the isolated
+	// conntrack-kfunc test container.
+	t.Run("service-slots", checkServiceSlots)
+	t.Run("host-dns", checkHostDNS)
 	for _, hook := range []string{"pod", "vxlan"} {
 		t.Run(hook, func(t *testing.T) {
 			f := newDirectFixture(t, hook, strings.Repeat("a", 63))

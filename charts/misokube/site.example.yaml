@@ -2,7 +2,8 @@
 # For 0.2.0-rc.1 use the original keys shown in the installation guide.
 # Replace all three examples. Run kubectl against the host cluster.
 network:
-  # Read clusterCIDR from the kube-proxy ConfigMap in kube-system.
+  # For a fresh host created without kube-proxy, set kubeProxyMode: "none".
+  # Read the Pod range from the host cluster's network configuration.
   clusterPodCIDR: "10.244.0.0/16"
   # Check the default/kubernetes EndpointSlices for the API on TCP 6443.
   kubernetesAPIIPv4: "192.0.2.10"

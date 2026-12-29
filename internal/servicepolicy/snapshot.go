@@ -3,6 +3,8 @@ package servicepolicy
 import (
 	"context"
 	"fmt"
+	"net/netip"
+	"slices"
 	"time"
 
 	misokubev1 "github/misokube/pkg/api/misokube.com/v1"
@@ -23,11 +25,14 @@ type SnapshotReader struct {
 	NodeName             string
 	NodeUID              types.UID
 	TrackAddresses       bool
+	proxy                bool
 	ReconcileAttachments func(context.Context, time.Time, []*corev1.Pod, []*corev1.Namespace) error
 }
 
 type policyInputs struct {
 	nodeName     string
+	nodeIP       netip.Addr
+	nodeIPs      []netip.Addr
 	tenants      []*misokubev1.Tenant
 	namespaces   []*corev1.Namespace
 	services     []*corev1.Service
@@ -49,6 +54,9 @@ func (r SnapshotReader) read(ctx context.Context) (policyInputs, error) {
 	options := metav1.ListOptions{}
 	if r.NodeUID != "" {
 		group.Go(func() error {
+			if r.proxy {
+				return r.readProxyNodes(ctx, &out)
+			}
 			node, err := r.Kubernetes.CoreV1().Nodes().Get(ctx, r.NodeName, metav1.GetOptions{})
 			if err != nil {
 				return fmt.Errorf("verify local Node registration: %w", err)
@@ -136,6 +144,38 @@ func (r SnapshotReader) read(ctx context.Context) (policyInputs, error) {
 		return out, r.ReconcileAttachments(parent, started, out.pods, out.namespaces)
 	}
 	return out, nil
+}
+
+// A native Pod can have general egress. Block requests to the registered
+// NodePorts on other workers before masquerading loses the Pod identity.
+func (r SnapshotReader) readProxyNodes(ctx context.Context, out *policyInputs) error {
+	nodes, err := r.Kubernetes.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("list Service proxy nodes: %w", err)
+	}
+	if nodes.Continue != "" || (nodes.RemainingItemCount != nil && *nodes.RemainingItemCount != 0) {
+		return fmt.Errorf("incomplete Service proxy node list")
+	}
+	for i := range nodes.Items {
+		node := &nodes.Items[i]
+		for _, address := range node.Status.Addresses {
+			if address.Type != corev1.NodeInternalIP {
+				continue
+			}
+			if ip, ok := ipv4(address.Address); ok {
+				out.nodeIPs = append(out.nodeIPs, ip)
+				if node.Name == r.NodeName && node.UID == r.NodeUID && node.DeletionTimestamp == nil && !out.nodeIP.IsValid() {
+					out.nodeIP = ip
+				}
+			}
+		}
+	}
+	if !out.nodeIP.IsValid() {
+		return fmt.Errorf("local Node %q registration changed or missing IPv4 InternalIP", r.NodeName)
+	}
+	slices.SortFunc(out.nodeIPs, netip.Addr.Compare)
+	out.nodeIPs = slices.Compact(out.nodeIPs)
+	return nil
 }
 
 func itemPointers[T any](items []T) []*T {
