@@ -61,11 +61,26 @@ static long collect_port(void *map, const struct svc_tuple *key,
     }
     // Both independent LRU evictions and explicit replacement retire a
     // mapping. No new claim may use this key until its reservation is gone.
+    struct svc_charge *charge = bpf_map_lookup_elem(&tc_svc_charge, key);
+    if (charge && charge->active) {
+        __u32 *lock = svc_try_lock(&charge->original);
+        if (!lock)
+            return 0;
+        svc_retire_charge(charge);
+        svc_unlock(lock);
+    }
     if (!r->release) {
         r->release = now + SVC_QUIET;
         return 0;
     }
     bpf_map_delete_elem(&tc_svc_rev, key);
+    if (charge) {
+        struct svc_usage *q = bpf_map_lookup_elem(&tc_svc_quota, &charge->tenant);
+        if (bpf_map_delete_elem(&tc_svc_charge, key))
+            return 0;
+        if (q)
+            __sync_fetch_and_sub(&q->reservations, 1);
+    }
     if (!bpf_map_delete_elem(&tc_svc_ports, key))
         svc_event(PORT_RELEASED);
     return 0;

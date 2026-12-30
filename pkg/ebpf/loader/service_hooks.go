@@ -53,6 +53,9 @@ func EnsureServiceHooks(cidr netip.Prefix, nodeIP netip.Addr, extraIfIndexes ...
 	if err := reserveExistingReplies(collection.Maps["tc_svc_rev"], collection.Maps["tc_svc_ports"]); err != nil {
 		return fmt.Errorf("reserve pinned Service reply tuples: %w", err)
 	}
+	if err := restoreServiceQuotas(collection.Maps); err != nil {
+		return fmt.Errorf("restore Service tenant budgets: %w", err)
+	}
 	state := &serviceHookState{cidr: cidr, nodeIP: nodeIP, extra: slices.Clone(extraIfIndexes)}
 	return state.install(collection)
 }
@@ -64,11 +67,19 @@ func reserveExistingReplies(reverse, ports *ebpf.Map) error {
 	var key, owner statusTuple
 	it := reverse.Iterate()
 	for it.Next(&key, &owner) {
-		if err := ports.Update(key, serviceReservation{}, ebpf.UpdateNoExist); err != nil && !errors.Is(err, ebpf.ErrKeyExist) {
+		if err := ensureServiceReservation(ports, key); err != nil {
 			return err
 		}
 	}
 	return it.Err()
+}
+
+func ensureServiceReservation(ports *ebpf.Map, key statusTuple) error {
+	err := ports.Update(key, serviceReservation{}, ebpf.UpdateNoExist)
+	if errors.Is(err, ebpf.ErrKeyExist) {
+		return nil
+	}
+	return err
 }
 
 func (s *serviceHookState) install(collection *ebpf.Collection) error {

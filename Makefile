@@ -336,6 +336,10 @@ kind-connectivity-test: kind-cluster-check ## Run connectivity tests against the
 kind-service-policy-test: kind-cluster-check ## Test tenant-aware IPv4 Services and shared DNS
 	python3 hack/e2e/service-policy.py --context $(KIND_CONTEXT)
 
+.PHONY: kind-ebpf-quota-test
+kind-ebpf-quota-test: kind-cluster-check ## Fill a small tenant quota in a disposable proxy-free kind lab and replace one agent
+	python3 hack/e2e/kind-tenant-quota.py --context "kind-$(KIND_CLUSTER_NAME)" --restart-agent
+
 .PHONY: kind-ebpf-service-test kind-ebpf-restart-test
 kind-ebpf-restart-test: kind-cluster-check ## Roll NodeAgents in a disposable proxy-free kind lab and recheck existing Pods
 kind-ebpf-service-test: kind-cluster-check ## Verify proxy-free host networking, tenant routing and backend selection

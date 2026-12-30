@@ -88,6 +88,9 @@ var (
 		servicePin("tc_svc_ports", ebpf.Hash, 16, 24, 131072),
 		servicePin("tc_svc_busy", ebpf.Array, 4, 4, 16384),
 		servicePin("tc_svc_life", ebpf.PerCPUArray, 4, 8, 7),
+		servicePin("tc_svc_limits", ebpf.Array, 4, 8, 1),
+		serviceQuotaPin("tc_svc_quota", 64, 32),
+		serviceQuotaPin("tc_svc_charge", 16, 84),
 	}
 )
 

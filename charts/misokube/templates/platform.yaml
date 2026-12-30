@@ -35,7 +35,16 @@
               (dict "name" "KUBERNETES_SERVICE_HOST" "value" $network.kubernetesAPIIPv4)
               (dict "name" "KUBERNETES_SERVICE_PORT" "value" "6443"))) -}}
           {{- if eq $container.name "daemon" -}}
-            {{- $_ := set $container "env" (append $container.env (dict "name" "MISOKUBE_KUBE_PROXY_MODE" "value" "none")) -}}
+            {{- /* Older releases upgraded with --reuse-values may omit both limits. */ -}}
+            {{- $flows := int (default 8192 $.Values.network.serviceTenantFlowLimit) -}}
+            {{- $reservations := int (default 16384 $.Values.network.serviceTenantReservationLimit) -}}
+            {{- if lt $reservations $flows -}}
+              {{- fail "network.serviceTenantReservationLimit must be at least network.serviceTenantFlowLimit" -}}
+            {{- end -}}
+            {{- $_ := set $container "env" (concat $container.env (list
+                (dict "name" "MISOKUBE_KUBE_PROXY_MODE" "value" "none")
+                (dict "name" "MISOKUBE_SERVICE_TENANT_FLOW_LIMIT" "value" (toString $flows))
+                (dict "name" "MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT" "value" (toString $reservations)))) -}}
           {{- end -}}
         {{- end -}}
       {{- end -}}

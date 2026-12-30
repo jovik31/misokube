@@ -84,4 +84,5 @@ fi
 rm -f -- "$config" "$pins/tc_podIDs" "$pins/tc_vxlan_ifindex" "$pins/tc_dns_backends" "$pins/tc_direct_ids" \
     "$pins/tc_svc_select" "$pins/tc_svc_affinity" "$pins/tc_svc_fwd" "$pins/tc_svc_rev" \
     "$pins/tc_svc_stats" "$pins/tc_svc_lease" "$pins/tc_svc_return" \
-    "$pins/tc_svc_ports" "$pins/tc_svc_busy" "$pins/tc_svc_life"
+    "$pins/tc_svc_ports" "$pins/tc_svc_busy" "$pins/tc_svc_life" \
+    "$pins/tc_svc_limits" "$pins/tc_svc_quota" "$pins/tc_svc_charge"

@@ -185,8 +185,26 @@ esac
             env.extend([{"name": "KUBERNETES_SERVICE_HOST", "value": "192.0.2.3"},
                         {"name": "KUBERNETES_SERVICE_PORT", "value": "7443"}])
             if obj["metadata"]["name"] == "daemon":
-                env.append({"name": "MISOKUBE_KUBE_PROXY_MODE", "value": "none"})
+                env.extend([{"name": "MISOKUBE_KUBE_PROXY_MODE", "value": "none"},
+                            {"name": "MISOKUBE_SERVICE_TENANT_FLOW_LIMIT", "value": "8192"},
+                            {"name": "MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT", "value": "16384"}])
         self.assertEqual(list(yaml.safe_load_all(applied.read_text())), original)
+
+    def test_proxy_free_apply_validates_tenant_limits_before_bootstrap(self):
+        args = self.proxy_free_apply_args()
+        for flows, reservations in (("0", "1"), ("65536", "131071"), ("1", "131072"), ("2", "1"), ("1", "bad")):
+            with self.subTest(flows=flows, reservations=reservations):
+                result = self.make(*args, MISOKUBE_SERVICE_TENANT_FLOW_LIMIT=flows,
+                                   MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT=reservations)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("MISOKUBE_SERVICE_TENANT_", result.stderr)
+                for step in ("installed", "storage", "applied"):
+                    self.assertFalse((self.work / step).exists(), step)
+        result = self.make(*args, MISOKUBE_SERVICE_TENANT_FLOW_LIMIT="1", MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        daemon = next(obj for obj in yaml.safe_load_all((self.work / "applied").read_text()) if obj["kind"] == "DaemonSet")
+        env = daemon["spec"]["template"]["spec"]["containers"][0]["env"]
+        self.assertEqual([e["value"] for e in env if e["name"].startswith("MISOKUBE_SERVICE_TENANT_")], ["1", "1"])
 
     def test_agent_restart_requires_an_explicit_proxy_free_kind_test(self):
         for context, flags in (("kind-lab", []), ("production", ["--ebpf"])):

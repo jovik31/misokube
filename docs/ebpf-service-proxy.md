@@ -149,6 +149,40 @@ shared across tenants. The translator probes up to 64 candidates in
 10000–29999. It drops a new request if it cannot claim a unique tuple.
 Heavy churn can exhaust reservations before the next cleanup.
 
+### Per-tenant limits
+
+Each node applies the same two ceilings independently to every tenant.
+The defaults allow one tenant to use up to an eighth of each node-wide
+map's nominal capacity for forward flows and reservations.
+
+| Resource | Default | Helm value | Installer and kind environment variable |
+| --- | ---: | --- | --- |
+| Active TCP and UDP flows | 8,192 | `network.serviceTenantFlowLimit` | `MISOKUBE_SERVICE_TENANT_FLOW_LIMIT` |
+| Active and retiring port reservations | 16,384 | `network.serviceTenantReservationLimit` | `MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT` |
+
+Use 1–65,535 flows and at least as many reservations, up to 131,071.
+Leave room for churn while old ports are held. Changing the settings
+requires a NodeAgent rollout. Lowering a ceiling preserves existing
+connections and blocks admissions that need more of that resource.
+
+Pod requests, including shared DNS, count against the verified source
+tenant in `tc_podIDs`. External vCluster NodePorts count against the
+registered backend Pod's tenant. The full tenant name identifies the
+account across policy changes and agent restarts. Host-originated
+Service traffic is exempt. Direct Pod connections use separate policy.
+
+Each admitted translation uses one flow slot and one reservation.
+Replacing it for the same tenant transfers the flow slot and claims
+another reservation. If the new claim fails, the old mapping stays in
+place. Collection returns a flow slot when it finds an expired or broken
+pair. Its reservation stays charged during the 120-second quiet period,
+even if the VIP or NodePort is reassigned to another tenant.
+
+These are admission limits. Several tenants together can still fill
+node-wide maps, and LRU eviction can interrupt active connections.
+The limits do not allocate dedicated capacity or cover affinity entries,
+direct-traffic return grants or selector rows.
+
 ## Inspect a node
 
 In kind, select the agent on the affected node. Use `default` for the local
@@ -167,8 +201,9 @@ docker exec "$node" tc filter show dev eth0 ingress
 
 The read-only JSON reports the `tc_svc_stats` map ID, lease activity and
 configured duration, Pod VIP generations, source IPs, host frontends and
-cached Pod flows with `tcpState` for TCP. Compare `authorize_service_request`, `drop_tenant_mismatch`
-and `drop_unknown_vip` deltas with NodeAgent logs and receiver evidence.
+cached Pod flows with `tcpState` for TCP. Compare changes in
+`authorize_service_request`, `drop_tenant_mismatch` and `drop_unknown_vip`
+with NodeAgent logs and receiver evidence.
 A cached flow can outlive its grant. Missing maps or failed reads make
 the command fail.
 
@@ -179,6 +214,18 @@ that ran out of candidates. `port_reservation_failed` indicates a map
 insertion error, including a full table. `flow_update_busy` counts
 requests dropped during concurrent changes. Check NodeAgent logs for
 `Service flow collection failed` if capacity does not recover.
+
+`tenantLimits` reports the node settings. Under `tenantQuotas`, look up
+the tenant name to see `flows`, `reservations`, `flowDrops` and
+`reservationDrops`. Drops count rejected packets, including retries.
+Rising reservation drops with spare flow slots often indicate rapid
+connection turnover. The agent rebuilds usage from pinned charges on
+restart and retains drop counts for accounts with reservations. It
+removes empty accounts during startup. When upgrading an earlier
+proxy-free build, it adopts live translations whose owner can still be
+identified. If the agent cannot verify the owner of an older active
+mapping, it retires the mapping and the client must reconnect. Older
+holds without an identifiable owner drain normally.
 
 Look for `misokube_svc_host` on `lo` and `misokube_svc_edge` on each
 underlay interface at TC ingress priority 19787, handle `0x4d4b`. A
@@ -201,7 +248,9 @@ bash hack/e2e/test-service-proxy.sh
 The kernel tests exercise SYN reuse, half-closes, resets, idle expiry,
 loss of either mapping, and recovery from two pressure cases. One fills
 all 20,000 translated ports for a backend. The other fills the entire
-node reservation map.
+node reservation map. The quota tests race 64 new connections against
+an eight-flow limit, reassign a NodePort to another tenant, lower the
+limits during recovery and check that missing pins cannot strand a charge.
 
 The Service socket test uses synthetic Kubernetes objects and real veths,
 TC programs and pinned maps. It checks TCP and UDP, hairpin routing,
@@ -221,6 +270,28 @@ One connected UDP client follows a selector change across workers.
 open while rolling the DaemonSet and repeats distribution and isolation
 checks with the same Pod UIDs and ClientIP selections. Full CI runs
 this variant, grant revocation and VIP reuse.
+
+To exercise quota isolation, start a separate disposable lab with small limits.
+The test fills one tenant's budget, checks established sockets, opens
+connections for the second tenant and repeats after a worker agent restart.
+
+```bash
+export KIND_CLUSTER_NAME=misokube-quota
+export KUBECONFIG="$(mktemp -d)/kubeconfig"
+export MISOKUBE_KUBE_PROXY_MODE=none
+export MISOKUBE_SERVICE_TENANT_FLOW_LIMIT=64
+export MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT=96
+make kind-e2e
+make kind-e2e-fixtures
+make kind-ebpf-quota-test
+```
+
+For the reservation test, wait until the first tenant's UDP flows
+expire, about 135 seconds after the first run. Confirm in
+`--service-status` that more than 32 reservations are still held and
+the flow count is near zero. During that hold run
+`python3 hack/e2e/kind-tenant-quota.py --context "kind-$KIND_CLUSTER_NAME" --expect-reservation-limit`.
+Unset both overrides before using normal limits in a new lab.
 
 For Helm and two real vClusters, use a clean checkout with Helm and
 Docker Buildx in addition to the tools above. The release test creates

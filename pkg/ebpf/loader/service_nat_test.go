@@ -96,7 +96,8 @@ func TestNativeProgramsShareNATLayout(t *testing.T) {
 		}
 		for _, pin := range natPins {
 			got, want := spec.Maps[pin.spec.Name], pin.spec
-			if got == nil || got.Type != want.Type || got.MaxEntries != want.MaxEntries || got.KeySize != want.KeySize || got.ValueSize != want.ValueSize {
+			if got == nil || got.Type != want.Type || got.MaxEntries != want.MaxEntries ||
+				got.KeySize != want.KeySize || got.ValueSize != want.ValueSize || got.Flags != want.Flags {
 				t.Fatalf("incompatible map %v, want %v", got, want)
 			}
 		}

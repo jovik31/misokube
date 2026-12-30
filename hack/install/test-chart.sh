@@ -14,6 +14,7 @@ export MISOKUBE_POD_CIDR=10.244.0.0/16
 export VCLUSTER_HOST_API_IP=10.80.1.10
 export VCLUSTER_EXTERNAL_HOST=vclusters.example.invalid
 unset MISOKUBE_HELM_CHART MISOKUBE_IMAGES_FILE MISOKUBE_IMAGE_PULL_SECRET MISOKUBE_RELEASE_SHA256 MISOKUBE_KUBE_PROXY_MODE
+unset MISOKUBE_SERVICE_TENANT_FLOW_LIMIT MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT
 # Reject reserved names and namespace collisions before contacting the API.
 for tenant in system blue; do
     status=0
@@ -69,6 +70,13 @@ helm template misokube "$chart" --namespace misokube-system -f "$work/legacy.yam
 MISOKUBE_KUBE_PROXY_MODE=none make render-production > "$work/none-install.yaml"
 MISOKUBE_KUBE_PROXY_MODE=none MISOKUBE_HELM_CHART="$chart" make render-helm > "$work/none-helm.yaml"
 python3 hack/install/check-chart-parity.py "$work/none-install.yaml" "$work/none-helm.yaml"
+(
+    export MISOKUBE_KUBE_PROXY_MODE=none
+    export MISOKUBE_SERVICE_TENANT_FLOW_LIMIT=65535 MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT=131071
+    make render-production > "$work/none-install-custom.yaml"
+    MISOKUBE_HELM_CHART="$chart" make render-helm > "$work/none-helm-custom.yaml"
+    python3 hack/install/check-chart-parity.py "$work/none-install-custom.yaml" "$work/none-helm-custom.yaml"
+)
 python3 - "$work" <<'PY'
 import os
 from pathlib import Path
@@ -77,14 +85,15 @@ import yaml
 
 direct_api = {"KUBERNETES_SERVICE_HOST": os.environ["VCLUSTER_HOST_API_IP"],
               "KUBERNETES_SERVICE_PORT": "6443"}
-for profile in ("example", "iptables", "nftables", "none", "none-fresh", "none-install", "none-helm"):
+for profile in ("example", "iptables", "nftables", "none", "none-fresh", "none-install", "none-helm",
+                "none-install-custom", "none-helm-custom"):
     mode = "auto" if profile == "example" else profile.split("-")[0]
     with (Path(sys.argv[1]) / f"{profile}.yaml").open() as manifest:
         items = [item for item in yaml.safe_load_all(manifest) if item]
     hooks = {item["metadata"]["name"]: item["spec"] for item in items if item["kind"] == "Pod"}
     roles = {item["metadata"]["name"]: item["rules"] for item in items
              if item["kind"] == "Role" and item["metadata"]["namespace"] == "kube-system"}
-    external = profile in ("none-install", "none-helm")
+    external = profile.startswith(("none-install", "none-helm"))
     if external and (hooks or roles):
         sys.exit(f"External bootstrap unexpectedly installed automatic hooks in {profile}")
     for action in (() if external else ("setup", "test")):
@@ -114,8 +123,11 @@ for profile in ("example", "iptables", "nftables", "none", "none-fresh", "none-i
             expected = direct_api.copy()
             if name == "daemon":
                 expected["MISOKUBE_KUBE_PROXY_MODE"] = "none"
+                expected["MISOKUBE_SERVICE_TENANT_FLOW_LIMIT"] = "65535" if profile.endswith("-custom") else "8192"
+                expected["MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT"] = "131071" if profile.endswith("-custom") else "16384"
         actual = [(v["name"], v["value"]) for v in workloads[name]
-                  if v["name"] in direct_api or v["name"] == "MISOKUBE_KUBE_PROXY_MODE"]
+                  if v["name"] in direct_api or v["name"] == "MISOKUBE_KUBE_PROXY_MODE"
+                  or v["name"].startswith("MISOKUBE_SERVICE_TENANT_")]
         if sorted(actual) != sorted(expected.items()):
             sys.exit(f"Unexpected {profile} bootstrap settings in {name}: {actual}")
 PY
@@ -144,6 +156,18 @@ reject() {
 reject --namespace default
 reject --namespace misokube-system --set-string bootstrap=unknown
 reject --namespace misokube-system --set-string network.kubeProxyMode=ipvs
+for limits in "0 1" "1 0" "65536 131071" "1 131072" "2 1" "too-many 4" "1 1.5"; do
+    read -r flows reservations <<< "$limits"
+    reject --namespace misokube-system --set network.kubeProxyMode=none \
+        --set "network.serviceTenantFlowLimit=$flows,network.serviceTenantReservationLimit=$reservations"
+    if MISOKUBE_KUBE_PROXY_MODE=none MISOKUBE_SERVICE_TENANT_FLOW_LIMIT="$flows" \
+        MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT="$reservations" bash hack/install/production.sh render \
+            > "$work/rejected" 2>&1; then
+        echo "Installer accepted invalid Service limits $limits" >&2
+        exit 1
+    fi
+    grep -Fq 'MISOKUBE_SERVICE_TENANT_' "$work/rejected"
+done
 if MISOKUBE_KUBE_PROXY_MODE=ipvs bash hack/install/production.sh render-helm 2> "$work/rejected"; then
     echo 'Installer accepted an unsupported kube-proxy mode' >&2
     exit 1

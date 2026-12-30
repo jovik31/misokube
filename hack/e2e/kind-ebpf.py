@@ -9,7 +9,7 @@ from service_status import parse_status
 
 MAP_ROOT = "/sys/fs/bpf/misokube/tc"
 SERVICE_MAPS = ("tc_svc_affinity", "tc_svc_fwd", "tc_svc_rev", "tc_svc_stats", "tc_svc_lease", "tc_svc_return",
-                "tc_svc_ports", "tc_svc_busy", "tc_svc_life")
+                "tc_svc_ports", "tc_svc_busy", "tc_svc_life", "tc_svc_limits", "tc_svc_quota", "tc_svc_charge")
 
 
 def run(*args):

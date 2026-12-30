@@ -104,6 +104,7 @@ static __always_inline int svc_same(const struct svc_tuple *a, const struct svc_
 }
 
 #include "service_flow.h"
+#include "service_quota.h"
 
 static __always_inline int svc_member(void *rows, const struct svc_tuple *p, __u32 index, __u32 group)
 {
@@ -206,18 +207,19 @@ static __always_inline int svc_reply(struct __sk_buff *skb, void *rows, const st
 }
 
 #ifdef MISOKUBE_POD_SELECTOR
-// Claim both keys before sending the first packet. A reservation is never
-// stolen, even if an LRU entry goes missing during a competing allocation.
-static __noinline int svc_claim(struct svc_tuple *p, struct svc_flow *flow,
-                                 struct svc_reservation *pending)
+// Keep the bounded port search separate from the publication paths.
+__noinline int svc_reserve_port(__u16 original, struct svc_flow *flow,
+                                struct svc_reservation *pending)
 {
+    if (!flow || !pending)
+        return -1;
     __u32 seed = bpf_get_prandom_u32() % 20000;
     pending->release = bpf_ktime_get_boot_ns() + SVC_QUIET;
     // A coprime stride samples the whole range instead of a contiguous
     // block when many clients connect to the same backend.
     for (__u32 i = 0; i < 64; ++i) {
         flow->wire.sport = 10000 + (seed + i * 7919) % 20000;
-        if (flow->wire.sport == p->sport)
+        if (flow->wire.sport == original)
             continue;
         struct svc_tuple rev = svc_reverse(&flow->wire);
         const struct svc_return *used = bpf_map_lookup_elem(&tc_svc_return, &rev);
@@ -232,24 +234,89 @@ static __noinline int svc_claim(struct svc_tuple *p, struct svc_flow *flow,
             svc_event(RESERVATION_FULL);
             return -1;
         }
-        if (bpf_map_update_elem(&tc_svc_rev, &rev, p, BPF_NOEXIST)) {
-            bpf_map_delete_elem(&tc_svc_ports, &rev);
-            continue;
-        }
-        // The original tuple's stripe is held. Publish only after both
-        // claims succeed so pressure cannot tear down the previous flow.
-        if (bpf_map_update_elem(&tc_svc_fwd, p, flow, BPF_ANY)) {
-            bpf_map_delete_elem(&tc_svc_rev, &rev);
-            bpf_map_delete_elem(&tc_svc_ports, &rev);
-            return -1;
-        }
-        struct svc_reservation *hold = bpf_map_lookup_elem(&tc_svc_ports, &rev);
-        if (hold)
-            hold->release = 0;
         return 0;
     }
     svc_event(PORT_EXHAUSTED);
     return -1;
+}
+
+// Claim both keys before sending the first packet. A reservation is never
+// stolen, even if an LRU entry goes missing during a competing allocation.
+static __always_inline int svc_claim(struct svc_tuple *p, struct svc_flow *flow,
+                                      struct svc_reservation *pending, const struct svc_charge *charge)
+{
+    if (svc_reserve_port(p->sport, flow, pending))
+        return -1;
+    struct svc_tuple rev = svc_reverse(&flow->wire);
+    if (charge && bpf_map_update_elem(&tc_svc_charge, &rev, charge, BPF_NOEXIST))
+        goto failed;
+    if (bpf_map_update_elem(&tc_svc_rev, &rev, p, BPF_NOEXIST))
+        goto uncharge;
+    // The original tuple's stripe is held. Publish only after both
+    // claims succeed so pressure cannot tear down the previous flow.
+    if (bpf_map_update_elem(&tc_svc_fwd, p, flow, BPF_ANY)) {
+        bpf_map_delete_elem(&tc_svc_rev, &rev);
+        goto uncharge;
+    }
+    struct svc_reservation *hold = bpf_map_lookup_elem(&tc_svc_ports, &rev);
+    if (hold)
+        hold->release = 0;
+    return 0;
+
+uncharge:
+    if (charge)
+        bpf_map_delete_elem(&tc_svc_charge, &rev);
+failed:
+    bpf_map_delete_elem(&tc_svc_ports, &rev);
+    return -1;
+}
+
+// Charge a Pod's own tenant, including shared DNS, or the registered
+// backend's tenant for an external NodePort. Host clients stay independent.
+// A global BPF function lets the verifier check admission once, independent
+// of the caller's selector, affinity and TCP state branches.
+__noinline int svc_open(struct svc_tuple *p, struct svc_flow *next,
+                        struct svc_reservation *pending)
+{
+    if (!p || !next || !pending)
+        return -1;
+    if (next->path == HOST)
+        return svc_claim(p, next, pending, 0);
+    __be32 ip = next->path == POD ? p->src : next->wire.dst;
+    const struct veth_tenant *owner = bpf_map_lookup_elem(&tc_podIDs, &ip);
+    if (!owner || !owner->tenant[0] ||
+        (next->path == POD && owner->veth_ifindex != next->client_if))
+        return -1;
+    struct svc_charge charge = {.original = *p, .active = 1};
+    __builtin_memcpy(charge.tenant.name, owner->tenant, sizeof(charge.tenant.name));
+    struct svc_usage *q = svc_account(&charge.tenant);
+    if (!q)
+        return -1;
+
+    struct svc_charge *old = 0;
+    const struct svc_flow *prior = bpf_map_lookup_elem(&tc_svc_fwd, p);
+    if (prior) {
+        struct svc_tuple rev = svc_reverse(&prior->wire);
+        old = bpf_map_lookup_elem(&tc_svc_charge, &rev);
+        if (old && (!old->active || !svc_same(&old->original, p)))
+            old = 0;
+    }
+    int transfer = old && svc_same_owner(&old->tenant, &charge.tenant);
+    if (svc_admit(q, transfer))
+        return -1;
+    if (svc_claim(p, next, pending, &charge)) {
+        __sync_fetch_and_sub(&q->reservations, 1);
+        if (!transfer)
+            __sync_fetch_and_sub(&q->flows, 1);
+        return -1;
+    }
+    if (old) {
+        if (transfer)
+            old->active = 0;
+        else
+            svc_retire_charge(old);
+    }
+    return 0;
 }
 
 static __always_inline int svc_current(void *rows, const struct svc_tuple *p,
@@ -347,7 +414,7 @@ static __always_inline int svc_request(struct __sk_buff *skb, void *rows, struct
                     pending.has_prior = 1;
                 }
             }
-            if (!svc_claim(p, &next, &pending))
+            if (!svc_open(p, &next, &pending))
                 svc_event(replacing ? REPLACED_FLOW : NEW_FLOW);
         }
         svc_unlock(lock);

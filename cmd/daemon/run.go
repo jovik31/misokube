@@ -35,10 +35,8 @@ import (
 )
 
 func run(ctx context.Context, cfg config, logger klog.Logger) error {
-	switch cfg.kubeProxyMode {
-	case "", "auto", "iptables", "nftables", "none":
-	default:
-		return fmt.Errorf("unsupported kube-proxy mode %q", cfg.kubeProxyMode)
+	if err := cfg.configureServiceProxy(); err != nil {
+		return err
 	}
 	if cfg.nodeName == "" {
 		return fmt.Errorf("node name is empty; set --node-name or NODE_NAME")

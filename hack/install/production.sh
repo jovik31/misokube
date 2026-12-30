@@ -14,7 +14,16 @@ case "$mode" in
 esac
 
 case "${MISOKUBE_KUBE_PROXY_MODE:-auto}" in
-    auto|iptables|nftables|none) ;;
+    auto|iptables|nftables) ;;
+    none)
+        flows=${MISOKUBE_SERVICE_TENANT_FLOW_LIMIT:-8192}
+        reservations=${MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT:-16384}
+        if [[ ! $flows =~ ^[1-9][0-9]{0,4}$ || ! $reservations =~ ^[1-9][0-9]{0,5}$ ]] ||
+            (( flows > 65535 || reservations > 131071 || reservations < flows )); then
+            echo 'MISOKUBE_SERVICE_TENANT_FLOW_LIMIT must be 1..65535 and MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT must be between that value and 131071' >&2
+            exit 2
+        fi
+        ;;
     *) echo 'MISOKUBE_KUBE_PROXY_MODE must be auto, iptables, nftables or none' >&2; exit 2 ;;
 esac
 
@@ -103,6 +112,9 @@ if [[ "$mode" == render-helm || "$mode" == install-helm ]]; then
         --set-string "network.tenantKubeconfigHost=$VCLUSTER_EXTERNAL_HOST"
         --set-string "imagePullSecret=${MISOKUBE_IMAGE_PULL_SECRET:-}"
     )
+    if [[ ${MISOKUBE_KUBE_PROXY_MODE:-auto} == none ]]; then
+        options+=(--set "network.serviceTenantFlowLimit=$flows,network.serviceTenantReservationLimit=$reservations")
+    fi
     # Check the package and values before writing any bootstrap resources.
     helm template misokube "$chart" --include-crds "${options[@]}" > "$stage/rendered.yaml"
     if [[ "$mode" == render-helm ]]; then
@@ -196,6 +208,12 @@ if [[ ${MISOKUBE_KUBE_PROXY_MODE:-auto} == none ]]; then
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value: {name: MISOKUBE_KUBE_PROXY_MODE, value: "none"}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: MISOKUBE_SERVICE_TENANT_FLOW_LIMIT, value: "$flows"}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT, value: "$reservations"}
 EOF
 fi
 

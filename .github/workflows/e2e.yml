@@ -43,11 +43,17 @@ jobs:
             docker tag "localhost/misokube/$name:ci-$GITHUB_SHA" "localhost/misokube/$name:dev"
           done
           kind load docker-image --name "$KIND_CLUSTER_NAME" localhost/misokube/{daemon,cni,orchestrator}:dev
-          make kind-apply
+          MISOKUBE_SERVICE_TENANT_FLOW_LIMIT=64 MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT=96 make kind-apply
           kubectl rollout status daemonset/daemon --timeout=180s
           kubectl rollout status deployment/orchestrator --timeout=180s
           bash hack/e2e/kind-metrics.sh "kind-$KIND_CLUSTER_NAME"
           make kind-e2e-fixtures
+      - name: Check tenant quotas across an agent restart and restore default limits
+        run: |
+          make kind-ebpf-quota-test
+          kubectl set env daemonset/daemon --containers=daemon \
+            MISOKUBE_SERVICE_TENANT_FLOW_LIMIT- MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT-
+          kubectl rollout status daemonset/daemon --timeout=180s
       - name: Verify tenant routing, DNS, backend selection, revocation and VIP reuse
         run: |
           make kind-ebpf-restart-test

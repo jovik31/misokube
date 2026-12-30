@@ -146,7 +146,8 @@ publication. [Test selection, job dependencies and local commands](docs/producti
 NodeAgents log Service decisions and reconciliation summaries. With
 kube-proxy, inspect packet and byte counters in worker-local nftables chains.
 In the experimental mode, run [`/daemon --service-status`](docs/ebpf-service-proxy.md#inspect-a-node)
-in a NodeAgent container to read the Service lease, packet counters and flows.
+in a NodeAgent container to read the Service lease, packet counters, flows and
+[per-tenant usage and drops](docs/ebpf-service-proxy.md#per-tenant-limits).
 
 For installations that used an older admission webhook, check the cluster's
 CA bundle for the [historical public key and recovery procedure](docs/webhook-credential-exposure.md).

@@ -31,6 +31,13 @@ type hostNativeAffinityKey struct {
 	Pad        uint8
 }
 
+type hostNativeSvcCharge struct {
+	_        structs.HostLayout
+	Tenant   hostNativeSvcTenant
+	Original hostNativeSvcTuple
+	Active   uint32
+}
+
 type hostNativeSvcFlow struct {
 	_          structs.HostLayout
 	Wire       hostNativeSvcTuple
@@ -39,6 +46,12 @@ type hostNativeSvcFlow struct {
 	ClientIf   uint32
 	Path       uint32
 	State      uint32
+}
+
+type hostNativeSvcLimits struct {
+	_            structs.HostLayout
+	Flows        uint32
+	Reservations uint32
 }
 
 type hostNativeSvcReservation struct {
@@ -57,6 +70,11 @@ type hostNativeSvcReturn struct {
 	Pad     uint32
 }
 
+type hostNativeSvcTenant struct {
+	_    structs.HostLayout
+	Name [16]uint32
+}
+
 type hostNativeSvcTuple struct {
 	_     structs.HostLayout
 	Src   uint32
@@ -65,6 +83,14 @@ type hostNativeSvcTuple struct {
 	Dport uint16
 	Proto uint8
 	Pad   [3]uint8
+}
+
+type hostNativeSvcUsage struct {
+	_                structs.HostLayout
+	Flows            uint64
+	Reservations     uint64
+	FlowDrops        uint64
+	ReservationDrops uint64
 }
 
 type hostNativeVethTenant struct {
@@ -127,10 +153,13 @@ type hostNativeMapSpecs struct {
 	TcPodIDs      *ebpf.MapSpec `ebpf:"tc_podIDs"`
 	TcSvcAffinity *ebpf.MapSpec `ebpf:"tc_svc_affinity"`
 	TcSvcBusy     *ebpf.MapSpec `ebpf:"tc_svc_busy"`
+	TcSvcCharge   *ebpf.MapSpec `ebpf:"tc_svc_charge"`
 	TcSvcFwd      *ebpf.MapSpec `ebpf:"tc_svc_fwd"`
 	TcSvcLease    *ebpf.MapSpec `ebpf:"tc_svc_lease"`
 	TcSvcLife     *ebpf.MapSpec `ebpf:"tc_svc_life"`
+	TcSvcLimits   *ebpf.MapSpec `ebpf:"tc_svc_limits"`
 	TcSvcPorts    *ebpf.MapSpec `ebpf:"tc_svc_ports"`
+	TcSvcQuota    *ebpf.MapSpec `ebpf:"tc_svc_quota"`
 	TcSvcReturn   *ebpf.MapSpec `ebpf:"tc_svc_return"`
 	TcSvcRev      *ebpf.MapSpec `ebpf:"tc_svc_rev"`
 	TcSvcSelect   *ebpf.MapSpec `ebpf:"tc_svc_select"`
@@ -166,10 +195,13 @@ type hostNativeMaps struct {
 	TcPodIDs      *ebpf.Map `ebpf:"tc_podIDs"`
 	TcSvcAffinity *ebpf.Map `ebpf:"tc_svc_affinity"`
 	TcSvcBusy     *ebpf.Map `ebpf:"tc_svc_busy"`
+	TcSvcCharge   *ebpf.Map `ebpf:"tc_svc_charge"`
 	TcSvcFwd      *ebpf.Map `ebpf:"tc_svc_fwd"`
 	TcSvcLease    *ebpf.Map `ebpf:"tc_svc_lease"`
 	TcSvcLife     *ebpf.Map `ebpf:"tc_svc_life"`
+	TcSvcLimits   *ebpf.Map `ebpf:"tc_svc_limits"`
 	TcSvcPorts    *ebpf.Map `ebpf:"tc_svc_ports"`
+	TcSvcQuota    *ebpf.Map `ebpf:"tc_svc_quota"`
 	TcSvcReturn   *ebpf.Map `ebpf:"tc_svc_return"`
 	TcSvcRev      *ebpf.Map `ebpf:"tc_svc_rev"`
 	TcSvcSelect   *ebpf.Map `ebpf:"tc_svc_select"`
@@ -181,10 +213,13 @@ func (m *hostNativeMaps) Close() error {
 		m.TcPodIDs,
 		m.TcSvcAffinity,
 		m.TcSvcBusy,
+		m.TcSvcCharge,
 		m.TcSvcFwd,
 		m.TcSvcLease,
 		m.TcSvcLife,
+		m.TcSvcLimits,
 		m.TcSvcPorts,
+		m.TcSvcQuota,
 		m.TcSvcReturn,
 		m.TcSvcRev,
 		m.TcSvcSelect,

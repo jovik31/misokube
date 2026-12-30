@@ -107,6 +107,12 @@ Platform components need it before they can route Service traffic.
 TC eBPF owns Service NAT and reply checks in this mode. The agent
 installs no `ip misokube_service` nftables table.
 
+In `none` mode the default [per-tenant limits](ebpf-service-proxy.md#per-tenant-limits)
+are 8,192 flows and 16,384 port reservations per node. Set
+`network.serviceTenantFlowLimit` and `network.serviceTenantReservationLimit`
+in Helm or use `MISOKUBE_SERVICE_TENANT_FLOW_LIMIT` and
+`MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT` with the installer.
+
 An omitted or empty mode in Kubernetes' own proxy configuration means
 iptables. An explicit mode mismatch or unsupported proxy fails preflight.
 If kube-proxy specifies a nonempty `clusterCIDR`, it must match the host

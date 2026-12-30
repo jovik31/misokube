@@ -4,8 +4,10 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"time"
 
+	"github/misokube/pkg/ebpf/loader"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 )
@@ -31,6 +33,9 @@ type config struct {
 	clusterPodCIDR string
 	serviceCIDR    string
 	kubeProxyMode  string
+
+	serviceTenantFlowLimit        string
+	serviceTenantReservationLimit string
 
 	resyncPeriod time.Duration
 }
@@ -93,9 +98,40 @@ func parseConfig() config {
 
 	flag.StringVar(&cfg.kubeProxyMode, "kube-proxy-mode", os.Getenv("MISOKUBE_KUBE_PROXY_MODE"),
 		"set none on a cluster without kube-proxy to enable tenant-aware eBPF Service routing")
+	flag.StringVar(&cfg.serviceTenantFlowLimit, "service-tenant-flow-limit", os.Getenv("MISOKUBE_SERVICE_TENANT_FLOW_LIMIT"),
+		"maximum active eBPF Service flows per tenant on this node (1-65535, default 8192)")
+	flag.StringVar(&cfg.serviceTenantReservationLimit, "service-tenant-reservation-limit", os.Getenv("MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT"),
+		"maximum reserved eBPF Service translation tuples per tenant on this node (flow limit to 131071, default 16384)")
 	flag.BoolVar(&cfg.checkReady, "check-ready", false, "check local CNI admission readiness and exit")
 	flag.Parse()
 	return cfg
+}
+
+// Only the proxy-free datapath uses tenant Service limits.
+func (cfg config) configureServiceProxy() error {
+	switch cfg.kubeProxyMode {
+	case "", "auto", "iptables", "nftables":
+		return nil
+	case "none":
+	default:
+		return fmt.Errorf("unsupported kube-proxy mode %q", cfg.kubeProxyMode)
+	}
+	parse := func(raw string, fallback uint32) (uint32, error) {
+		if raw == "" {
+			return fallback, nil
+		}
+		n, err := strconv.ParseUint(raw, 10, 32)
+		return uint32(n), err
+	}
+	flows, err := parse(cfg.serviceTenantFlowLimit, loader.DefaultServiceTenantFlowLimit)
+	if err != nil {
+		return fmt.Errorf("invalid --service-tenant-flow-limit: %w", err)
+	}
+	reservations, err := parse(cfg.serviceTenantReservationLimit, loader.DefaultServiceTenantReservationLimit)
+	if err != nil {
+		return fmt.Errorf("invalid --service-tenant-reservation-limit: %w", err)
+	}
+	return loader.SetServiceTenantLimits(flows, reservations)
 }
 
 func buildRESTConfig(cfg config) (*rest.Config, error) {

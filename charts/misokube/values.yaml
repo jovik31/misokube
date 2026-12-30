@@ -14,6 +14,10 @@ network:
   # Auto accepts an existing iptables or nftables proxy. Set "none" only on a
   # fresh cluster without kube-proxy to enable MisoKube Service translation.
   kubeProxyMode: auto
+  # With kubeProxyMode none, each tenant gets these limits on every node.
+  # Reservations include retired translations during their quiet period.
+  serviceTenantFlowLimit: 8192
+  serviceTenantReservationLimit: 16384
   # Cluster-wide IPv4 range for Pods from the host network configuration.
   clusterPodCIDR: ""
   # IPv4 address of the host Kubernetes API on TCP 6443, without the port.

@@ -38,6 +38,7 @@ func TestIntegrationNativePrograms(t *testing.T) {
 			defer coll.Close()
 			if name == "host" {
 				t.Run("flow-lifetime", func(t *testing.T) { checkNativeFlowLifetime(t, coll) })
+				t.Run("tenant-quota", func(t *testing.T) { checkServiceQuota(t, coll) })
 			}
 		})
 	}

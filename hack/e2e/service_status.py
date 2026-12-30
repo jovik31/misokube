@@ -46,6 +46,19 @@ def parse_status(raw):
             raise ValueError(f"unexpected eBPF Service address {ip!r}")
     if any(type(g) is not int or g <= 0 for g in status["generations"].values()):
         raise ValueError("invalid eBPF Service generation")
+    limits, quotas = status["tenantLimits"], status["tenantQuotas"]
+    if (not isinstance(limits, dict) or type(limits["flowLimit"]) is not int
+            or type(limits["reservationLimit"]) is not int or not isinstance(quotas, dict)
+            or not 1 <= limits["flowLimit"] < 65536
+            or not limits["flowLimit"] <= limits["reservationLimit"] < 131072):
+        raise ValueError("invalid eBPF Service tenant limits")
+    for tenant, usage in quotas.items():
+        # A lower setting after a rollout may leave existing usage above it.
+        if (not tenant or not isinstance(usage, dict)
+                or any(type(usage[k]) is not int or usage[k] != limits[k] for k in ("flowLimit", "reservationLimit"))
+                or any(type(usage[k]) is not int or usage[k] < 0
+                       for k in ("flows", "reservations", "flowDrops", "reservationDrops"))):
+            raise ValueError(f"invalid eBPF Service usage for {tenant!r}")
     for name in COUNTERS:
         value = status["counters"][name]
         if type(value) is not int or value < 0:

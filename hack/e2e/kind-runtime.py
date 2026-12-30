@@ -19,6 +19,15 @@ def main():
     if not args.context.startswith("kind-") or os.getenv("MISOKUBE_KUBE_PROXY_MODE") != "none":
         parser.error("Use a kind context and MISOKUBE_KUBE_PROXY_MODE=none")
 
+    def limit(name, default, minimum, maximum):
+        value = os.getenv(name) or str(default)
+        if (not value.isascii() or not value.isdecimal() or value.startswith("0")
+                or len(value) > len(str(maximum)) or not minimum <= int(value) <= maximum):
+            parser.error(f"{name} must be between {minimum} and {maximum}")
+        return {"name": name, "value": value}
+
+    flows = limit("MISOKUBE_SERVICE_TENANT_FLOW_LIMIT", 8192, 1, 65535)
+    reservations = limit("MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT", 16384, int(flows["value"]), 131071)
     objects = list(yaml.safe_load_all(args.manifest.read_text()))
     containers = {container["name"]: container for obj in objects
                   if obj and obj["kind"] in ("DaemonSet", "Deployment")
@@ -51,7 +60,7 @@ def main():
             {"name": "KUBERNETES_SERVICE_HOST", "value": address},
             {"name": "KUBERNETES_SERVICE_PORT", "value": port},
         ])
-    daemon.append({"name": "MISOKUBE_KUBE_PROXY_MODE", "value": "none"})
+    daemon.extend([{"name": "MISOKUBE_KUBE_PROXY_MODE", "value": "none"}, flows, reservations])
     yaml.safe_dump_all(objects, sys.stdout, sort_keys=False)
 
 

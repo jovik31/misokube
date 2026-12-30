@@ -1,6 +1,7 @@
 package loader
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"fmt"
@@ -14,15 +15,22 @@ import (
 )
 
 type serviceStatus struct {
-	Mode          string            `json:"mode"`
-	MapID         ebpf.MapID        `json:"mapID"`
-	LeaseActive   bool              `json:"leaseActive"`
-	LeaseSeconds  int64             `json:"leaseSeconds"`
-	Generations   map[string]uint32 `json:"generations"`
-	Sources       []string          `json:"sources"`
-	HostFrontends []string          `json:"hostFrontends"`
-	Counters      map[string]uint64 `json:"counters"`
-	Flows         []flowStatus      `json:"flows"`
+	Mode          string                       `json:"mode"`
+	MapID         ebpf.MapID                   `json:"mapID"`
+	LeaseActive   bool                         `json:"leaseActive"`
+	LeaseSeconds  int64                        `json:"leaseSeconds"`
+	Generations   map[string]uint32            `json:"generations"`
+	Sources       []string                     `json:"sources"`
+	HostFrontends []string                     `json:"hostFrontends"`
+	Counters      map[string]uint64            `json:"counters"`
+	Flows         []flowStatus                 `json:"flows"`
+	TenantLimits  serviceTenantLimits          `json:"tenantLimits"`
+	TenantQuotas  map[string]tenantQuotaStatus `json:"tenantQuotas"`
+}
+
+type tenantQuotaStatus struct {
+	serviceTenantLimits
+	serviceTenantUsage
 }
 
 type flowStatus struct {
@@ -50,6 +58,8 @@ func WriteServiceStatus(w io.Writer) error {
 		{serviceSelectorsName, s.readSelectors},
 		{"tc_svc_stats", s.readCounters},
 		{"tc_svc_life", s.readLifecycle},
+		{"tc_svc_limits", s.readLimits},
+		{"tc_svc_quota", s.readQuotas},
 		{"tc_svc_fwd", s.readFlows},
 		{"tc_svc_lease", s.readLease},
 	} {
@@ -64,6 +74,22 @@ func WriteServiceStatus(w io.Writer) error {
 		}
 	}
 	return json.NewEncoder(w).Encode(s)
+}
+
+func (s *serviceStatus) readLimits(m *ebpf.Map) error {
+	return m.Lookup(uint32(0), &s.TenantLimits)
+}
+
+func (s *serviceStatus) readQuotas(m *ebpf.Map) error {
+	s.TenantQuotas = make(map[string]tenantQuotaStatus)
+	var name [64]byte
+	var usage serviceTenantUsage
+	it := m.Iterate()
+	for it.Next(&name, &usage) {
+		tenant := string(bytes.TrimRight(name[:], "\x00"))
+		s.TenantQuotas[tenant] = tenantQuotaStatus{s.TenantLimits, usage}
+	}
+	return it.Err()
 }
 
 func (s *serviceStatus) readLease(m *ebpf.Map) error {
