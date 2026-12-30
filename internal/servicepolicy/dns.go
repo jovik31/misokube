@@ -102,6 +102,9 @@ func CompileDNS(
 	var policy DNSPolicy
 	for _, grant := range []TenantPolicy{dnsGrant, apiGrant} {
 		if len(grant.Sources) != 0 && len(grant.Backends) != 0 {
+			for i := range grant.Backends {
+				grant.Backends[i].infrastructure = true
+			}
 			grant.sort()
 			policy.Policies = append(policy.Policies, grant)
 		}

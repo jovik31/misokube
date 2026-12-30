@@ -104,6 +104,9 @@ func TestProxyPublishesOnlyVerifiedGroups(t *testing.T) {
 		// Native clients can use DNS, only the blue client can reach echo,
 		// and only a verified CoreDNS Pod can use the host API.
 		vip := fnt.VIP.String()
+		if fnt.Infrastructure != (vip == f.dns.Spec.ClusterIP || vip == f.api.Spec.ClusterIP) {
+			t.Fatalf("wrong infrastructure classification: %+v", fnt)
+		}
 		if fnt.Count != 1 || len(fnt.Targets) != 1 || fnt.Generation != 1 || fnt.Group == 0 {
 			t.Fatalf("unexpected slots for %v", fnt)
 		}
@@ -183,6 +186,33 @@ func TestProxyPublishesOnlyVerifiedGroups(t *testing.T) {
 		len(current.Sources)+len(current.VIPs)+len(current.Nodes) != 0 ||
 		current.CIDR != g.serviceCIDR || current.NodeIP != g.nodeIP || current.VTEP != g.vtep {
 		t.Fatal("fence did not publish an active, empty selection snapshot")
+	}
+}
+
+func TestTenantServiceCannotClaimInfrastructureByTupleOrName(t *testing.T) {
+	g, current := proxyGuard(t)
+	shared := newDNSFixture()
+	for _, service := range []*corev1.Service{shared.dns, shared.api} {
+		f := newPolicyFixture()
+		f.service.Name, f.service.Spec.ClusterIP = service.Name, service.Spec.ClusterIP
+		f.slice.Labels[discoveryv1.LabelServiceName], f.slice.OwnerReferences[0].Name = service.Name, service.Name
+		port := service.Spec.Ports[0]
+		f.service.Spec.Ports[0] = port
+		f.slice.Ports[0] = discoveryv1.EndpointPort{Name: &port.Name, Protocol: &port.Protocol, Port: &port.TargetPort.IntVal}
+		input := policyInputs{tenants: f.tenants, namespaces: f.namespaces, pods: f.pods,
+			services: []*corev1.Service{f.service}, slices: []*discoveryv1.EndpointSlice{f.slice}}
+		w, err := newWatcher(klog.Background(), g.serviceCIDR, nil, nil, func() []LocalPod { return f.locals }, g, func([]netip.Addr) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.proxy = true
+		if err := w.apply(t.Context(), input); err != nil {
+			t.Fatal(err)
+		}
+		if len(current.Frontends) != 1 || current.Frontends[0].Path != loader.ServicePod ||
+			current.Frontends[0].Infrastructure || len(current.Members) != 1 || current.Members[0].IP != f.locals[0].IP {
+			t.Fatalf("expected ordinary blue grant for %s: %+v", service.Name, current)
+		}
 	}
 }
 
@@ -290,6 +320,11 @@ func TestProxyClientIPExcludesInfrastructureAndNodePorts(t *testing.T) {
 		if len(w.last.host) == 0 || len(frontendsForPath(current, loader.ServicePod)) == 0 {
 			t.Fatal("fixture missing expected host and managed frontends")
 		}
+		for _, f := range current.Frontends {
+			if f.Infrastructure != (f.Path == loader.ServicePod) {
+				t.Fatalf("only the Pod-facing DNS and API grants should carry infrastructure status: %+v", f)
+			}
+		}
 		for _, service := range input.services {
 			service.Spec.SessionAffinity = corev1.ServiceAffinityClientIP
 		}
@@ -327,7 +362,12 @@ func TestProxyBackendSlotsAndIsolation(t *testing.T) {
 	}) || !slices.Equal(current.Frontends[1].Targets, []loader.ServiceTarget{{IP: tcp.IP, Port: tcp.TargetPort, IfIndex: loader.RemotePodIfIndex}}) {
 		t.Fatalf("incorrect transport-specific target order: %+v", current.Frontends)
 	}
-	// A frontend must never combine the backends of independent groups.
+	// A frontend must never mix quota classifications or source groups.
+	policy.Services[0].Backends[2].infrastructure = true
+	if _, err := g.Replace(t.Context(), policy); err == nil {
+		t.Fatal("accepted conflicting infrastructure status within a frontend")
+	}
+	policy.Services[0].Backends[2].infrastructure = false
 	policy.Services = append(policy.Services, policies[0])
 	if _, err := g.Replace(t.Context(), policy); err == nil {
 		t.Fatal("accepted conflicting frontend ownership")

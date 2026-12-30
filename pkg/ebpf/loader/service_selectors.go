@@ -25,6 +25,8 @@ const (
 	selectorAllocation = iota + 1
 	selectorSlotBackend
 	selectorBackendSlot
+	// Kinds 4–20 are used by nativeRows.
+	selectorInfrastructure = 21
 )
 
 // ServiceFrontend identifies one IPv4 TCP or UDP Service port. Group is the
@@ -39,6 +41,10 @@ type ServiceFrontend struct {
 	Port       uint16
 	Group      uint32
 	Count      uint16
+
+	// Infrastructure allows an authorized Pod frontend to use reserved
+	// capacity. The frontend, member and backend grants remain mandatory.
+	Infrastructure bool
 
 	// ClientIP affinity uses the Service allocation and stable backend IDs.
 	// BackendIDs follows the NAT slot order. Leave all three fields zero
@@ -203,18 +209,24 @@ func serviceSelectorRows(frontends []ServiceFrontend, members []ServiceMember) (
 		return nil, fmt.Errorf("service selectors exceed capacity %d", selectorCapacity)
 	}
 	for _, f := range frontends {
+		if f.Infrastructure {
+			if f.Path != ServicePod {
+				return nil, fmt.Errorf("invalid infrastructure path for %s:%d", f.VIP, f.Port)
+			}
+			size++
+		}
 		if f.AffinityTimeoutSeconds == 0 {
 			if f.AffinityID != 0 || len(f.BackendIDs) != 0 {
 				return nil, fmt.Errorf("unexpected affinity metadata for %s:%d", f.VIP, f.Port)
 			}
-			continue
+		} else {
+			if f.AffinityTimeoutSeconds > 86400 || f.AffinityID == 0 || len(f.BackendIDs) != int(f.Count) {
+				return nil, fmt.Errorf("invalid ClientIP affinity for %s:%d", f.VIP, f.Port)
+			}
+			size += 1 + 2*len(f.BackendIDs)
 		}
-		if f.AffinityTimeoutSeconds > 86400 || f.AffinityID == 0 || len(f.BackendIDs) != int(f.Count) {
-			return nil, fmt.Errorf("invalid ClientIP affinity for %s:%d", f.VIP, f.Port)
-		}
-		size += 1 + 2*len(f.BackendIDs)
 		if size > selectorCapacity {
-			return nil, fmt.Errorf("service selectors including affinity exceed capacity %d", selectorCapacity)
+			return nil, fmt.Errorf("service selectors including metadata exceed capacity %d", selectorCapacity)
 		}
 	}
 	rows := make(map[selectorKey]selectorValue, size)
@@ -231,6 +243,11 @@ func serviceSelectorRows(frontends []ServiceFrontend, members []ServiceMember) (
 		// Keep the existing map layout. Twelve bits identify the one-based
 		// slot and the remaining twenty carry the idle timeout in seconds.
 		rows[key] = selectorValue{Group: f.Group, Count: uint32(f.Count) | f.AffinityTimeoutSeconds<<serviceSlotBits}
+		if f.Infrastructure {
+			marker := key
+			marker.Kind = selectorInfrastructure
+			rows[marker] = selectorValue{}
+		}
 		if f.AffinityTimeoutSeconds != 0 {
 			if err := addAffinityRows(rows, key, f); err != nil {
 				return nil, err

@@ -109,7 +109,9 @@ TC eBPF owns Service NAT, reply checks and
 in this mode. The agent installs no iptables or nftables rules.
 
 In `none` mode the default [per-tenant limits](ebpf-service-proxy.md#per-tenant-limits)
-are 8,192 flows and 16,384 port reservations per node. Set
+are 8,192 flows and 16,384 port reservations per node for ordinary traffic.
+Verified DNS and API traffic can use another 256 flows and 512 reservations
+per tenant, subject to [node limits](ebpf-service-proxy.md#dns-and-api-capacity). Set
 `network.serviceTenantFlowLimit` and `network.serviceTenantReservationLimit`
 in Helm or use `MISOKUBE_SERVICE_TENANT_FLOW_LIMIT` and
 `MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT` with the installer.

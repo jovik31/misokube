@@ -44,6 +44,9 @@ type Backend struct {
 	localIfName     string
 	allocation      allocationIdentity
 	affinitySeconds uint32
+	// Set only by the verified DNS and registered vCluster API grants.
+	// It affects quota admission, never which sources may reach this backend.
+	infrastructure bool
 }
 
 // TenantPolicy pairs local sources with the Service backends they may reach.
@@ -184,6 +187,9 @@ func compile(
 			backends[tenant] = make(map[Backend]struct{})
 		}
 		for _, row := range rows {
+			// A registered API reaches here only after verifying the live
+			// control plane of every selected HTTPS endpoint.
+			row.infrastructure = virtualAPI
 			backends[tenant][row] = struct{}{}
 		}
 	}

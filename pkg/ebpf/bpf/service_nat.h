@@ -15,7 +15,7 @@ struct svc_tuple {
 enum svc_row {
     SVC_PREFIX = 4, SVC_LOCAL, SVC_SOURCE, SVC_VIP, SVC_LEGACY, SVC_API,
     SVC_NODE, SVC_NODEPORT, SVC_HOST, SVC_EDGE, SVC_SLOT = 14, SVC_GRANT = 17,
-    SVC_POD_PREFIX = 20,
+    SVC_POD_PREFIX = 20, SVC_INFRA,
 };
 enum svc_path { POD, HOST, EDGE, MASQ };
 enum svc_outcome {
@@ -235,16 +235,22 @@ static __always_inline int svc_reply(struct __sk_buff *skb, void *rows, const st
 #ifdef MISOKUBE_POD_SELECTOR
 // Keep the bounded port search separate from the publication paths.
 __noinline int svc_reserve_port(__u16 original, struct svc_flow *flow,
-                                struct svc_reservation *pending)
+                                struct svc_reservation *pending, int infra)
 {
     if (!flow || !pending)
         return -1;
-    __u32 seed = bpf_get_prandom_u32() % 20000;
+    __u32 seed = bpf_get_prandom_u32() % 18000;
     pending->release = bpf_ktime_get_boot_ns() + SVC_QUIET;
     // A coprime stride samples the whole range instead of a contiguous
     // block when many clients connect to the same backend.
     for (__u32 i = 0; i < 64; ++i) {
-        flow->wire.sport = 10000 + (seed + i * 7919) % 20000;
+        // Keep separate fallback ranges for trusted Pod and host traffic
+        // even when a shared SNAT address and backend are saturated.
+        __u32 n = seed + i * 7919;
+        if (i >= 32 && (infra || flow->path == HOST))
+            flow->wire.sport = (flow->path == HOST ? 29000 : 28000) + n % 1000;
+        else
+            flow->wire.sport = 10000 + n % 18000;
         if (flow->wire.sport == original)
             continue;
         struct svc_tuple rev = svc_reverse(&flow->wire);
@@ -269,9 +275,10 @@ __noinline int svc_reserve_port(__u16 original, struct svc_flow *flow,
 // Claim both keys before sending the first packet. A reservation is never
 // stolen, even if an LRU entry goes missing during a competing allocation.
 static __always_inline int svc_claim(struct svc_tuple *p, struct svc_flow *flow,
-                                      struct svc_reservation *pending, const struct svc_charge *charge)
+                                      struct svc_reservation *pending, const struct svc_charge *charge,
+                                      int infra)
 {
-    if (svc_reserve_port(p->sport, flow, pending))
+    if (svc_reserve_port(p->sport, flow, pending, infra))
         return -1;
     struct svc_tuple rev = svc_reverse(&flow->wire);
     if (charge && bpf_map_update_elem(&tc_svc_charge, &rev, charge, BPF_NOEXIST))
@@ -302,12 +309,12 @@ failed:
 // A global BPF function lets the verifier check admission once, independent
 // of the caller's selector, affinity and TCP state branches.
 __noinline int svc_open(struct svc_tuple *p, struct svc_flow *next,
-                        struct svc_reservation *pending)
+                        struct svc_reservation *pending, int infra)
 {
     if (!p || !next || !pending)
         return -1;
     if (next->path == HOST)
-        return svc_claim(p, next, pending, 0);
+        return svc_claim(p, next, pending, 0, 0);
     int pod_source = next->path == POD || next->path == MASQ;
     __be32 ip = pod_source ? p->src : next->wire.dst;
     const struct veth_tenant *owner = bpf_map_lookup_elem(&tc_podIDs, &ip);
@@ -316,8 +323,13 @@ __noinline int svc_open(struct svc_tuple *p, struct svc_flow *next,
         return -1;
     struct svc_charge charge = {.original = *p, .active = 1};
     __builtin_memcpy(charge.tenant.name, owner->tenant, sizeof(charge.tenant.name));
+    __u32 zero = 0;
+    const struct svc_limits *limit = bpf_map_lookup_elem(&tc_svc_limits, &zero);
+    if (!limit || !limit->flows || !limit->reservations)
+        return -1;
+    struct svc_usage *node = svc_account(&svc_node_key);
     struct svc_usage *q = svc_account(&charge.tenant);
-    if (!q)
+    if (!node || !q)
         return -1;
 
     struct svc_charge *old = 0;
@@ -329,19 +341,28 @@ __noinline int svc_open(struct svc_tuple *p, struct svc_flow *next,
             old = 0;
     }
     int transfer = old && svc_same_owner(&old->tenant, &charge.tenant);
-    if (svc_admit(q, transfer))
+    __u32 extra = infra ? SVC_TENANT_EXTRA : 0;
+    if (svc_admit(q, transfer, limit->flows + extra, limit->reservations + 2 * extra))
         return -1;
-    if (svc_claim(p, next, pending, &charge)) {
-        __sync_fetch_and_sub(&q->reservations, 1);
-        if (!transfer)
-            __sync_fetch_and_sub(&q->flows, 1);
+    // A replacement can change tenants, but always transfers its node
+    // slot. The old port remains charged to both budgets during its hold.
+    extra = infra ? SVC_NODE_EXTRA : 0;
+    if (svc_admit(node, old != 0, SVC_NODE_FLOWS + extra, SVC_NODE_PORTS + 2 * extra)) {
+        svc_refund(q, transfer);
+        return -1;
+    }
+    if (svc_claim(p, next, pending, &charge, infra)) {
+        svc_refund(node, old != 0);
+        svc_refund(q, transfer);
         return -1;
     }
     if (old) {
-        if (transfer)
-            old->active = 0;
-        else
-            svc_retire_charge(old);
+        if (!transfer) {
+            struct svc_usage *prior_q = bpf_map_lookup_elem(&tc_svc_quota, &old->tenant);
+            if (prior_q)
+                __sync_fetch_and_sub(&prior_q->flows, 1);
+        }
+        old->active = 0;
     }
     return 0;
 }
@@ -402,8 +423,27 @@ static __always_inline struct svc_flow *svc_bind(void *rows, struct svc_tuple *p
                 pending.has_prior = 1;
             }
         }
-        if (!svc_open(p, next, &pending))
+        // Only policy-verified frontends and exact syncer API exceptions
+        // may use headroom. Never classify by destination port alone.
+        int infra = (path == POD && svc_row(rows, SVC_INFRA, p->dst, 0, 0, p->dport, p->proto)) ||
+                    (path == MASQ && p->proto == IPPROTO_TCP &&
+                     svc_row(rows, SVC_API, p->src, p->dst, index, p->dport, 0));
+        struct svc_tuple previous = {};
+        if (flow)
+            previous = svc_reverse(&flow->wire);
+        if (!svc_open(p, next, &pending, infra)) {
+            // Drop the superseded reverse lookup immediately. tc_svc_ports
+            // still rejects late replies for the whole quiet period.
+            if (replacing) {
+                // A stale forward entry can outlive a lost reverse entry
+                // and its hold. The new claim may then reuse that tuple.
+                struct svc_tuple current = svc_reverse(&next->wire);
+                const struct svc_tuple *owner = bpf_map_lookup_elem(&tc_svc_rev, &previous);
+                if (!svc_same(&previous, &current) && owner && svc_same(owner, p))
+                    bpf_map_delete_elem(&tc_svc_rev, &previous);
+            }
             svc_event(replacing ? REPLACED_FLOW : NEW_FLOW);
+        }
     }
     svc_unlock(lock);
     flow = bpf_map_lookup_elem(&tc_svc_fwd, p);

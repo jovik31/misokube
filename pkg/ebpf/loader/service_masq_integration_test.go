@@ -172,6 +172,51 @@ func checkNativeMasquerade(t *testing.T, coll *ebpf.Collection) {
 	}
 	ping := translate(echo) // Echo identifier zero must survive the round trip.
 
+	// Model other tenants filling the node while this tenant still has
+	// room. A public TCP destination on the API port has no priority.
+	quota := m["tc_svc_quota"]
+	account := func(key [64]byte) serviceTenantUsage {
+		t.Helper()
+		var usage serviceTenantUsage
+		if err := quota.Lookup(key, &usage); err != nil {
+			t.Fatal(err)
+		}
+		return usage
+	}
+	node := [64]byte{}
+	setNode := func(usage serviceTenantUsage) {
+		t.Helper()
+		if err := quota.Put(node, usage); err != nil {
+			t.Fatal(err)
+		}
+	}
+	baseline := account(id)
+	ordinary := statusTuple{Src: src.IP.As4(), Dst: udp.Dst, Sport: 43004, Dport: src.API.Port(), Proto: unix.IPPROTO_TCP}
+	for _, ceiling := range []serviceTenantUsage{
+		{Flows: serviceNodeFlowLimit, Reservations: serviceNodeFlowLimit},
+		{Flows: serviceNodeFlowLimit - 1, Reservations: serviceNodeReservationLimit},
+	} {
+		setNode(ceiling)
+		run(egress, masqPacket(ordinary, false), netlink.TC_ACT_SHOT)
+		if ceiling.Flows == serviceNodeFlowLimit {
+			ceiling.FlowDrops++
+		} else {
+			ceiling.ReservationDrops++
+		}
+		if got := account(node); got != ceiling || account(id) != baseline {
+			t.Fatalf("node denial leaked charges: node %+v, tenant %+v", got, account(id))
+		}
+	}
+	// Verify the last reserved slot in both node budgets.
+	maximum := serviceTenantUsage{
+		Flows:        serviceNodeFlowLimit + serviceNodeInfraFlowReserve,
+		Reservations: serviceNodeReservationLimit + 2*serviceNodeInfraFlowReserve,
+	}
+	near := maximum
+	near.Flows--
+	near.Reservations--
+	setNode(near)
+
 	// A restricted Pod can reach only its approved API over TCP. An API
 	// change revokes both the original SYN retransmit and the late reply.
 	src.Legacy = false
@@ -182,6 +227,30 @@ func checkNativeMasquerade(t *testing.T, coll *ebpf.Collection) {
 	wrongPort.Dport++
 	run(egress, masqPacket(wrongPort, false), netlink.TC_ACT_SHOT)
 	apiReply := translate(api)
+	if got := account(node); got != maximum {
+		t.Fatalf("authorized API admission: node %+v, want %+v", got, maximum)
+	}
+	nextAPI := api
+	nextAPI.Sport++
+	run(egress, masqPacket(nextAPI, false), netlink.TC_ACT_SHOT)
+	maximum.FlowDrops++
+	if got := account(node); got != maximum {
+		t.Fatalf("node failed to cap critical traffic: %+v", got)
+	}
+	maximum.Flows--
+	setNode(maximum)
+	run(egress, masqPacket(nextAPI, false), netlink.TC_ACT_SHOT)
+	maximum.ReservationDrops++
+	if got := account(node); got != maximum {
+		t.Fatalf("node failed to cap critical reservations: %+v", got)
+	}
+	if translate(api) != apiReply {
+		t.Fatal("node pressure displaced the admitted API flow")
+	}
+	if err := restoreServiceQuotas(m); err != nil {
+		t.Fatal(err)
+	}
+	checkNodeQuota(t, m)
 	src.API = netip.AddrPort{}
 	f.publish()
 	run(egress, masqPacket(api, false), netlink.TC_ACT_SHOT)

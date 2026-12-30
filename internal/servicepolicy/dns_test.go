@@ -26,14 +26,14 @@ func TestCompileDNSSeparatesSharedDNSFromAPIBootstrap(t *testing.T) {
 				{IfIndex: 12, IP: netip.MustParseAddr("10.244.1.8")},
 			}, Backends: []Backend{
 				{VIP: netip.MustParseAddr("10.96.0.10"), Protocol: corev1.ProtocolTCP, Port: 53,
-					IP: netip.MustParseAddr("10.244.0.10"), TargetPort: 53, PodUID: "dns-remote"},
+					IP: netip.MustParseAddr("10.244.0.10"), TargetPort: 53, PodUID: "dns-remote", infrastructure: true},
 				{VIP: netip.MustParseAddr("10.96.0.10"), Protocol: corev1.ProtocolUDP, Port: 53,
-					IP: netip.MustParseAddr("10.244.0.10"), TargetPort: 53, PodUID: "dns-remote"},
+					IP: netip.MustParseAddr("10.244.0.10"), TargetPort: 53, PodUID: "dns-remote", infrastructure: true},
 			}},
 			{Tenant: "kube-system/coredns-to-apiserver",
 				Sources: []Source{{IfIndex: 12, IP: netip.MustParseAddr("10.244.1.8")}},
 				Backends: []Backend{{VIP: netip.MustParseAddr("10.96.0.1"), Protocol: corev1.ProtocolTCP, Port: 443,
-					IP: netip.MustParseAddr("172.18.0.7"), TargetPort: 6443}}},
+					IP: netip.MustParseAddr("172.18.0.7"), TargetPort: 6443, infrastructure: true}}},
 		},
 	}
 	if !reflect.DeepEqual(got, want) {

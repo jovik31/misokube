@@ -13,6 +13,28 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Call only while the fixture is quiescent. A live status read can
+// legitimately sample the tenant and node counters at different times.
+func checkNodeQuota(t *testing.T, m map[string]*ebpf.Map) {
+	t.Helper()
+	var s serviceStatus
+	if err := s.readQuotas(m["tc_svc_quota"]); err != nil {
+		t.Fatal(err)
+	}
+	var flows, reservations uint64
+	for name, usage := range s.TenantQuotas {
+		if name == "" {
+			t.Fatal("aggregate counter exposed as an empty tenant")
+		}
+		flows += usage.serviceTenantUsage.Flows
+		reservations += usage.serviceTenantUsage.Reservations
+	}
+	if n := s.NodeQuota; n.serviceTenantUsage.Flows != flows || n.serviceTenantUsage.Reservations != reservations ||
+		n.serviceTenantLimits.Flows != serviceNodeFlowLimit || n.serviceTenantLimits.Reservations != serviceNodeReservationLimit {
+		t.Fatalf("unexpected node totals: %+v, want %d flows, %d reservations", n, flows, reservations)
+	}
+}
+
 func checkServiceQuota(t *testing.T, coll *ebpf.Collection) {
 	m := coll.Maps
 	host := newNativeFlow(t, coll, 42000, unix.IPPROTO_TCP)
@@ -44,6 +66,7 @@ func checkServiceQuota(t *testing.T, coll *ebpf.Collection) {
 		if err := m["tc_svc_quota"].Lookup(id, &got); err != nil || got != want {
 			t.Fatalf("%s usage %+v (%v), want %+v", tenant, got, err, want)
 		}
+		checkNodeQuota(t, m)
 	}
 	packet := func(key statusTuple, seq uint32) []byte {
 		data := make([]byte, 14+20+20)
@@ -128,6 +151,9 @@ func checkServiceQuota(t *testing.T, coll *ebpf.Collection) {
 	if first == second {
 		t.Fatal("replacement reused the old reply tuple")
 	}
+	if data, err := m["tc_svc_rev"].LookupBytes(first); err != nil || data != nil {
+		t.Fatalf("superseded entry remained in the reverse LRU: %x (%v)", data, err)
+	}
 	usage("blue", 1, 2, 1, 0)
 	syn(blue, 3000, netlink.TC_ACT_SHOT)
 	if syn(blue, 2000, netlink.TC_ACT_REDIRECT) != second {
@@ -177,6 +203,9 @@ func checkServiceQuota(t *testing.T, coll *ebpf.Collection) {
 	}
 	putDirectValue(t, m["tc_svc_limits"], 0, limits)
 	collect()
+	if data, err := m["tc_svc_fwd"].LookupBytes(red); err != nil || data != nil {
+		t.Fatalf("lost reverse mapping left an uncharged forward entry: %x (%v)", data, err)
+	}
 	usage("red", 0, 1, 0, 0)
 	release(redReply)
 	usage("red", 0, 0, 0, 0)
@@ -277,4 +306,5 @@ func checkServiceQuota(t *testing.T, coll *ebpf.Collection) {
 	}
 	collect()
 	release(redTakeover)
+	t.Run("infrastructure", func(t *testing.T) { checkInfrastructureQuota(t, coll) })
 }

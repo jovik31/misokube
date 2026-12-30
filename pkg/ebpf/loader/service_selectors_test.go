@@ -2,6 +2,7 @@ package loader
 
 import (
 	"encoding/binary"
+	"maps"
 	"net/netip"
 	"testing"
 
@@ -153,6 +154,45 @@ func TestServiceSelectorRows(t *testing.T) {
 	}
 }
 
+func TestNativeInfrastructureMarker(t *testing.T) {
+	s := nativeFixture()
+	// Host and Pod listeners share a DNS tuple. Add a second Pod protocol
+	// to ensure a marker applies only to the frontend that requested it.
+	tcp := s.Frontends[0]
+	tcp.Protocol = unix.IPPROTO_TCP
+	s.Frontends = append(s.Frontends, tcp)
+	ordinary, err := nativeRows(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k := range ordinary {
+		if k.Kind == 21 {
+			t.Fatalf("ordinary DNS tuple created an infrastructure marker: %+v", k)
+		}
+	}
+	pod := &s.Frontends[0]
+	pod.Infrastructure = true
+	rows, err := nativeRows(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := selectorKey{Kind: 21, IP: pod.VIP.As4(), Port: pod.Port, Protocol: pod.Protocol}
+	if v, ok := rows[key]; !ok || v != (selectorValue{}) {
+		t.Fatalf("missing or malformed infrastructure marker for %+v: %+v", key, v)
+	}
+	delete(rows, key)
+	if !maps.Equal(rows, ordinary) {
+		t.Fatal("infrastructure classification changed the grants or marked a different transport")
+	}
+	for _, path := range []uint8{ServiceHost, ServiceNodePort} {
+		invalid := *pod
+		invalid.Path = path
+		if _, err := serviceSelectorRows([]ServiceFrontend{invalid}, s.Members); err == nil {
+			t.Fatalf("accepted infrastructure marker on path %d", path)
+		}
+	}
+}
+
 func TestServiceSelectorCapacity(t *testing.T) {
 	// Use valid, distinct keys on both sides of the limit. A duplicate or
 	// malformed record must not hide a missing combined capacity check.
@@ -172,6 +212,11 @@ func TestServiceSelectorCapacity(t *testing.T) {
 	if rows, err := serviceSelectorRows(frontends, clients); err == nil || rows != nil {
 		t.Fatalf("over capacity got %d rows, error %v", len(rows), err)
 	}
+	frontends[0].Infrastructure = true
+	if rows, err := serviceSelectorRows(frontends, clients[:1]); err == nil || rows != nil {
+		t.Fatal("infrastructure marker did not count toward the snapshot limit")
+	}
+	frontends[0].Infrastructure = false
 	frontends[0].AffinityTimeoutSeconds = 1
 	frontends[0].AffinityID = 10
 	frontends[0].BackendIDs = []uint64{20}

@@ -183,13 +183,17 @@ Each of `tc_svc_fwd`, `tc_svc_rev`, `tc_svc_return` and `tc_svc_affinity`
 is a 65,536-entry LRU map per node. Eviction can interrupt connections
 before their idle limits. The non-evicting `tc_svc_ports` map holds up
 to 131,072 active and retiring reply tuples per node. These limits are
-shared across tenants. The translator probes up to 64 candidates in
-10000–29999. It drops a new request if it cannot claim a unique tuple.
+shared across tenants. The translator probes up to 64 candidates. Ordinary
+traffic uses 10000–27999. Verified Pod infrastructure and host traffic
+first try 32 ordinary candidates. If those are taken they try 32 more
+in 28000–28999 and 29000–29999 respectively. These ranges apply per
+translated source address, backend address and port, and protocol.
+The translator drops a new request if it cannot claim a unique tuple.
 Heavy churn can exhaust reservations before the next cleanup.
 
 ### Per-tenant limits
 
-Each node applies the same two ceilings independently to every tenant.
+Each node applies the same two ordinary admission limits to every tenant.
 The defaults allow one tenant to use up to an eighth of each node-wide
 map's nominal capacity for forward flows and reservations.
 
@@ -209,17 +213,43 @@ registered backend Pod's tenant. The full tenant name identifies the
 account across policy changes and agent restarts. Host-originated
 Service traffic is exempt. Direct Pod connections use separate policy.
 
+### DNS and API capacity
+
+The following thresholds apply to new translations. Each request must fit
+both its tenant's budget and the combined tenant usage on its node.
+
+| Scope | Ordinary flows | Ordinary reservations | Additional infrastructure flows | Additional infrastructure reservations |
+| --- | ---: | ---: | ---: | ---: |
+| One tenant, default settings | 8,192 | 16,384 | 256 | 512 |
+| All tenants on a node | 57,344 | 114,688 | 4,096 | 8,192 |
+
+Both classes count toward the same totals. For example, with 64 flows
+configured, a tenant using 64 ordinary flows can still open a new DNS
+connection. At 65 flows it cannot open an ordinary connection until its
+usage falls below 64. The extra amounts are fixed, including for custom
+tenant limits. They never override the combined node ceilings.
+
+Only the verified shared DNS Service, CoreDNS access to the Kubernetes API,
+Pod access to a registered vCluster API Service, and the syncer's exact
+direct API exception can use the additional capacity. The NodeAgent
+marks eligible Pod frontends in the same snapshot as the grants. No
+port number by itself qualifies. External NodePorts and ordinary outbound
+masquerading use the ordinary limits. Host requests remain exempt.
+
 Each admitted translation uses one flow slot and one reservation.
 Replacing it for the same tenant transfers the flow slot and claims
-another reservation. If the new claim fails, the old mapping stays in
-place. Collection returns a flow slot when it finds an expired or broken
-pair. Its reservation stays charged during the 120-second quiet period,
-even if the VIP or NodePort is reassigned to another tenant.
+another reservation. Transfers require usage at or below the applicable
+flow limit. If admission fails, the existing mapping stays in place.
+Replacement removes the old reverse entry immediately. Collection removes
+broken or expired pairs and returns flow slots. The old port reservation
+alone blocks late replies and stays charged during the 120-second quiet
+period, even if the VIP or NodePort is reassigned to another tenant.
 
-These are admission limits. Several tenants together can still fill
-node-wide maps, and LRU eviction can interrupt active connections.
-The limits do not allocate dedicated capacity or cover affinity entries,
-direct-traffic return grants or selector rows.
+These are admission thresholds on shared maps. The final 4,096 flow
+slots and 8,192 reservations provide room for host traffic and concurrent
+updates. Host traffic, LRU eviction, port contention, or exhaustion of
+the shared infrastructure reserve can still interrupt requests. The limits
+do not cover affinity entries, direct-traffic return grants or selector rows.
 
 ## Inspect a node
 
@@ -258,9 +288,13 @@ requests dropped during concurrent changes. Check NodeAgent logs for
 protocol and translated source. For ICMP echo the port field represents
 the identifier, with zero for the external destination.
 
-`tenantLimits` reports the node settings. Under `tenantQuotas`, look up
+`tenantLimits` reports the configured ordinary limits. Under `tenantQuotas`, look up
 the tenant name to see `flows`, `reservations`, `flowDrops` and
-`reservationDrops`. Drops count rejected packets, including retries.
+`reservationDrops`. The `nodeQuota` field reports the ordinary limits,
+usage and drops for all tenant traffic on this node. A refusal at the
+node limit increments only the node drop counter. Check
+`tenantInfrastructureReserve` and `nodeInfrastructureReserve` for the
+additional amounts. Drops count rejected packets, including retries.
 Rising reservation drops with spare flow slots often indicate rapid
 connection turnover. The agent rebuilds usage from pinned charges on
 restart and retains drop counts for accounts with reservations. It
@@ -321,8 +355,9 @@ checks with the same Pod UIDs and ClientIP selections. Full CI runs
 this variant, grant revocation and VIP reuse.
 
 To exercise quota isolation, start a separate disposable lab with small limits.
-The test fills one tenant's budget, checks established sockets, opens
-connections for the second tenant and repeats after a worker agent restart.
+The test fills one tenant's budget, checks established sockets and new
+connections for the second tenant, and requires fresh UDP and TCP DNS
+answers for the saturated tenant. It repeats after a worker agent restart.
 
 ```bash
 export KIND_CLUSTER_NAME=misokube-quota

@@ -37,7 +37,8 @@ for path in hack/e2e/kind-nodeport.py hack/e2e/kind-proxy-config.py hack/e2e/kin
             hack/e2e/kind-ebpf.py hack/e2e/kind-runtime.py hack/e2e/kind-agent-recovery.py \
             hack/e2e/kind_egress.py hack/e2e/service_status.py pkg/ebpf/loader/service_status.go pkg/ebpf/loader/service_nat.go \
             pkg/ebpf/bpf/service_nat.h pkg/ebpf/bpf/tc_router.c pkg/ebpf/loader/tcnative_x86_bpfel.o \
-            internal/servicepolicy/podproxy.go internal/servicepolicy/hostproxy.go; do
+            internal/servicepolicy/podproxy.go internal/servicepolicy/hostproxy.go \
+            hack/e2e/kind-tenant-quota.py internal/servicepolicy/{dns,egress,policy}.go cmd/daemon/run.go; do
     mkdir -p "$(dirname "$path")"
     touch "$path"
     expect pull_request full "$both"

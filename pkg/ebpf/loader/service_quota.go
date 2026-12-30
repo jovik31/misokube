@@ -12,6 +12,13 @@ import (
 const (
 	DefaultServiceTenantFlowLimit        = 8192
 	DefaultServiceTenantReservationLimit = 16384
+
+	// Match service_quota.h. The node caps apply to all tenant charges.
+	serviceNodeFlowLimit           = 57344
+	serviceNodeReservationLimit    = 114688
+	serviceNodeInfraFlowReserve    = 4096
+	serviceInfraFlowReserve        = 256
+	serviceInfraReservationReserve = 2 * serviceInfraFlowReserve
 )
 
 // Layouts match service_quota.h. The fixed-size key matches tc_podIDs.
@@ -122,6 +129,7 @@ func restoreServiceQuotas(maps map[string]*ebpf.Map) error {
 		return err
 	}
 	usage := make(map[[64]byte]serviceTenantUsage)
+	var node serviceTenantUsage
 	var reverse statusTuple
 	var charge serviceCharge
 	it := maps["tc_svc_charge"].Iterate()
@@ -136,10 +144,15 @@ func restoreServiceQuotas(maps map[string]*ebpf.Map) error {
 		q.Reservations++
 		q.Flows += uint64(charge.Active)
 		usage[charge.Tenant] = q
+		node.Reservations++
+		node.Flows += uint64(charge.Active)
 	}
 	if err := it.Err(); err != nil {
 		return err
 	}
+	// The zero key is reserved for the node aggregate. Rebuild from
+	// actual pinned charges, including holds that outlived their flow.
+	usage[[64]byte{}] = node
 	quota := maps["tc_svc_quota"]
 	var key [64]byte
 	var prior serviceTenantUsage

@@ -138,7 +138,8 @@ func TestCompileRequiresRegisteredVClusterAPIOwners(t *testing.T) {
 		t.Helper()
 		got, reason := compileAPI(input)
 		if len(got) != 1 || got[0].Tenant != "blue" || len(got[0].Sources) != 1 ||
-			len(got[0].Backends) != 1 || got[0].Backends[0].Port != 443 || got[0].Backends[0].TargetPort != 8443 {
+			len(got[0].Backends) != 1 || got[0].Backends[0].Port != 443 || got[0].Backends[0].TargetPort != 8443 ||
+			!got[0].Backends[0].infrastructure {
 			t.Fatalf("expected only the tenant API VIP and port, got %+v (%q)", got, reason)
 		}
 	}
@@ -169,6 +170,15 @@ func TestCompileRequiresRegisteredVClusterAPIOwners(t *testing.T) {
 	}}
 	persistent := policyInputs{statefulSets: []*appsv1.StatefulSet{statefulSet}}
 	requireHTTPS(persistent)
+	// Keep the full controller chain, labels and VIP tuple. Without a
+	// namespace registration this is an ordinary tenant Service.
+	registration := f.namespaces[1].Annotations
+	f.namespaces[1].Annotations = nil
+	if got, _ := compileAPI(persistent); len(got) != 1 || len(got[0].Backends) != 2 ||
+		got[0].Backends[0].infrastructure || got[0].Backends[1].infrastructure {
+		t.Fatalf("unregistered ClusterIP inherited infrastructure status: %+v", got)
+	}
+	f.namespaces[1].Annotations = registration
 	statefulSet.UID = "replacement"
 	requireUnverified(persistent)
 	statefulSet.UID = "set"

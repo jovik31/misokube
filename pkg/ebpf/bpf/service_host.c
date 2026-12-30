@@ -88,13 +88,24 @@ int tc_edge_egress(struct __sk_buff *skb)
     return TC_ACT_OK;
 }
 
+// A forward LRU entry without its matching reply is unusable, even
+// when the TCP idle timer would otherwise keep it for hours.
+static __always_inline int collectable(const struct svc_tuple *key, const struct svc_flow *flow)
+{
+    if (svc_expired(flow))
+        return 1;
+    struct svc_tuple rev = svc_reverse(&flow->wire);
+    const struct svc_tuple *owner = bpf_map_lookup_elem(&tc_svc_rev, &rev);
+    return !owner || !svc_same(owner, key);
+}
+
 // Invoked only by the agent, never attached to a link. The map walk and
 // compare-and-delete happen in the kernel. A userspace lookup followed by
 // deletion could remove a replacement inserted under the very same key.
 static long collect_flow(void *map, const struct svc_tuple *key,
                          struct svc_flow *candidate, void *ctx)
 {
-    if (!svc_expired(candidate))
+    if (!collectable(key, candidate))
         return 0;
     __u32 *lock = svc_try_lock(key);
     if (!lock)
@@ -102,7 +113,7 @@ static long collect_flow(void *map, const struct svc_tuple *key,
     struct svc_flow *current = bpf_map_lookup_elem(&tc_svc_fwd, key);
     if (current) {
         __u64 last = current->seen;
-        if (svc_expired(current) &&
+        if (collectable(key, current) &&
             __sync_val_compare_and_swap(&current->seen, last, 0) == last &&
             !bpf_map_delete_elem(&tc_svc_fwd, key))
             svc_event(FLOW_EXPIRED);
@@ -126,25 +137,39 @@ static long collect_port(void *map, const struct svc_tuple *key,
     }
     // Both independent LRU evictions and explicit replacement retire a
     // mapping. No new claim may use this key until its reservation is gone.
+    // The port hold alone is sufficient to block delayed replies. Keep
+    // retiring tuples out of the smaller reverse LRU during heavy churn.
+    if (owner)
+        bpf_map_delete_elem(&tc_svc_rev, key);
     struct svc_charge *charge = bpf_map_lookup_elem(&tc_svc_charge, key);
+    struct svc_usage *node = bpf_map_lookup_elem(&tc_svc_quota, &svc_node_key);
     if (charge && charge->active) {
         __u32 *lock = svc_try_lock(&charge->original);
         if (!lock)
             return 0;
-        svc_retire_charge(charge);
+        // A concurrent replacement might have transferred this slot.
+        if (charge->active) {
+            struct svc_usage *q = bpf_map_lookup_elem(&tc_svc_quota, &charge->tenant);
+            if (q)
+                __sync_fetch_and_sub(&q->flows, 1);
+            if (node)
+                __sync_fetch_and_sub(&node->flows, 1);
+            charge->active = 0;
+        }
         svc_unlock(lock);
     }
     if (!r->release) {
         r->release = now + SVC_QUIET;
         return 0;
     }
-    bpf_map_delete_elem(&tc_svc_rev, key);
     if (charge) {
         struct svc_usage *q = bpf_map_lookup_elem(&tc_svc_quota, &charge->tenant);
         if (bpf_map_delete_elem(&tc_svc_charge, key))
             return 0;
         if (q)
             __sync_fetch_and_sub(&q->reservations, 1);
+        if (node)
+            __sync_fetch_and_sub(&node->reservations, 1);
     }
     if (!bpf_map_delete_elem(&tc_svc_ports, key))
         svc_event(PORT_RELEASED);

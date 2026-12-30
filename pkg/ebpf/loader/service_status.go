@@ -27,6 +27,9 @@ type serviceStatus struct {
 	MasqueradeFlows []masqueradeStatus           `json:"masqueradeFlows"`
 	TenantLimits    serviceTenantLimits          `json:"tenantLimits"`
 	TenantQuotas    map[string]tenantQuotaStatus `json:"tenantQuotas"`
+	TenantReserve   serviceTenantLimits          `json:"tenantInfrastructureReserve"`
+	NodeQuota       tenantQuotaStatus            `json:"nodeQuota"`
+	NodeReserve     serviceTenantLimits          `json:"nodeInfrastructureReserve"`
 }
 
 type tenantQuotaStatus struct {
@@ -91,10 +94,17 @@ func (s *serviceStatus) readLimits(m *ebpf.Map) error {
 
 func (s *serviceStatus) readQuotas(m *ebpf.Map) error {
 	s.TenantQuotas = make(map[string]tenantQuotaStatus)
+	s.TenantReserve = serviceTenantLimits{Flows: serviceInfraFlowReserve, Reservations: serviceInfraReservationReserve}
+	s.NodeReserve = serviceTenantLimits{Flows: serviceNodeInfraFlowReserve, Reservations: 2 * serviceNodeInfraFlowReserve}
+	s.NodeQuota.serviceTenantLimits = serviceTenantLimits{Flows: serviceNodeFlowLimit, Reservations: serviceNodeReservationLimit}
 	var name [64]byte
 	var usage serviceTenantUsage
 	it := m.Iterate()
 	for it.Next(&name, &usage) {
+		if name == [64]byte{} {
+			s.NodeQuota.serviceTenantUsage = usage
+			continue
+		}
 		tenant := string(bytes.TrimRight(name[:], "\x00"))
 		s.TenantQuotas[tenant] = tenantQuotaStatus{s.TenantLimits, usage}
 	}

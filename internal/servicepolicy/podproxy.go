@@ -224,6 +224,7 @@ func addPodProxy(out *loader.ServiceSnapshot, policies []TenantPolicy, generatio
 				frontend := loader.ServiceFrontend{
 					Path: loader.ServicePod, VIP: b.VIP, Port: b.Port, Protocol: proto, Group: group,
 					Generation: uint32(generations[b.VIP]), AffinityTimeoutSeconds: b.affinitySeconds,
+					Infrastructure: b.infrastructure,
 				}
 				if b.affinitySeconds != 0 {
 					id := b.allocation
@@ -232,7 +233,7 @@ func addPodProxy(out *loader.ServiceSnapshot, policies []TenantPolicy, generatio
 				out.Frontends = append(out.Frontends, frontend)
 			}
 			f := &out.Frontends[pos]
-			if f.Group != group || f.AffinityTimeoutSeconds != b.affinitySeconds {
+			if f.Group != group || f.AffinityTimeoutSeconds != b.affinitySeconds || f.Infrastructure != b.infrastructure {
 				return fmt.Errorf("ambiguous Service backend group for %s/%s", key.addr, b.Protocol)
 			}
 			if err := addServiceTarget(f, b, out.CIDR); err != nil {

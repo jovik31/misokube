@@ -99,9 +99,9 @@ func parseConfig() config {
 	flag.StringVar(&cfg.kubeProxyMode, "kube-proxy-mode", os.Getenv("MISOKUBE_KUBE_PROXY_MODE"),
 		"set none on a cluster without kube-proxy to enable tenant-aware eBPF Service routing")
 	flag.StringVar(&cfg.serviceTenantFlowLimit, "service-tenant-flow-limit", os.Getenv("MISOKUBE_SERVICE_TENANT_FLOW_LIMIT"),
-		"maximum active eBPF Service flows per tenant on this node (1-65535, default 8192)")
+		"ordinary eBPF flow limit per tenant on this node (1-65535, default 8192, plus 256 for verified DNS/API)")
 	flag.StringVar(&cfg.serviceTenantReservationLimit, "service-tenant-reservation-limit", os.Getenv("MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT"),
-		"maximum reserved eBPF Service translation tuples per tenant on this node (flow limit to 131071, default 16384)")
+		"ordinary eBPF reservation limit per tenant on this node (flow limit to 131071, default 16384, plus 512 for verified DNS/API)")
 	flag.BoolVar(&cfg.checkReady, "check-ready", false, "check local CNI admission readiness and exit")
 	flag.Parse()
 	return cfg

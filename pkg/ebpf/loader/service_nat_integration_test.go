@@ -377,6 +377,10 @@ func checkFlowCollection(t *testing.T, coll *ebpf.Collection) {
 		t.Fatalf("expired forward mapping still present: %v", err)
 	}
 	rev := reverseTuple(wire)
+	if data, err := reverse.LookupBytes(rev); err != nil || data != nil {
+		t.Fatalf("expired entry still occupies the reverse LRU: %x (%v)", data, err)
+	}
+	f.drop(rev, tcpACK)
 	var hold serviceReservation
 	if err := ports.Lookup(rev, &hold); err != nil || hold.Release == 0 {
 		t.Fatalf("missing quiet period after collection: %+v %v", hold, err)
@@ -422,15 +426,28 @@ func checkPortPressure(t *testing.T, coll *ebpf.Collection) {
 	wire := f.handshake()
 	key := reverseTuple(wire)
 	ports := coll.Maps["tc_svc_ports"]
-	for port := uint16(10000); port < 30000; port++ {
-		if port == wire.Sport {
-			continue
-		}
-		key.Dport = port
-		if err := ports.Update(key, serviceReservation{Release: 1}, ebpf.UpdateNoExist); err != nil {
-			t.Fatal(err)
+	fill := func(start, end, live uint16) {
+		t.Helper()
+		for port := start; port < end; port++ {
+			if port == live {
+				continue
+			}
+			key.Dport = port
+			if err := ports.Update(key, serviceReservation{Release: 1}, ebpf.UpdateNoExist); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
+	fill(10000, 29000, wire.Sport)
+	// Even exhaustion of the Pod infrastructure range must leave the
+	// host fallback usable. Keep the original connection for rollback.
+	fallback := *f
+	fallback.key.Sport += 20
+	protected := fallback.handshake()
+	if protected.Sport < 29000 {
+		t.Fatalf("host did not use its reserved range: %+v", protected)
+	}
+	fill(29000, 30000, protected.Sport)
 	// A failed replacement of a live connection must leave it usable.
 	retry := *f
 	retry.clientSeq += 1000
@@ -452,7 +469,7 @@ func checkPortPressure(t *testing.T, coll *ebpf.Collection) {
 	if err := status.readLifecycle(coll.Maps["tc_svc_life"]); err != nil {
 		t.Fatal(err)
 	}
-	if status.Counters["port_probes_exhausted"] != 2 || status.Counters["port_released"] < 19999 {
+	if status.Counters["port_probes_exhausted"] != 2 || status.Counters["port_released"] < 19998 {
 		t.Fatalf("unexpected pressure counters: %v", status.Counters)
 	}
 
