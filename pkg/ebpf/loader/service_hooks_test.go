@@ -32,15 +32,15 @@ func TestServiceHookPlan(t *testing.T) {
 		route.Dst.String() != s.cidr.String() || route.Src.String() != s.nodeIP.String() || route.MTU != 1450 {
 		t.Fatalf("unexpected Service route %+v (exists %t): %v", route, exists, err)
 	}
-	var indexes []int
-	for _, hook := range hooks {
-		indexes = append(indexes, hook.index)
-		if (hook.index == 1) != (hook.program == "tc_host_ingress") {
-			t.Fatalf("wrong program for %+v", hook)
-		}
+	want := []serviceHook{{index: 1, parent: netlink.HANDLE_MIN_INGRESS, name: "misokube_svc_host", program: "tc_host_ingress"}}
+	for _, index := range []int{2, 4, 5, 8} {
+		want = append(want,
+			serviceHook{index: index, parent: netlink.HANDLE_MIN_INGRESS, name: "misokube_svc_edge", program: "tc_edge_ingress"},
+			serviceHook{index: index, parent: netlink.HANDLE_MIN_EGRESS, name: "misokube_svc_masq", program: "tc_edge_egress"},
+		)
 	}
-	if !slices.Equal(indexes, []int{1, 2, 4, 5, 8}) {
-		t.Fatalf("unexpected Service ingress interfaces: %v", indexes)
+	if !slices.Equal(hooks, want) {
+		t.Fatalf("unexpected Service hooks: %+v", hooks)
 	}
 	if _, found, _, err := s.plan(1, addrs, append(routes, route)); err != nil || !found {
 		t.Fatalf("existing route not recovered: %v", err)
@@ -78,8 +78,21 @@ func TestServiceHookPlanRejectsConflictingRoutes(t *testing.T) {
 }
 
 func TestServiceHookFilterOwnership(t *testing.T) {
-	hook := serviceHook{index: 4, name: edgeHookName}
+	s, addrs := serviceHookFixture()
+	_, _, hooks, err := s.plan(1, addrs, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hook := range hooks {
+		t.Run(hook.name, func(t *testing.T) { checkServiceFilterOwnership(t, hook) })
+	}
+}
+
+func checkServiceFilterOwnership(t *testing.T, hook serviceHook) {
 	own := hook.filter(4)
+	if own.Parent != hook.parent || own.Priority != 19787 || own.Handle != 0x4d4b || own.Protocol != unix.ETH_P_IP {
+		t.Fatalf("unexpected attachment parameters: %+v", own)
+	}
 	own.Id = 42
 	other := &netlink.MatchAll{FilterAttrs: netlink.FilterAttrs{Priority: 1}}
 	if id, err := hook.filterID([]netlink.Filter{other, own}); id != 42 || err != nil {
@@ -94,6 +107,8 @@ func TestServiceHookFilterOwnership(t *testing.T) {
 	for _, mutate := range []func(*netlink.BpfFilter){
 		func(f *netlink.BpfFilter) { f.Name = "foreign" },
 		func(f *netlink.BpfFilter) { f.Handle++ },
+		func(f *netlink.BpfFilter) { f.Parent = netlink.HANDLE_CLSACT },
+		func(f *netlink.BpfFilter) { f.LinkIndex++ },
 		func(f *netlink.BpfFilter) { f.DirectAction = false },
 		func(f *netlink.BpfFilter) { f.Protocol = unix.ETH_P_ALL },
 		func(f *netlink.BpfFilter) { f.Id = 0 },
@@ -132,7 +147,7 @@ func TestIntegrationServiceHookRecovery(t *testing.T) {
 		t.Helper()
 		c := &ebpf.Collection{Programs: map[string]*ebpf.Program{}}
 		t.Cleanup(c.Close)
-		for _, name := range []string{"tc_host_ingress", "tc_edge_ingress"} {
+		for _, name := range []string{"tc_host_ingress", "tc_edge_ingress", "tc_edge_egress"} {
 			c.Programs[name], err = ebpf.NewProgram(&ebpf.ProgramSpec{Name: name, Type: ebpf.SchedCLS, License: "GPL",
 				Instructions: asm.Instructions{asm.Mov.Imm(asm.R0, 0), asm.Return()}})
 			if err != nil {
@@ -141,9 +156,11 @@ func TestIntegrationServiceHookRecovery(t *testing.T) {
 		}
 		return c
 	}
+	var installed *ebpf.Collection
 	for range 2 {
 		s, _ = serviceHookFixture()
-		if err := s.install(programs()); err != nil {
+		installed = programs()
+		if err := s.install(installed); err != nil {
 			t.Fatal(err)
 		}
 		if err := CheckServiceHooks(); err != nil {
@@ -163,20 +180,37 @@ func TestIntegrationServiceHookRecovery(t *testing.T) {
 	if err := netlink.RouteAdd(&route); err != nil {
 		t.Fatal(err)
 	}
-	replacement := hooks[1].filter(programs().Programs["tc_host_ingress"].FD())
-	if err := netlink.FilterReplace(replacement); err != nil {
-		t.Fatal(err)
+	if len(hooks) != 3 {
+		t.Fatalf("expected loopback ingress and both edge hooks: %+v", hooks)
 	}
-	if CheckServiceHooks() == nil {
-		t.Fatal("foreign replacement passed health check")
-	}
-	next, _ := serviceHookFixture()
-	if err := next.install(programs()); err == nil {
-		t.Fatal("replaced a foreign program using the same filter name")
-	}
-	for _, hook := range hooks {
-		if id, err := hook.currentID(); err != nil || (id == hook.id) != (hook.index == links[0].Index) {
-			t.Fatalf("conflict changed ingress filter %s: %d, %v", hook.name, id, err)
+	for _, hook := range hooks[1:] {
+		if err := netlink.FilterDel(hook.filter(-1)); err != nil {
+			t.Fatal(err)
+		}
+		if CheckServiceHooks() == nil {
+			t.Fatalf("missing %s passed health check", hook.name)
+		}
+		replacement := hook.filter(installed.Programs["tc_host_ingress"].FD())
+		if err := netlink.FilterAdd(replacement); err != nil {
+			t.Fatal(err)
+		}
+		if CheckServiceHooks() == nil {
+			t.Fatalf("foreign replacement for %s passed health check", hook.name)
+		}
+		next, _ := serviceHookFixture()
+		if err := next.install(programs()); err == nil {
+			t.Fatalf("replaced a foreign program using filter name %s", hook.name)
+		}
+		if id, err := hook.currentID(); err != nil || id != hooks[0].id {
+			t.Fatalf("conflict changed foreign filter %s: %d, %v", hook.name, id, err)
+		}
+		if err := netlink.FilterReplace(hook.filter(installed.Programs[hook.program].FD())); err != nil {
+			t.Fatal(err)
+		}
+		// The conflicting filter must have stopped recovery before it
+		// replaced any other ingress or egress program.
+		if err := CheckServiceHooks(); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

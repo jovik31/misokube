@@ -19,6 +19,7 @@ SPEC.loader.exec_module(proxy)
 EBPF_SPEC = importlib.util.spec_from_file_location("ebpf", Path(__file__).with_name("kind-ebpf.py"))
 ebpf = importlib.util.module_from_spec(EBPF_SPEC)
 with patch.object(sys, "path", [str(Path(__file__).parent), *sys.path]):
+    import kind_egress
     from test_service_status import status_fixture
     EBPF_SPEC.loader.exec_module(ebpf)
 ROOT = Path(__file__).resolve().parents[2]
@@ -228,11 +229,12 @@ class EbpfLabTest(unittest.TestCase):
         for node in nodes:
             for name in ebpf.SERVICE_MAPS:
                 self.responses[node, name] = json.dumps({"id": 23, "name": name})
-            for dev, name in (("lo", "misokube_svc_host"), ("eth0", "misokube_svc_edge")):
+            for dev, name in (("lo/ingress", "misokube_svc_host"), ("eth0/ingress", "misokube_svc_edge"),
+                              ("eth0/egress", "misokube_svc_masq")):
                 self.responses[node, dev] = json.dumps([
                     {"protocol": "ip", "kind": "bpf", "pref": 19787},
                     {"protocol": "ip", "kind": "bpf", "pref": 19787,
-                     "options": {"bpf_name": name, "direct-action": True}}])
+                     "options": {"bpf_name": name, "direct-action": True, "handle": "0x4d4b"}}])
             for probe, output in {"tables": "table ip unrelated", "iptables-save": "",
                                   "tc_svc_select": '[{"inner_map_id": 41}]', "status": json.dumps(status_fixture()),
                                   "curl": "ok", "+tcp": self.api, "+notcp": self.api}.items():
@@ -255,8 +257,7 @@ class EbpfLabTest(unittest.TestCase):
         if probe == "bpftool":
             probe = Path(args[-1]).name
         if probe == "tc":
-            self.assertEqual(args[-1], "ingress")
-            probe = args[-2]
+            probe = "/".join(args[-2:])
         if probe == "dig":
             probe = args[6]
         return self.responses[args[1], probe]
@@ -274,7 +275,10 @@ class EbpfLabTest(unittest.TestCase):
             ebpf.check("lab")
             invalid = [("tables", "table ip kube-proxy"), ("tables", "table ip misokube_service"),
                        ("iptables-save", ":KUBE-SERVICES - [0:0]"), ("tc_svc_select", "[{}]"),
-                       ("lo", "[]"), ("eth0", "[]"), ("curl", "failed"), ("+tcp", "10.1.1.1"), ("+notcp", ""),
+                       ("iptables-save", "-A POSTROUTING -m comment --comment misokube-pod-egress -j MASQUERADE"),
+                       ("lo/ingress", "[]"), ("eth0/ingress", "[]"), ("eth0/egress", "[]"),
+                       ("eth0/egress", self.responses["lab-worker2", "eth0/egress"].replace("0x4d4b", "0x1")),
+                       ("curl", "failed"), ("+tcp", "10.1.1.1"), ("+notcp", ""),
                        *[(name, "{}") for name in ebpf.SERVICE_MAPS],
                        *[("status", json.dumps(status_fixture(**bad))) for bad in (
                            {"mapID": 42}, {"leaseActive": False}, {"hostFrontends": ["tcp/10.96.0.1:443"]})]]
@@ -282,6 +286,60 @@ class EbpfLabTest(unittest.TestCase):
                 with self.subTest(probe=probe), patch.dict(self.responses, {("lab-worker2", probe): bad}), \
                         self.assertRaises(ValueError):
                     ebpf.check("lab")
+
+    def test_external_probe_is_opt_in_and_requires_node_checks(self):
+        with patch.object(ebpf, "run", side_effect=self.respond), patch("builtins.print"), \
+                patch.object(ebpf, "check_masquerade") as probe:
+            ebpf.check("lab")
+            with patch.dict(self.responses, {("lab-worker2", "eth0/egress"): "[]"}), self.assertRaises(ValueError):
+                ebpf.check("lab", egress=True)
+            probe.assert_not_called()
+            ebpf.check("lab", "misokube-system", egress=True, tenant="blue")
+            probe.assert_called_once_with("kind-lab", "misokube-system", "blue", json.loads(self.responses["nodes"])["items"])
+
+    def test_external_probe_cleans_up_if_client_creation_is_interrupted(self):
+        labels = {"misokube.com/tenant.blue": "true", "misokube.com/policy-ready": "true"}
+        node = {"metadata": {"name": "lab-worker", "labels": labels}, "spec": {},
+                "status": {"addresses": [{"type": "InternalIP", "address": "172.20.0.2"}],
+                           "conditions": [{"type": "Ready", "status": "True"}]}}
+        agent = {"name": "daemon", "env": [{"name": "MISOKUBE_KUBE_PROXY_MODE", "value": "none"}]}
+        responses = [json.dumps({"spec": {"template": {"spec": {"containers": [agent]}}}}),
+                     '{"kind":{"IPAddress":"172.20.0.2"}}', "pod/daemon", "receiver", "started",
+                     '{"kind":{"IPAddress":"172.20.0.3"}}', "ready", "namespace created",
+                     KeyboardInterrupt(), "namespace deleted", "receiver"]
+        with patch.object(subprocess, "check_output", side_effect=responses) as run, self.assertRaises(KeyboardInterrupt):
+            kind_egress.check_masquerade("kind-lab", "misokube-system", "blue", [node])
+        namespace, client, delete, remove = run.call_args_list[-4:]
+        labels = json.loads(namespace.kwargs["input"])["metadata"]["labels"]
+        self.assertEqual(labels["misokube.com/tenant"], "blue")
+        self.assertEqual(json.loads(client.kwargs["input"])["spec"]["nodeSelector"], {"kubernetes.io/hostname": "lab-worker"})
+        self.assertEqual(delete.args[0][:7], ["kubectl", "--context", "kind-lab", "delete", "namespace", "-l",
+                                             "misokube.com/egress-test=" + labels["misokube.com/egress-test"]])
+        self.assertEqual(remove.args[0], ["docker", "rm", "-f", "receiver"])
+
+    def test_external_peer_and_pinned_translations_must_agree(self):
+        clients = {"first": "10.244.1.5", "second": "10.244.1.6"}
+        node, peer = "172.20.0.2", "172.20.0.10"
+        records = [(name, protocol, node, 10000 + index) for index, name in enumerate(clients)
+                   for protocol in ("tcp", "udp")]
+
+        def mappings(observations):
+            return [{"protocol": protocol, "client": clients[name] + ":42001", "destination": peer + ":18080",
+                     "translated": f"{ip}:{port}"} for name, protocol, ip, port in observations]
+
+        with patch("builtins.print"):
+            flows = mappings(records)
+            kind_egress.verify(records, clients, node, peer, flows)
+            for bad in (records[:-1], records + records[:1],
+                        [("first", "tcp", clients["first"], 10000), *records[1:]],
+                        [("first", "tcp", node, 30000), *records[1:]],
+                        [("first", "tcp", node, 10001), *records[1:]]):
+                with self.subTest(records=bad), self.assertRaises(ValueError):
+                    kind_egress.verify(bad, clients, node, peer, mappings(bad))
+            for bad in (flows[:-1], [{**flows[0], "translated": node + ":20000"}, *flows[1:]],
+                        [{**flows[0], "destination": peer + ":18081"}, *flows[1:]]):
+                with self.subTest(flows=bad), self.assertRaises(ValueError):
+                    kind_egress.verify(records, clients, node, peer, bad)
 
 
 class NftablesLabTest(unittest.TestCase):

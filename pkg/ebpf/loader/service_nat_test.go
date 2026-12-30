@@ -66,6 +66,37 @@ func TestNativeSelectorLayout(t *testing.T) {
 	}
 }
 
+func TestNativeMasqueradeRows(t *testing.T) {
+	s := nativeFixture()
+	key := selectorKey{Kind: rowPodPrefix}
+	rows, err := nativeRows(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := rows[key]; !ok || v != (selectorValue{}) {
+		t.Fatalf("omitting the Pod CIDR must explicitly disable masquerading, got %v", v)
+	}
+	s.PodCIDR = netip.MustParsePrefix("10.244.0.0/16")
+	s.Sources[0].Generation = 456
+	rows, err = nativeRows(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := rows[key]; v.Group != addressWord(s.PodCIDR.Addr()) || v.Count != addressWord(netip.MustParseAddr("255.255.0.0")) {
+		t.Fatalf("unexpected masquerade range %v", v)
+	}
+	src := s.Sources[0]
+	if rows[selectorKey{IP: src.IP.As4(), IfIndex: src.IfIndex, Kind: rowSource}].Count != src.Generation {
+		t.Fatal("missing source generation")
+	}
+	for _, invalid := range []string{"::/64", "10.244.1.1/16", "10.0.0.0/8", "10.245.0.0/16", "0.0.0.0/0", "10.244.1.0/31"} {
+		s.PodCIDR = netip.MustParsePrefix(invalid)
+		if _, err := nativeRows(s); err == nil {
+			t.Errorf("accepted invalid cluster Pod CIDR %s", invalid)
+		}
+	}
+}
+
 func TestNativeInvalidSnapshots(t *testing.T) {
 	for name, change := range map[string]func(*ServiceSnapshot){
 		"invalid node":              func(s *ServiceSnapshot) { s.NodeIP = s.Frontends[0].VIP },

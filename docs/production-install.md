@@ -104,8 +104,9 @@ Preflight checks for a conflicting kube-proxy DaemonSet or Pods. It neither
 requires the kube-proxy ConfigMap nor removes old proxy rules. Set
 `network.kubernetesAPIIPv4` to a direct, reachable host API address.
 Platform components need it before they can route Service traffic.
-TC eBPF owns Service NAT and reply checks in this mode. The agent
-installs no `ip misokube_service` nftables table.
+TC eBPF owns Service NAT, reply checks and
+[outbound Pod masquerading](ebpf-service-proxy.md#outbound-pod-masquerading)
+in this mode. The agent installs no iptables or nftables rules.
 
 In `none` mode the default [per-tenant limits](ebpf-service-proxy.md#per-tenant-limits)
 are 8,192 flows and 16,384 port reservations per node. Set
@@ -122,8 +123,10 @@ without a proxy field continue to work. To enforce a specific mode on
 every upgrade, keep the pin in your Helm values file and pass it each
 time, or set `MISOKUBE_KUBE_PROXY_MODE` on each installer invocation.
 
-Native nftables requires Linux 5.13 or newer. Keep the iptables tools in
-all modes for MisoKube's separate outbound Pod masquerade rule.
+Native nftables kube-proxy requires Linux 5.13 or newer. Installations
+with kube-proxy retain the iptables Pod masquerade rule. A NodeAgent
+upgrading from an older proxy-free build uses iptables once to remove
+that build's tagged rule for the configured cluster Pod CIDR.
 By default native nftables kube-proxy exposes
 NodePorts on primary node addresses and leaves firewall access to the
 operator. Check the [Kubernetes migration guidance](https://kubernetes.io/docs/reference/networking/virtual-ips/#migrating-from-iptables-mode-to-nftables).
@@ -601,7 +604,7 @@ Pod and Service connectivity before resuming tenant traffic.
    `sudo bash hack/install/cleanup-node.sh check <cluster-pod-cidr>`, then
    `sudo bash hack/install/cleanup-node.sh apply <cluster-pod-cidr>`.
    In experimental mode the command also removes the marked Service CIDR
-   route, matching loopback and underlay ingress filters and pinned Service
+   route, matching loopback and underlay TC filters and pinned Service
    maps. It preserves the shared `clsact` qdisc, CNI binary and durable IPAM
    directory for recovery.
    Audit any matching unlabelled masquerade rules left by earlier releases

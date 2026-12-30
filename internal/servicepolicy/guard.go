@@ -45,6 +45,7 @@ const (
 type Guard struct {
 	nft               knftables.Interface
 	serviceCIDR       netip.Prefix
+	clusterPodCIDR    netip.Prefix
 	podInterfaceGroup uint32
 	vxlanInterface    string
 	generations       generationStorage

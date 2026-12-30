@@ -95,7 +95,10 @@ func adoptServiceCharges(maps map[string]*ebpf.Map) error {
 		if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 			return err
 		}
-		if err != nil || pod.Tenant[0] == 0 || (flow.Path == uint32(ServicePod) && flow.ClientIf != pod.VethIfindex) {
+		// Masquerading was introduced after quota accounting. A missing
+		// charge here can never be a legitimate pre-quota translation.
+		if flow.Path == uint32(ServiceMasquerade) || err != nil || pod.Tenant[0] == 0 ||
+			(flow.Path == uint32(ServicePod) && flow.ClientIf != pod.VethIfindex) {
 			// Pod recovery can restore the binding later. Require a new
 			// admission then, keeping the old reply tuple reserved for GC.
 			if err := maps["tc_svc_fwd"].Delete(request); err != nil {

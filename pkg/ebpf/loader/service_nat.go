@@ -2,9 +2,11 @@ package loader
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"sync/atomic"
 	"time"
 
@@ -17,6 +19,7 @@ const (
 	ServicePod uint8 = iota
 	ServiceHost
 	ServiceNodePort
+	ServiceMasquerade
 )
 const (
 	rowPrefix uint8 = iota + 4
@@ -30,7 +33,8 @@ const (
 	rowHost
 	rowEdge
 	rowSlot
-	rowGrant = 17
+	rowGrant     = 17
+	rowPodPrefix = 20
 )
 
 // RemotePodIfIndex matches the remote identity marker in tc_podIDs.
@@ -43,11 +47,12 @@ type ServiceTarget struct {
 	IfIndex uint32
 }
 type ServiceSource struct {
-	IP      netip.Addr
-	IfIndex uint32
-	Tenant  string
-	Legacy  bool
-	API     netip.AddrPort
+	IP         netip.Addr
+	IfIndex    uint32
+	Generation uint32
+	Tenant     string
+	Legacy     bool
+	API        netip.AddrPort
 }
 type ServiceVIP struct {
 	IP     netip.Addr
@@ -57,13 +62,13 @@ type ServiceVIP struct {
 // ServiceSnapshot combines NAT, the two directions of each grant, direct
 // egress exceptions and attribution in the same immutable inner map.
 type ServiceSnapshot struct {
-	CIDR         netip.Prefix
-	NodeIP, VTEP netip.Addr
-	Frontends    []ServiceFrontend
-	Members      []ServiceMember
-	Sources      []ServiceSource
-	VIPs         []ServiceVIP
-	Nodes        []netip.Addr
+	CIDR, PodCIDR netip.Prefix
+	NodeIP, VTEP  netip.Addr
+	Frontends     []ServiceFrontend
+	Members       []ServiceMember
+	Sources       []ServiceSource
+	VIPs          []ServiceVIP
+	Nodes         []netip.Addr
 }
 
 // Layout of svc_reservation in service_flow.h.
@@ -148,6 +153,34 @@ func loadServiceHooks() (*ebpf.Collection, error) {
 
 func addressWord(ip netip.Addr) uint32 { return binary.NativeEndian.Uint32(ip.AsSlice()) }
 
+// PrepareMasqueradeMigration fences the previous agent's grants before
+// removing the legacy rule. Leave the selector snapshot intact so an
+// interrupted migration is retried. Fresh nodes and normal restarts skip it.
+func PrepareMasqueradeMigration() (bool, error) {
+	outer, err := ebpf.LoadPinnedMap(serviceSelectors.path, &ebpf.LoadPinOptions{ReadOnly: true})
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer outer.Close()
+	var rows *ebpf.Map
+	if err := outer.Lookup(uint32(0), &rows); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	defer rows.Close()
+	var prefix selectorValue
+	err = rows.Lookup(selectorKey{Kind: rowPodPrefix}, &prefix)
+	if errors.Is(err, ebpf.ErrKeyNotExist) {
+		return true, setNativeLease(false)
+	}
+	return false, err
+}
+
 func nativeRows(s ServiceSnapshot) (map[selectorKey]selectorValue, error) {
 	if !s.CIDR.IsValid() || !s.CIDR.Addr().Is4() || s.CIDR.Bits() == 0 || s.CIDR != s.CIDR.Masked() ||
 		!s.NodeIP.Is4() || !s.VTEP.Is4() || !s.NodeIP.IsGlobalUnicast() || !s.VTEP.IsGlobalUnicast() ||
@@ -166,6 +199,16 @@ func nativeRows(s ServiceSnapshot) (map[selectorKey]selectorValue, error) {
 	}
 	rows[selectorKey{Kind: rowPrefix}] = selectorValue{Group: addressWord(s.CIDR.Addr()), Count: binary.NativeEndian.Uint32(net.CIDRMask(s.CIDR.Bits(), 32))}
 	rows[selectorKey{Kind: rowLocal}] = selectorValue{Group: addressWord(s.NodeIP), Count: addressWord(s.VTEP)}
+	// A zero mask explicitly disables masquerading for routed Pod networks.
+	var prefix selectorValue
+	if s.PodCIDR.IsValid() {
+		if !s.PodCIDR.Contains(s.VTEP) || s.PodCIDR.Contains(s.NodeIP) ||
+			s.PodCIDR.Overlaps(s.CIDR) || s.PodCIDR != s.PodCIDR.Masked() {
+			return nil, fmt.Errorf("invalid masquerade Pod CIDR %s", s.PodCIDR)
+		}
+		prefix = selectorValue{Group: addressWord(s.PodCIDR.Addr()), Count: binary.NativeEndian.Uint32(net.CIDRMask(s.PodCIDR.Bits(), 32))}
+	}
+	rows[selectorKey{Kind: rowPodPrefix}] = prefix
 	// These IDs classify denials only. Authorization uses the membership
 	// corresponding to the exact frontend, including shared DNS exceptions.
 	tenants := map[string]uint32{"": 0}
@@ -190,14 +233,15 @@ func nativeRows(s ServiceSnapshot) (map[selectorKey]selectorValue, error) {
 		rows[selectorKey{IP: n.As4(), Kind: rowNode}] = selectorValue{}
 	}
 	for _, src := range s.Sources {
-		if !src.IP.Is4() || !src.IP.IsGlobalUnicast() || src.IfIndex == 0 || s.CIDR.Contains(src.IP) {
+		if !src.IP.Is4() || !src.IP.IsGlobalUnicast() || src.IfIndex == 0 || s.CIDR.Contains(src.IP) ||
+			(s.PodCIDR.IsValid() && !s.PodCIDR.Contains(src.IP)) {
 			return nil, fmt.Errorf("invalid local source %v", src)
 		}
 		key := selectorKey{Kind: rowSource, IP: src.IP.As4(), IfIndex: src.IfIndex}
 		if _, ok := rows[key]; ok {
 			return nil, fmt.Errorf("duplicate source %s", src.IP)
 		}
-		rows[key] = selectorValue{Group: owner(src.Tenant)}
+		rows[key] = selectorValue{Group: owner(src.Tenant), Count: src.Generation}
 		if src.Legacy {
 			key.Kind = rowLegacy
 			rows[key] = selectorValue{}

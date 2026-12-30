@@ -41,12 +41,19 @@ func TestIntegrationPodProxy(t *testing.T) {
 	defer state.Close()
 	cidr := netip.MustParsePrefix("10.96.0.0/12")
 	loader.EnableNativeServices()
-	guard, err := NewBPFGuard(cidr, netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("10.244.1.1"), state)
+	if migrate, err := loader.PrepareMasqueradeMigration(); err != nil || migrate {
+		t.Fatalf("fresh native bootstrap requested legacy migration: %t (%v)", migrate, err)
+	}
+	guard, err := NewBPFGuard(cidr, netip.MustParsePrefix("10.244.0.0/16"),
+		netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("10.244.1.1"), state)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := guard.Replace(t.Context(), Policy{}); err != nil {
 		t.Fatal(err)
+	}
+	if migrate, err := loader.PrepareMasqueradeMigration(); err != nil || migrate {
+		t.Fatalf("native restart requested legacy migration: %t (%v)", migrate, err)
 	}
 	t.Cleanup(func() {
 		if out, err := exec.Command("nft", "list", "tables").CombinedOutput(); err != nil || len(out) > 0 {
@@ -227,21 +234,29 @@ func expectProxyTCPDenied(t *testing.T, client ns.NetNS, address string) {
 
 func checkProxyTCP(t *testing.T, clientNS ns.NetNS, address string, listener net.Listener) {
 	t.Helper()
+	client, server := openProxyTCP(t, clientNS, address, listener)
+	defer client.Close()
+	defer server.Close()
+	proxyTCPExchange(t, client, server)
+	t.Logf("TCP client %s reached %s via %s", client.LocalAddr(), server.LocalAddr(), client.RemoteAddr())
+}
+
+func openProxyTCP(t *testing.T, clientNS ns.NetNS, address string, listener net.Listener) (net.Conn, net.Conn) {
+	t.Helper()
 	client, err := proxyDial(clientNS, "tcp4", address)
 	if err != nil {
 		t.Fatalf("TCP to %s: %v", address, err)
 	}
-	defer client.Close()
 	if err := listener.(*net.TCPListener).SetDeadline(time.Now().Add(time.Second)); err != nil {
+		client.Close()
 		t.Fatal(err)
 	}
 	server, err := listener.Accept()
 	if err != nil {
+		client.Close()
 		t.Fatalf("waiting for %s to reach %s: %v", address, listener.Addr(), err)
 	}
-	defer server.Close()
-	proxyTCPExchange(t, client, server)
-	t.Logf("TCP client %s reached %s via %s", client.LocalAddr(), server.LocalAddr(), client.RemoteAddr())
+	return client, server
 }
 
 func checkProxyUDP(t *testing.T, c net.Conn, udp net.PacketConn, allow bool) net.Addr {
@@ -465,6 +480,7 @@ func checkHostListeners(t *testing.T, guard *Guard, locals []LocalPod, managed, 
 		t.Fatal(err)
 	}
 	defer underlay.Close()
+	checkPodEgressSNAT(t, guard, policy, locals[0], managed, external, secondWorker, underlayVeth.HostIfIndex)
 	checkProxyTCP(t, managed, secondWorker, underlay)
 	var listener net.Listener
 	if err := backend.Do(func(ns.NetNS) error {

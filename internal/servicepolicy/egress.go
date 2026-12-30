@@ -20,6 +20,7 @@ type Policy struct {
 	Sources      []Source
 	LegacyEgress []Source
 	HostAPI      []HostAPIClient
+	sourceUIDs   map[Source]types.UID
 	observed     serviceObservations
 	host         hostProxyPolicy
 	nodeIPs      []netip.Addr
@@ -64,7 +65,7 @@ func compileEgress(tenants []*misokubev1.Tenant, namespaces []*corev1.Namespace,
 ) Policy {
 	byTenant, byNamespace := indexOwnership(tenants, namespaces)
 	byUID, byIP := indexPods(pods)
-	var out Policy
+	out := Policy{sourceUIDs: make(map[Source]types.UID)}
 	for source, pod := range verifiedLocalPods(local, byUID, byIP) {
 		namespace := byNamespace[pod.Namespace]
 		owner, err := tenantmeta.BoundTenant(namespace)
@@ -82,6 +83,7 @@ func compileEgress(tenants []*misokubev1.Tenant, namespaces []*corev1.Namespace,
 			}
 		}
 		out.Sources = append(out.Sources, source)
+		out.sourceUIDs[source] = pod.UID
 	}
 	slices.SortFunc(out.Sources, compareSources)
 	slices.SortFunc(out.LegacyEgress, compareSources)

@@ -47,6 +47,10 @@ static __always_inline int svc_ingress(struct __sk_buff *skb, __u32 hook)
     int vip = svc_vip(rows, p.dst);
     int valid = !parse_l4(end, ip, &p.sport, &p.dport) && p.sport && p.dport &&
                 valid_service_packet(skb, ip, end);
+#ifdef MISOKUBE_MASQUERADE
+    if (hook == FROM_EDGE && p.proto == IPPROTO_ICMP && p.dst == local->group)
+        valid = masq_echo(skb, ip, end, &p, 1);
+#endif
     if (valid) {
         int action = svc_reply(skb, rows, &p, hook, local->group);
         if (action >= 0)
@@ -107,13 +111,7 @@ static __always_inline int svc_ingress(struct __sk_buff *skb, __u32 hook)
         if (ret && ret->ifindex == skb->ifindex && ret->expires > bpf_ktime_get_boot_ns())
             return TC_ACT_OK;
     }
-    if (p.proto == IPPROTO_TCP && svc_row(rows, SVC_NODE, p.dst, 0, 0, 0, 0) &&
-        (!valid || svc_row(rows, SVC_NODEPORT, 0, 0, 0, p.dport, 0)))
-        return svc_count(DENY_EGRESS);
-    if (svc_row(rows, SVC_LEGACY, p.src, 0, skb->ifindex, 0, 0))
-        return TC_ACT_OK;
-    if (valid && p.proto == IPPROTO_TCP &&
-        svc_row(rows, SVC_API, p.src, p.dst, skb->ifindex, p.dport, 0))
+    if (svc_egress_allowed(rows, &p, skb->ifindex, valid))
         return TC_ACT_OK;
 #endif
     return svc_count(DENY_EGRESS);

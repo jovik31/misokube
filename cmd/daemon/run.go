@@ -118,8 +118,9 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 		return err
 	}
 
+	var clusterPodCIDR netip.Prefix
 	if cfg.clusterPodCIDR != "" {
-		clusterPodCIDR, err := netip.ParsePrefix(cfg.clusterPodCIDR)
+		clusterPodCIDR, err = netip.ParsePrefix(cfg.clusterPodCIDR)
 		if err != nil {
 			return fmt.Errorf(
 				"parse cluster Pod CIDR %q: %w",
@@ -137,9 +138,6 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 		if clusterPodCIDR.Bits() > nodePodCIDR.Bits() || !clusterPodCIDR.Contains(nodePodCIDR.Addr()) {
 			return fmt.Errorf("node Pod CIDR %s is outside cluster Pod CIDR %s", nodePodCIDR, clusterPodCIDR)
 		}
-		if err := networkOps.EnsureIPv4Masquerade(clusterPodCIDR); err != nil {
-			return err
-		}
 	}
 	routingConfig := noderouting.DefaultConfig(cfg.mtu)
 	var serviceGuard *servicepolicy.Guard
@@ -150,8 +148,13 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 			return err
 		}
 		loader.EnableNativeServices()
-		serviceGuard, err = servicepolicy.NewBPFGuard(serviceCIDR, nodeIP, vtep.Addr(), stateStore)
+		serviceGuard, err = servicepolicy.NewBPFGuard(serviceCIDR, clusterPodCIDR, nodeIP, vtep.Addr(), stateStore)
 	} else {
+		if clusterPodCIDR.IsValid() {
+			if err := networkOps.EnsureIPv4Masquerade(clusterPodCIDR); err != nil {
+				return err
+			}
+		}
 		if err := loader.ReplaceServiceSelectors(nil, nil); err != nil {
 			return fmt.Errorf("disable eBPF Service selection: %w", err)
 		}
@@ -159,6 +162,19 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 	}
 	if err != nil {
 		return fmt.Errorf("create Service guard: %w", err)
+	}
+	// POSTROUTING runs before TC egress. Remove only our old managed
+	// rule when upgrading an existing native selector snapshot.
+	if cfg.kubeProxyMode == "none" && clusterPodCIDR.IsValid() {
+		upgrade, err := loader.PrepareMasqueradeMigration()
+		if err != nil {
+			return fmt.Errorf("inspect previous native egress configuration: %w", err)
+		}
+		if upgrade {
+			if err := networkOps.RemoveIPv4Masquerade(clusterPodCIDR); err != nil {
+				return err
+			}
+		}
 	}
 	// Fence surviving hooks before restoring any interface or accepting ADDs.
 	if _, err := serviceGuard.Replace(ctx, servicepolicy.Policy{}); err != nil {

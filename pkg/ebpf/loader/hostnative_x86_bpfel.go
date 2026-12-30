@@ -141,6 +141,7 @@ type hostNativeSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type hostNativeProgramSpecs struct {
+	TcEdgeEgress  *ebpf.ProgramSpec `ebpf:"tc_edge_egress"`
 	TcEdgeIngress *ebpf.ProgramSpec `ebpf:"tc_edge_ingress"`
 	TcHostIngress *ebpf.ProgramSpec `ebpf:"tc_host_ingress"`
 	TcSvcGc       *ebpf.ProgramSpec `ebpf:"tc_svc_gc"`
@@ -237,6 +238,7 @@ type hostNativeVariables struct {
 //
 // It can be passed to loadHostNativeObjects or ebpf.CollectionSpec.LoadAndAssign.
 type hostNativePrograms struct {
+	TcEdgeEgress  *ebpf.Program `ebpf:"tc_edge_egress"`
 	TcEdgeIngress *ebpf.Program `ebpf:"tc_edge_ingress"`
 	TcHostIngress *ebpf.Program `ebpf:"tc_host_ingress"`
 	TcSvcGc       *ebpf.Program `ebpf:"tc_svc_gc"`
@@ -244,6 +246,7 @@ type hostNativePrograms struct {
 
 func (p *hostNativePrograms) Close() error {
 	return _HostNativeClose(
+		p.TcEdgeEgress,
 		p.TcEdgeIngress,
 		p.TcHostIngress,
 		p.TcSvcGc,

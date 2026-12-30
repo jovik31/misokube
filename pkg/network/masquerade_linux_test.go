@@ -13,8 +13,8 @@ func TestEnsureIPv4Masquerade(t *testing.T) {
 	oldNewIPv4IPTables := newIPv4IPTables
 	defer func() { newIPv4IPTables = oldNewIPv4IPTables }()
 
-	fake := &fakeIPTablesAppender{}
-	newIPv4IPTables = func() (iptablesAppender, error) {
+	fake := &fakeMasqueradeRules{}
+	newIPv4IPTables = func() (masqueradeRules, error) {
 		return fake, nil
 	}
 
@@ -24,6 +24,9 @@ func TestEnsureIPv4Masquerade(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if fake.appends != 1 || fake.deletes != 0 {
+		t.Fatalf("expected one append, got %+v", fake)
+	}
 	if fake.table != "nat" {
 		t.Fatalf("table = %q, want %q", fake.table, "nat")
 	}
@@ -42,12 +45,36 @@ func TestEnsureIPv4Masquerade(t *testing.T) {
 	}
 }
 
+func TestRemoveIPv4Masquerade(t *testing.T) {
+	old := newIPv4IPTables
+	defer func() { newIPv4IPTables = old }()
+	fake := &fakeMasqueradeRules{}
+	newIPv4IPTables = func() (masqueradeRules, error) { return fake, nil }
+
+	// A repeated cleanup must still use DeleteIfExists for the exact tagged
+	// rule installed by the older agent, even with host bits in the CIDR.
+	want := []string{
+		"-s", "10.32.0.0/12", "!", "-d", "10.32.0.0/12",
+		"-m", "comment", "--comment", "misokube-pod-egress",
+		"-j", "MASQUERADE",
+	}
+	for i := 1; i <= 2; i++ {
+		if err := NewLinux().RemoveIPv4Masquerade(netip.MustParsePrefix("10.42.7.1/12")); err != nil {
+			t.Fatal(err)
+		}
+		if fake.appends != 0 || fake.deletes != i || fake.table != "nat" ||
+			fake.chain != "POSTROUTING" || !reflect.DeepEqual(fake.rulespec, want) {
+			t.Fatalf("unexpected masquerade cleanup: %+v", fake)
+		}
+	}
+}
+
 func TestEnsureIPv4MasqueradeMasksPrefix(t *testing.T) {
 	oldNewIPv4IPTables := newIPv4IPTables
 	defer func() { newIPv4IPTables = oldNewIPv4IPTables }()
 
-	fake := &fakeIPTablesAppender{}
-	newIPv4IPTables = func() (iptablesAppender, error) {
+	fake := &fakeMasqueradeRules{}
+	newIPv4IPTables = func() (masqueradeRules, error) {
 		return fake, nil
 	}
 
@@ -85,8 +112,17 @@ func TestEnsureIPv4MasqueradeRejectsInvalidPrefix(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			old := newIPv4IPTables
+			defer func() { newIPv4IPTables = old }()
+			newIPv4IPTables = func() (masqueradeRules, error) {
+				t.Fatal("invalid CIDR opened iptables")
+				return nil, nil
+			}
 			if err := NewLinux().EnsureIPv4Masquerade(tt.prefix); err == nil {
 				t.Fatal("expected error")
+			}
+			if err := NewLinux().RemoveIPv4Masquerade(tt.prefix); err == nil {
+				t.Fatal("accepted invalid removal CIDR")
 			}
 		})
 	}
@@ -97,7 +133,7 @@ func TestEnsureIPv4MasqueradeReturnsHandleError(t *testing.T) {
 	defer func() { newIPv4IPTables = oldNewIPv4IPTables }()
 
 	want := errors.New("iptables unavailable")
-	newIPv4IPTables = func() (iptablesAppender, error) {
+	newIPv4IPTables = func() (masqueradeRules, error) {
 		return nil, want
 	}
 
@@ -107,6 +143,10 @@ func TestEnsureIPv4MasqueradeReturnsHandleError(t *testing.T) {
 	if !errors.Is(err, want) {
 		t.Fatalf("got %v, want wrapped handle error", err)
 	}
+	err = NewLinux().RemoveIPv4Masquerade(netip.MustParsePrefix("10.244.0.0/16"))
+	if !errors.Is(err, want) {
+		t.Fatalf("got %v, want wrapped removal handle error", err)
+	}
 }
 
 func TestEnsureIPv4MasqueradeReturnsAppendError(t *testing.T) {
@@ -114,8 +154,8 @@ func TestEnsureIPv4MasqueradeReturnsAppendError(t *testing.T) {
 	defer func() { newIPv4IPTables = oldNewIPv4IPTables }()
 
 	want := errors.New("append failed")
-	fake := &fakeIPTablesAppender{err: want}
-	newIPv4IPTables = func() (iptablesAppender, error) {
+	fake := &fakeMasqueradeRules{err: want}
+	newIPv4IPTables = func() (masqueradeRules, error) {
 		return fake, nil
 	}
 
@@ -127,18 +167,38 @@ func TestEnsureIPv4MasqueradeReturnsAppendError(t *testing.T) {
 	}
 }
 
-type fakeIPTablesAppender struct {
+func TestRemoveIPv4MasqueradeReturnsDeleteError(t *testing.T) {
+	old := newIPv4IPTables
+	defer func() { newIPv4IPTables = old }()
+	want := errors.New("delete failed")
+	fake := &fakeMasqueradeRules{err: want}
+	newIPv4IPTables = func() (masqueradeRules, error) { return fake, nil }
+	err := NewLinux().RemoveIPv4Masquerade(netip.MustParsePrefix("10.244.0.0/16"))
+	if !errors.Is(err, want) || fake.deletes != 1 || fake.appends != 0 {
+		t.Fatalf("expected one failed delete: %+v, %v", fake, err)
+	}
+}
+
+type fakeMasqueradeRules struct {
 	table    string
 	chain    string
 	rulespec []string
+	appends  int
+	deletes  int
 	err      error
 }
 
-func (f *fakeIPTablesAppender) AppendUnique(
-	table,
-	chain string,
-	rulespec ...string,
-) error {
+func (f *fakeMasqueradeRules) AppendUnique(table, chain string, rulespec ...string) error {
+	f.appends++
+	return f.record(table, chain, rulespec)
+}
+
+func (f *fakeMasqueradeRules) DeleteIfExists(table, chain string, rulespec ...string) error {
+	f.deletes++
+	return f.record(table, chain, rulespec)
+}
+
+func (f *fakeMasqueradeRules) record(table, chain string, rulespec []string) error {
 	f.table = table
 	f.chain = chain
 	f.rulespec = append([]string(nil), rulespec...)

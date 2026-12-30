@@ -15,22 +15,31 @@ import (
 )
 
 type serviceStatus struct {
-	Mode          string                       `json:"mode"`
-	MapID         ebpf.MapID                   `json:"mapID"`
-	LeaseActive   bool                         `json:"leaseActive"`
-	LeaseSeconds  int64                        `json:"leaseSeconds"`
-	Generations   map[string]uint32            `json:"generations"`
-	Sources       []string                     `json:"sources"`
-	HostFrontends []string                     `json:"hostFrontends"`
-	Counters      map[string]uint64            `json:"counters"`
-	Flows         []flowStatus                 `json:"flows"`
-	TenantLimits  serviceTenantLimits          `json:"tenantLimits"`
-	TenantQuotas  map[string]tenantQuotaStatus `json:"tenantQuotas"`
+	Mode            string                       `json:"mode"`
+	MapID           ebpf.MapID                   `json:"mapID"`
+	LeaseActive     bool                         `json:"leaseActive"`
+	LeaseSeconds    int64                        `json:"leaseSeconds"`
+	Generations     map[string]uint32            `json:"generations"`
+	Sources         []string                     `json:"sources"`
+	HostFrontends   []string                     `json:"hostFrontends"`
+	Counters        map[string]uint64            `json:"counters"`
+	Flows           []flowStatus                 `json:"flows"`
+	MasqueradeFlows []masqueradeStatus           `json:"masqueradeFlows"`
+	TenantLimits    serviceTenantLimits          `json:"tenantLimits"`
+	TenantQuotas    map[string]tenantQuotaStatus `json:"tenantQuotas"`
 }
 
 type tenantQuotaStatus struct {
 	serviceTenantLimits
 	serviceTenantUsage
+}
+
+type masqueradeStatus struct {
+	Protocol    string `json:"protocol"`
+	Client      string `json:"client"`
+	Destination string `json:"destination"`
+	Translated  string `json:"translated"`
+	TCPState    string `json:"tcpState,omitempty"`
 }
 
 type flowStatus struct {
@@ -49,7 +58,7 @@ func WriteServiceStatus(w io.Writer) error {
 	s := serviceStatus{
 		Mode: "ebpf", LeaseSeconds: int64(NativeServiceLease / time.Second),
 		Generations: map[string]uint32{}, Sources: []string{}, HostFrontends: []string{},
-		Counters: map[string]uint64{}, Flows: []flowStatus{},
+		Counters: map[string]uint64{}, Flows: []flowStatus{}, MasqueradeFlows: []masqueradeStatus{},
 	}
 	for _, reader := range []struct {
 		name string
@@ -222,6 +231,14 @@ func (s *serviceStatus) readFlows(m *ebpf.Map) error {
 	var f statusFlow
 	it := m.Iterate()
 	for it.Next(&key, &f) {
+		if f.Path == uint32(ServiceMasquerade) {
+			s.MasqueradeFlows = append(s.MasqueradeFlows, masqueradeStatus{
+				Protocol: statusProtocol(key.Proto), Client: statusAddress(key.Src, key.Sport),
+				Destination: statusAddress(key.Dst, key.Dport), Translated: statusAddress(f.Wire.Src, f.Wire.Sport),
+				TCPState: f.tcpState(),
+			})
+			continue
+		}
 		if f.Path != uint32(ServicePod) {
 			continue
 		}
@@ -238,6 +255,9 @@ func (s *serviceStatus) readFlows(m *ebpf.Map) error {
 	slices.SortFunc(s.Flows, func(a, b flowStatus) int {
 		return cmp.Or(cmp.Compare(a.Protocol, b.Protocol), cmp.Compare(a.Client, b.Client), cmp.Compare(a.Frontend, b.Frontend))
 	})
+	slices.SortFunc(s.MasqueradeFlows, func(a, b masqueradeStatus) int {
+		return cmp.Or(cmp.Compare(a.Protocol, b.Protocol), cmp.Compare(a.Client, b.Client), cmp.Compare(a.Destination, b.Destination))
+	})
 	return it.Err()
 }
 
@@ -251,6 +271,8 @@ func statusProtocol(proto uint8) string {
 		return "tcp"
 	case unix.IPPROTO_UDP:
 		return "udp"
+	case unix.IPPROTO_ICMP:
+		return "icmp"
 	}
 	return fmt.Sprint(proto)
 }

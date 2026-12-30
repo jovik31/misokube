@@ -22,13 +22,14 @@ const (
 	serviceRouteMTU      = 1450
 	hostHookName         = "misokube_svc_host"
 	edgeHookName         = "misokube_svc_edge"
+	masqHookName         = "misokube_svc_masq"
 )
 
 type serviceHookState struct {
 	cidr   netip.Prefix
 	nodeIP netip.Addr
 	extra  []int
-	ids    map[int]ebpf.ProgramID
+	hooks  []serviceHook
 	gc     *ebpf.Program
 }
 
@@ -37,9 +38,9 @@ var serviceHooks struct {
 	active *serviceHookState
 }
 
-// EnsureServiceHooks installs ingress programs before directing host requests
-// to lo. Additional interfaces cover underlays with routes outside the main
-// table. TC owns the programs across process restarts, not the clsact qdisc.
+// EnsureServiceHooks installs loopback ingress and both directions on each
+// underlay before directing host requests to lo. Additional interfaces cover
+// routes outside the main table. The clsact qdisc remains shared.
 func EnsureServiceHooks(cidr netip.Prefix, nodeIP netip.Addr, extraIfIndexes ...int) error {
 	if !cidr.IsValid() || !cidr.Addr().Is4() || cidr.Bits() == 0 || cidr != cidr.Masked() ||
 		!nodeIP.Is4() || !nodeIP.IsGlobalUnicast() || cidr.Contains(nodeIP) {
@@ -47,7 +48,7 @@ func EnsureServiceHooks(cidr netip.Prefix, nodeIP netip.Addr, extraIfIndexes ...
 	}
 	collection, err := loadServiceHooks()
 	if err != nil {
-		return fmt.Errorf("load Service ingress programs: %w", err)
+		return fmt.Errorf("load Service TC programs: %w", err)
 	}
 	defer collection.Close()
 	if err := reserveExistingReplies(collection.Maps["tc_svc_rev"], collection.Maps["tc_svc_ports"]); err != nil {
@@ -89,19 +90,21 @@ func (s *serviceHookState) install(collection *ebpf.Collection) error {
 	if err != nil {
 		return err
 	}
-	s.ids = make(map[int]ebpf.ProgramID, len(hooks))
+	// plan returns a stable order across route dumps. Keep each direction's
+	// program ID independently, even when two hooks share one interface.
+	s.hooks = slices.Clone(hooks)
 	// Inspect every reserved filter before changing any program. On daemon
 	// restart, verify the kernel program as well as the filter's name.
-	for _, hook := range hooks {
+	for i, hook := range hooks {
 		prog := collection.Programs[hook.program]
 		if prog == nil {
-			return fmt.Errorf("missing Service ingress program %s", hook.program)
+			return fmt.Errorf("missing Service TC program %s", hook.program)
 		}
 		id, err := serviceProgramID(prog, hook.program)
 		if err != nil {
 			return err
 		}
-		s.ids[hook.index] = id
+		s.hooks[i].id = id
 		if hook.id != 0 {
 			old, err := ebpf.NewProgramFromID(hook.id)
 			if err != nil {
@@ -122,7 +125,7 @@ func (s *serviceHookState) install(collection *ebpf.Collection) error {
 		attach := netlink.FilterAdd // exclusive creation, never replace a newly occupied slot
 		if hook.id != 0 {
 			if current, err := hook.currentID(); err != nil || current != hook.id {
-				return fmt.Errorf("service ingress %s changed on ifindex %d during recovery", hook.name, hook.index)
+				return fmt.Errorf("service hook %s changed on ifindex %d during recovery", hook.name, hook.index)
 			}
 			attach = netlink.FilterReplace
 		}
@@ -188,7 +191,7 @@ func CheckServiceHooks() error {
 	serviceHooks.Lock()
 	defer serviceHooks.Unlock()
 	if serviceHooks.active == nil {
-		return fmt.Errorf("service ingress is not initialized")
+		return fmt.Errorf("service hooks are not initialized")
 	}
 	return serviceHooks.active.check()
 }
@@ -198,12 +201,12 @@ func (s *serviceHookState) check() error {
 	if err != nil {
 		return err
 	}
-	if !exists || len(hooks) != len(s.ids) {
+	if !exists || len(hooks) != len(s.hooks) {
 		return fmt.Errorf("service route %s or underlay changed", s.cidr)
 	}
-	for _, hook := range hooks {
-		if hook.id == 0 || hook.id != s.ids[hook.index] {
-			return fmt.Errorf("service ingress %s missing or replaced on ifindex %d", hook.name, hook.index)
+	for i, hook := range hooks {
+		if hook.id == 0 || hook != s.hooks[i] {
+			return fmt.Errorf("service hook %s missing or replaced on ifindex %d", hook.name, hook.index)
 		}
 	}
 	return nil
@@ -211,6 +214,7 @@ func (s *serviceHookState) check() error {
 
 type serviceHook struct {
 	index   int
+	parent  uint32
 	name    string
 	program string
 	id      ebpf.ProgramID
@@ -290,18 +294,21 @@ func (s *serviceHookState) plan(lo int, addrs []netlink.Addr, routes []netlink.R
 		exists = true
 	}
 	slices.Sort(edges)
-	hooks := []serviceHook{{index: lo, name: hostHookName, program: "tc_host_ingress"}}
+	hooks := []serviceHook{{index: lo, parent: netlink.HANDLE_MIN_INGRESS, name: hostHookName, program: "tc_host_ingress"}}
 	for _, index := range slices.Compact(edges) {
 		if index <= 0 || index == lo {
 			return route, false, nil, fmt.Errorf("invalid Service underlay ifindex %d", index)
 		}
-		hooks = append(hooks, serviceHook{index: index, name: edgeHookName, program: "tc_edge_ingress"})
+		hooks = append(hooks,
+			serviceHook{index: index, parent: netlink.HANDLE_MIN_INGRESS, name: edgeHookName, program: "tc_edge_ingress"},
+			serviceHook{index: index, parent: netlink.HANDLE_MIN_EGRESS, name: masqHookName, program: "tc_edge_egress"},
+		)
 	}
 	return route, exists, hooks, nil
 }
 
 func (hook serviceHook) filter(fd int) *netlink.BpfFilter {
-	filter := newTCBpfFilter(hook.index, netlink.HANDLE_MIN_INGRESS, fd, hook.name)
+	filter := newTCBpfFilter(hook.index, hook.parent, fd, hook.name)
 	filter.Priority, filter.Handle, filter.Protocol = serviceHookPriority, serviceHookHandle, unix.ETH_P_IP
 	return filter
 }
@@ -311,9 +318,9 @@ func (hook serviceHook) currentID() (ebpf.ProgramID, error) {
 	if err != nil {
 		return 0, fmt.Errorf("lookup Service interface %d: %w", hook.index, err)
 	}
-	filters, err := netlink.FilterList(link, netlink.HANDLE_MIN_INGRESS)
+	filters, err := netlink.FilterList(link, hook.parent)
 	if err != nil {
-		return 0, fmt.Errorf("list Service ingress on %s: %w", link.Attrs().Name, err)
+		return 0, fmt.Errorf("list Service filters for %s on %s: %w", hook.name, link.Attrs().Name, err)
 	}
 	return hook.filterID(filters)
 }
@@ -327,9 +334,9 @@ func (hook serviceHook) filterID(filters []netlink.Filter) (ebpf.ProgramID, erro
 		}
 		bpf, ok := f.(*netlink.BpfFilter)
 		if !ok || attr.Handle != serviceHookHandle || attr.LinkIndex != hook.index ||
-			attr.Parent != netlink.HANDLE_MIN_INGRESS || attr.Protocol != unix.ETH_P_IP ||
+			attr.Parent != hook.parent || attr.Protocol != unix.ETH_P_IP ||
 			bpf.Name != hook.name || !bpf.DirectAction || bpf.Id <= 0 || id != 0 {
-			return 0, fmt.Errorf("foreign TC filter at priority %d on ifindex %d", serviceHookPriority, hook.index)
+			return 0, fmt.Errorf("foreign TC filter at priority %d on ifindex %d for %s", serviceHookPriority, hook.index, hook.name)
 		}
 		id = ebpf.ProgramID(bpf.Id)
 	}

@@ -27,7 +27,7 @@ func proxyGuard(t *testing.T) (*Guard, *loader.ServiceSnapshot) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = state.Close() })
-	g, err := NewBPFGuard(netip.MustParsePrefix("10.96.0.0/12"), netip.MustParseAddr("172.18.0.3"),
+	g, err := NewBPFGuard(netip.MustParsePrefix("10.96.0.0/12"), netip.MustParsePrefix("10.244.0.0/16"), netip.MustParseAddr("172.18.0.3"),
 		netip.MustParseAddr("10.244.1.1"), state)
 	if err != nil {
 		t.Fatal(err)
@@ -69,7 +69,7 @@ func TestNewBPFGuardValidatesConfiguration(t *testing.T) {
 		{g.serviceCIDR, g.nodeIP, g.serviceCIDR.Addr(), g.generations},
 		{g.serviceCIDR, g.nodeIP, g.vtep, nil},
 	} {
-		if _, err := NewBPFGuard(invalid.cidr, invalid.nodeIP, invalid.vtep, invalid.generations); err == nil {
+		if _, err := NewBPFGuard(invalid.cidr, g.clusterPodCIDR, invalid.nodeIP, invalid.vtep, invalid.generations); err == nil {
 			t.Fatalf("accepted invalid native configuration: %+v", invalid)
 		}
 	}
@@ -119,6 +119,12 @@ func TestProxyPublishesOnlyVerifiedGroups(t *testing.T) {
 		{IP: f.locals[0].IP, IfIndex: 10, Tenant: "blue", Legacy: true},
 		{IP: f.locals[1].IP, IfIndex: 11, Tenant: "red", Legacy: true},
 		{IP: f.locals[2].IP, IfIndex: 12, Legacy: true},
+	}
+	for i := range wantSources {
+		wantSources[i].Generation = uint32(affinityID(string(f.locals[i].UID)))
+	}
+	if current.PodCIDR != g.clusterPodCIDR {
+		t.Fatalf("masquerade Pod CIDR %s, expected %s", current.PodCIDR, g.clusterPodCIDR)
 	}
 	wantVIPs := []loader.ServiceVIP{
 		{IP: netip.MustParseAddr(f.api.Spec.ClusterIP)}, {IP: netip.MustParseAddr(f.dns.Spec.ClusterIP)},

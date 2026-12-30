@@ -15,8 +15,9 @@ struct svc_tuple {
 enum svc_row {
     SVC_PREFIX = 4, SVC_LOCAL, SVC_SOURCE, SVC_VIP, SVC_LEGACY, SVC_API,
     SVC_NODE, SVC_NODEPORT, SVC_HOST, SVC_EDGE, SVC_SLOT = 14, SVC_GRANT = 17,
+    SVC_POD_PREFIX = 20,
 };
-enum svc_path { POD, HOST, EDGE };
+enum svc_path { POD, HOST, EDGE, MASQ };
 enum svc_outcome {
     ALLOW_REQUEST, DENY_TENANT, DENY_UNKNOWN, DENY_UNGRANTED, DENY_LEASE,
     DENY_BACKEND, DENY_REPLY, DENY_INTERFACE, DENY_STATE, DENY_EGRESS,
@@ -112,6 +113,20 @@ static __always_inline int svc_member(void *rows, const struct svc_tuple *p, __u
            svc_row(rows, SVC_SOURCE, p->src, 0, index, 0, 0);
 }
 
+// Apply the same outbound exceptions at the source veth, on the uplink,
+// and to translated replies. The caller verifies the source binding.
+static __always_inline int svc_egress_allowed(void *rows, const struct svc_tuple *p,
+                                               __u32 index, int valid)
+{
+    if (p->proto == IPPROTO_TCP && svc_row(rows, SVC_NODE, p->dst, 0, 0, 0, 0) &&
+        (!valid || svc_row(rows, SVC_NODEPORT, 0, 0, 0, p->dport, 0)))
+        return 0;
+    if (svc_row(rows, SVC_LEGACY, p->src, 0, index, 0, 0))
+        return 1;
+    return valid && p->proto == IPPROTO_TCP &&
+           svc_row(rows, SVC_API, p->src, p->dst, index, p->dport, 0);
+}
+
 static __always_inline int svc_deny_vip(void *rows, const struct svc_tuple *p, __u32 index)
 {
     const struct service_selector *vip = svc_row(rows, SVC_VIP, p->dst, 0, 0, 0, 0);
@@ -140,6 +155,10 @@ static __always_inline const struct service_selector *svc_grant(void *rows, cons
 // response. Host-originated replies to a local Pod also reach veth egress.
 enum svc_hook { FROM_POD, FROM_TUNNEL, FROM_EDGE, FROM_HOST, TO_POD };
 
+#ifdef MISOKUBE_MASQUERADE
+#include "service_masq.h"
+#endif
+
 static __always_inline int svc_reply(struct __sk_buff *skb, void *rows, const struct svc_tuple *pkt,
                                       __u32 hook, __be32 node)
 {
@@ -157,6 +176,13 @@ static __always_inline int svc_reply(struct __sk_buff *skb, void *rows, const st
     if (!flow || !svc_same(&flow->wire, &wire) || svc_expired(flow) || !svc_live())
         return svc_count(DENY_REPLY);
     __u32 path = flow->path;
+    if (path == MASQ) {
+#ifdef MISOKUBE_MASQUERADE
+        if (hook == FROM_EDGE)
+            return masq_reply(skb, rows, pkt, &req, flow);
+#endif
+        return svc_count(DENY_REPLY);
+    }
     const struct service_selector *grant = svc_grant(rows, &req, &wire, path);
     if (!grant || grant->group != flow->generation)
         return svc_count(DENY_REPLY);
@@ -282,10 +308,11 @@ __noinline int svc_open(struct svc_tuple *p, struct svc_flow *next,
         return -1;
     if (next->path == HOST)
         return svc_claim(p, next, pending, 0);
-    __be32 ip = next->path == POD ? p->src : next->wire.dst;
+    int pod_source = next->path == POD || next->path == MASQ;
+    __be32 ip = pod_source ? p->src : next->wire.dst;
     const struct veth_tenant *owner = bpf_map_lookup_elem(&tc_podIDs, &ip);
     if (!owner || !owner->tenant[0] ||
-        (next->path == POD && owner->veth_ifindex != next->client_if))
+        (pod_source && owner->veth_ifindex != next->client_if))
         return -1;
     struct svc_charge charge = {.original = *p, .active = 1};
     __builtin_memcpy(charge.tenant.name, owner->tenant, sizeof(charge.tenant.name));
@@ -334,8 +361,55 @@ static __always_inline int svc_current(void *rows, const struct svc_tuple *p,
     const struct svc_tuple *owner = bpf_map_lookup_elem(&tc_svc_rev, &rev);
     if (!owner || !svc_same(owner, p))
         return 0;
+#ifdef MISOKUBE_MASQUERADE
+    if (path == MASQ)
+        return masq_current(rows, p, flow);
+#endif
     const struct service_selector *grant = svc_grant(rows, p, &flow->wire, path);
     return grant && grant->group == flow->generation;
+}
+
+// Services and outbound masquerading share the tuple lock, replay
+// protection, tenant budget and port allocator.
+static __always_inline struct svc_flow *svc_bind(void *rows, struct svc_tuple *p,
+        struct svc_flow *next, struct svc_tcp tcp)
+{
+    struct svc_flow *flow;
+    __u32 path = next->path, index = next->client_if;
+    if (p->proto == IPPROTO_TCP)
+        next->state = SVC_SYN;
+    __u32 *lock = svc_try_lock(p);
+    if (!lock) {
+        svc_event(STATE_BUSY);
+        return NULL;
+    }
+    // Recheck after serialization. A racing SYN retransmission or UDP
+    // datagram can already have installed a usable mapping.
+    flow = bpf_map_lookup_elem(&tc_svc_fwd, p);
+    if (!svc_current(rows, p, flow, path, index, tcp)) {
+        int replacing = flow != 0;
+        struct svc_reservation pending = {.isn = tcp.seq, .ack = tcp.seq + 1};
+        if (flow && (flow->state & SVC_SYN)) {
+            struct svc_tuple rev = svc_reverse(&flow->wire);
+            const struct svc_reservation *r = bpf_map_lookup_elem(&tc_svc_ports, &rev);
+            if (r && !svc_expired(flow)) {
+                // A replay of the preceding SYN cannot replace its successor.
+                if (r->has_prior && r->prior_isn == tcp.seq && r->isn != tcp.seq) {
+                    svc_unlock(lock);
+                    return NULL;
+                }
+                pending.prior_isn = r->isn;
+                pending.has_prior = 1;
+            }
+        }
+        if (!svc_open(p, next, &pending))
+            svc_event(replacing ? REPLACED_FLOW : NEW_FLOW);
+    }
+    svc_unlock(lock);
+    flow = bpf_map_lookup_elem(&tc_svc_fwd, p);
+    if (!flow || !svc_current(rows, p, flow, path, index, tcp))
+        return NULL;
+    return flow;
 }
 
 static __always_inline int svc_request(struct __sk_buff *skb, void *rows, struct svc_tuple *p,
@@ -388,38 +462,8 @@ static __always_inline int svc_request(struct __sk_buff *skb, void *rows, struct
         if (backend ? backend->veth_ifindex != grant->count : grant->count != 0)
             return svc_count(DENY_INTERFACE);
         next.generation = grant->group;
-        if (p->proto == IPPROTO_TCP)
-            next.state = SVC_SYN;
-        __u32 *lock = svc_try_lock(p);
-        if (!lock) {
-            svc_event(STATE_BUSY);
-            return svc_count(DENY_STATE);
-        }
-        // Recheck after serialization. A racing SYN retransmission or UDP
-        // datagram can already have installed a usable mapping.
-        flow = bpf_map_lookup_elem(&tc_svc_fwd, p);
-        if (!svc_current(rows, p, flow, path, index, tcp)) {
-            int replacing = flow != 0;
-            struct svc_reservation pending = {.isn = tcp.seq, .ack = tcp.seq + 1};
-            if (flow && (flow->state & SVC_SYN)) {
-                struct svc_tuple rev = svc_reverse(&flow->wire);
-                const struct svc_reservation *r = bpf_map_lookup_elem(&tc_svc_ports, &rev);
-                if (r && !svc_expired(flow)) {
-                    // A replay of the preceding SYN cannot replace its successor.
-                    if (r->has_prior && r->prior_isn == tcp.seq && r->isn != tcp.seq) {
-                        svc_unlock(lock);
-                        return svc_count(DENY_STATE);
-                    }
-                    pending.prior_isn = r->isn;
-                    pending.has_prior = 1;
-                }
-            }
-            if (!svc_open(p, &next, &pending))
-                svc_event(replacing ? REPLACED_FLOW : NEW_FLOW);
-        }
-        svc_unlock(lock);
-        flow = bpf_map_lookup_elem(&tc_svc_fwd, p);
-        if (!flow || !svc_current(rows, p, flow, path, index, tcp))
+        flow = svc_bind(rows, p, &next, tcp);
+        if (!flow)
             return svc_count(DENY_STATE);
     }
     struct svc_tuple wire = flow->wire;

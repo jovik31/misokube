@@ -1,5 +1,6 @@
 #include "common.h"
 #define MISOKUBE_POD_SELECTOR
+#define MISOKUBE_MASQUERADE
 #include "service_selector.h"
 
 struct {
@@ -21,6 +22,70 @@ SEC("tc/ingress")
 int tc_edge_ingress(struct __sk_buff *skb)
 {
     return svc_ingress(skb, FROM_EDGE);
+}
+
+// Linux has already selected an uplink and applied forwarding policy and
+// TTL handling. Only traffic from an authorized local Pod is eligible.
+SEC("tc/egress")
+int tc_edge_egress(struct __sk_buff *skb)
+{
+    void *data = (void *)(long)skb->data;
+    void *end = (void *)(long)skb->data_end;
+    const struct ethhdr *eth = data;
+    struct iphdr *ip = data + sizeof(*eth);
+    if ((void *)(ip + 1) > end || eth->h_proto != bpf_htons(ETH_P_IP))
+        return TC_ACT_OK;
+    struct svc_tuple p = {.src=ip->saddr, .dst=ip->daddr, .proto=ip->protocol};
+    void *rows = active_service_selectors();
+    const struct service_selector *cidr = rows ? svc_row(rows, SVC_POD_PREFIX, 0, 0, 0, 0, 0) : NULL;
+    if (!cidr)
+        return bpf_map_lookup_elem(&tc_podIDs, &p.src) ? TC_ACT_SHOT : TC_ACT_OK;
+    if (!cidr->count || (p.src & cidr->count) != cidr->group ||
+        (p.dst & cidr->count) == cidr->group)
+        return TC_ACT_OK;
+    const struct service_selector *local = svc_row(rows, SVC_LOCAL, 0, 0, 0, 0, 0);
+    if (!local || !svc_live())
+        return svc_count(DENY_LEASE);
+    if (p.src == local->count)
+        return TC_ACT_OK; // Node-owned VXLAN address.
+    __u32 index = skb->ingress_ifindex;
+    const struct veth_tenant *client = bpf_map_lookup_elem(&tc_podIDs, &p.src);
+    if (!index || !client || client->veth_ifindex != index)
+        return svc_count(DENY_INTERFACE);
+    if (ip->version != 4 || ip->ihl < 5)
+        return svc_count(DENY_PACKET);
+    if (p.proto == IPPROTO_ICMP) {
+        if (!masq_echo(skb, ip, end, &p, 0))
+            return svc_count(DENY_PACKET);
+    } else {
+        if (parse_l4(end, ip, &p.sport, &p.dport) || !p.sport || !p.dport ||
+            !valid_service_packet(skb, ip, end))
+            return svc_count(DENY_PACKET);
+        // Replies to a direct, inbound request retain the Pod's address.
+        const struct svc_return *ret = bpf_map_lookup_elem(&tc_svc_return, &p);
+        if (ret && ret->ifindex == index && ret->expires > bpf_ktime_get_boot_ns())
+            return TC_ACT_OK;
+    }
+    const struct service_selector *source = masq_grant(rows, &p, index);
+    if (!source)
+        return svc_count(DENY_EGRESS);
+    struct svc_tcp tcp = svc_tcp_header(skb);
+    struct svc_flow *flow = bpf_map_lookup_elem(&tc_svc_fwd, &p);
+    if (!svc_current(rows, &p, flow, MASQ, index, tcp)) {
+        if (p.proto == IPPROTO_TCP && !svc_initial_syn(tcp))
+            return svc_count(DENY_STATE);
+        struct svc_flow next = {
+            .wire = {.src=local->group, .dst=p.dst, .dport=p.dport, .proto=p.proto},
+            .seen=bpf_ktime_get_boot_ns(), .path=MASQ, .client_if=index, .generation=source->count,
+        };
+        flow = svc_bind(rows, &p, &next, tcp);
+        if (!flow)
+            return svc_count(DENY_STATE);
+    }
+    struct svc_tuple wire = flow->wire;
+    if (svc_touch(flow, tcp, 0) || masq_rewrite(skb, &p, &wire, 0))
+        return svc_count(DENY_PACKET);
+    return TC_ACT_OK;
 }
 
 // Invoked only by the agent, never attached to a link. The map walk and

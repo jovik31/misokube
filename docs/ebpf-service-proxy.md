@@ -5,9 +5,8 @@ On a fresh Linux amd64 IPv4 cluster, set `network.kubeProxyMode` to
 installs traffic control (TC) eBPF programs on every node, including
 the control plane. They authorize traffic, choose backends, translate
 requests and reverse the translation on replies. Pinned BPF maps hold
-the flow state. This mode installs no netfilter Service NAT rules or
-`ip misokube_service` nftables table. Ordinary outbound Pod traffic
-still uses the separate iptables masquerade rule.
+the flow state. TC also masquerades eligible outbound Pod traffic. This mode
+installs no iptables or nftables rules.
 
 Use a disposable cluster without another Service proxy or stale proxy
 rules. Preflight rejects the standard kube-proxy DaemonSet and Pods
@@ -31,6 +30,7 @@ export KUBECONFIG="$(mktemp -d)/kubeconfig"
 export MISOKUBE_KUBE_PROXY_MODE=none
 make kind-e2e
 make kind-e2e-fixtures
+make kind-ebpf-egress-test
 make kind-ebpf-service-test
 make kind-service-revocation-test
 make kind-service-vip-reuse-test
@@ -89,7 +89,45 @@ replies return through loopback so reverse-path filtering can stay on.
 Ingress on the node IP and default-route interfaces handles registered
 NodePorts and replies from the underlay.
 
-### Flow lifetime
+## Outbound Pod masquerading
+
+Set `network.clusterPodCIDR` to the entire cluster Pod range. The daemon
+reads it from `CLUSTER_POD_CIDR` or `--cluster-pod-cidr`. Omitting the
+optional daemon setting leaves Pod addresses unchanged for routed networks.
+
+1. The Pod veth checks the current source identity and egress permission.
+   Enrolled native Pods and infrastructure keep their ordinary egress
+   access. A registered vCluster syncer has only its verified direct TCP
+   API exception. Masquerading grants no additional access.
+2. Linux selects the outgoing interface and applies forwarding policy.
+   The `misokube_svc_masq` TC egress hook on the uplink rechecks the
+   source and translates eligible Pod traffic leaving the cluster Pod
+   range to the node's primary IPv4 InternalIP. TCP and UDP get a distinct
+   source port. ICMP echo gets a translated identifier. Host traffic,
+   Pod-to-Pod traffic and node-local delivery retain their existing paths.
+3. TC ingress on the uplink checks the reverse mapping, current policy,
+   Pod attachment, generation and tenant before restoring the original
+   destination and delivering the reply to the Pod. Service and outbound
+   translations share the port allocator, tenant budgets and expiration
+   rules. ICMP echo uses the UDP idle timeout.
+
+Use unfragmented IPv4 TCP, UDP or ICMP echo. Unsupported outbound
+protocols and fragments are dropped on the managed uplinks. ICMP errors
+including path MTU feedback are not translated. Verify MTUs and return
+routes before deployment. The agent attaches to the primary node IPv4
+interface and main-table default-route interfaces. Use networks where
+outbound and return traffic traverse these links and the primary IPv4
+address is routable. Additional policy-routed uplinks are outside this
+configuration. Avoid other Pod SNAT rules that run before TC egress.
+
+Fresh native installs and normal restarts need no iptables invocation.
+When upgrading an older native installation, the daemon fences the old
+policy and removes only its tagged `misokube-pod-egress` rule for the
+configured Pod CIDR. Keep the CIDR unchanged during this upgrade. Existing
+connections translated by netfilter have no eBPF mapping and may need to
+reconnect. Deployments with kube-proxy keep the original iptables rule.
+
+## Flow lifetime
 
 Only an initial TCP SYN or a UDP datagram can create a mapping. A SYN
 retransmission keeps its translation while the backend and grant remain
@@ -157,7 +195,7 @@ map's nominal capacity for forward flows and reservations.
 
 | Resource | Default | Helm value | Installer and kind environment variable |
 | --- | ---: | --- | --- |
-| Active TCP and UDP flows | 8,192 | `network.serviceTenantFlowLimit` | `MISOKUBE_SERVICE_TENANT_FLOW_LIMIT` |
+| Active Service and masqueraded flows | 8,192 | `network.serviceTenantFlowLimit` | `MISOKUBE_SERVICE_TENANT_FLOW_LIMIT` |
 | Active and retiring port reservations | 16,384 | `network.serviceTenantReservationLimit` | `MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT` |
 
 Use 1–65,535 flows and at least as many reservations, up to 131,071.
@@ -197,6 +235,7 @@ kubectl -n "$platform" exec "$agent" -c daemon -- /daemon --service-status
 docker exec "$node" ip -4 route show table main proto 197
 docker exec "$node" tc filter show dev lo ingress
 docker exec "$node" tc filter show dev eth0 ingress
+docker exec "$node" tc filter show dev eth0 egress
 ```
 
 The read-only JSON reports the `tc_svc_stats` map ID, lease activity and
@@ -215,6 +254,10 @@ insertion error, including a full table. `flow_update_busy` counts
 requests dropped during concurrent changes. Check NodeAgent logs for
 `Service flow collection failed` if capacity does not recover.
 
+`masqueradeFlows` lists each translated Pod client, external destination,
+protocol and translated source. For ICMP echo the port field represents
+the identifier, with zero for the external destination.
+
 `tenantLimits` reports the node settings. Under `tenantQuotas`, look up
 the tenant name to see `flows`, `reservations`, `flowDrops` and
 `reservationDrops`. Drops count rejected packets, including retries.
@@ -228,7 +271,8 @@ mapping, it retires the mapping and the client must reconnect. Older
 holds without an identifiable owner drain normally.
 
 Look for `misokube_svc_host` on `lo` and `misokube_svc_edge` on each
-underlay interface at TC ingress priority 19787, handle `0x4d4b`. A
+underlay interface at TC ingress. Check `misokube_svc_masq` on those
+underlays at TC egress. All use priority 19787 and handle `0x4d4b`. A
 conflicting filter or a route for the same Service CIDR or a more
 specific prefix can prevent startup. Check direct API reachability and resolve ownership
 conflicts before restarting the affected agent to restore its hooks.
@@ -257,7 +301,12 @@ TC programs and pinned maps. It checks TCP and UDP, hairpin routing,
 tenant denial, protocol withdrawal, delayed replies, VIP reuse, ClientIP
 affinity, local-only routing, the host API and HTTPS NodePort reuse.
 It keeps a UDP socket open across endpoint and allocation changes.
-It also checks that the test namespace has no nftables tables.
+It also checks TCP, UDP and ICMP echo against an external peer, including
+permission withdrawal and Pod identity reuse, with empty netfilter rules.
+
+`make kind-ebpf-egress-test` sends TCP and UDP from two Pods on one
+worker using the same source port to a disposable Docker peer outside
+the cluster. The receiver's observations must match the pinned translations.
 
 `make kind-ebpf-service-test` checks each node for absent kube-proxy
 workloads and netfilter Service rules, active maps, TC hooks, a live

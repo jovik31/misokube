@@ -167,9 +167,9 @@ hostctl get crd tenants.misokube.com --ignore-not-found
 
 - Confirm a labeled control plane and at least two Linux amd64 workers. Nodes may show `NotReady` while waiting for the first CNI. Investigate other causes first. Stop if MisoKube resources already exist.
 - Each node needs one distinct IPv4 Pod range within the cluster Pod CIDR. Keep the IPv4 Service CIDR separate. Confirm the selected proxy mode, ServiceCIDR and ValidatingAdmissionPolicy support.
-- On each node check `x86_64`, readable `/sys/kernel/btf/vmlinux`, eBPF and TC support, VXLAN, nftables, IP forwarding and `/opt/cni/bin`. Check `/etc/cni/net.d` for a competing network. Preserve existing configuration.
+- On each node check `x86_64`, readable `/sys/kernel/btf/vmlinux`, eBPF and TC support, VXLAN, IP forwarding and `/opt/cni/bin`. With kube-proxy, also check nftables and iptables. Check `/etc/cni/net.d` for a competing network. Preserve existing configuration.
 - Allow UDP 4789 only between trusted nodes. Check tunnel MTU, API access on TCP 6443, host ports 8443 for the webhook and 8080 for the Tenant API. Restrict virtual API NodePorts to authorized clients.
-- Reserve packet mark bits 28 and 29 and conntrack mark bits 16–30. Verify registry reachability and synchronized clocks. Confirm effective Baseline or Restricted Pod Security for tenant workloads.
+- Reserve packet mark bit 29 for direct Pod forwarding. With kube-proxy, also reserve packet mark bit 28 and conntrack mark bits 16–30. Verify registry reachability and synchronized clocks. Confirm effective Baseline or Restricted Pod Security for tenant workloads.
 
 **Proxy mode.** Prefer native nftables for new Kubernetes 1.36.4 hosts.
 Check the chosen package with `helm show values`. When it lists
@@ -182,9 +182,10 @@ NodePort. Verify routing and firewall access from the tenant network.
 
 **Experimental source builds** can set `network.kubeProxyMode: "none"`
 on a fresh host created without kube-proxy. Use matching daemon and
-orchestrator images. MisoKube selects Pod Service backends in eBPF and
-requires nftables and conntrack. Reserve packet mark bits 16–29 and
-conntrack mark bits 15–31. Supply a directly reachable Kubernetes API
+orchestrator images. MisoKube uses TC eBPF for Service routing and
+IPv4 Pod masquerading. Set `network.clusterPodCIDR` to the entire cluster
+Pod range.
+Supply a directly reachable Kubernetes API
 IPv4 address on TCP 6443. The bootstrap check rejects a kube-proxy
 DaemonSet or labeled Pods. This mode has limited Service coverage and
 has not been qualified for production.

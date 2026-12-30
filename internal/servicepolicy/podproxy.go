@@ -19,7 +19,7 @@ type selectorPublisher func(loader.ServiceSnapshot) error
 
 // NewBPFGuard configures native Service publication without opening nftables
 // or modifying any maps or links. The caller installs the TC hooks separately.
-func NewBPFGuard(cidr netip.Prefix, nodeIP, vtep netip.Addr, generations generationStorage) (*Guard, error) {
+func NewBPFGuard(cidr, podCIDR netip.Prefix, nodeIP, vtep netip.Addr, generations generationStorage) (*Guard, error) {
 	if !cidr.IsValid() || !cidr.Addr().Is4() || cidr.Bits() == 0 {
 		return nil, fmt.Errorf("service guard: invalid IPv4 Service CIDR")
 	}
@@ -30,8 +30,12 @@ func NewBPFGuard(cidr netip.Prefix, nodeIP, vtep netip.Addr, generations generat
 	if generations == nil {
 		return nil, fmt.Errorf("service guard: generation storage is required")
 	}
+	if podCIDR.IsValid() && (!podCIDR.Contains(vtep) || podCIDR.Contains(nodeIP) ||
+		podCIDR.Overlaps(cidr) || podCIDR != podCIDR.Masked()) {
+		return nil, fmt.Errorf("service guard: invalid cluster Pod CIDR %s", podCIDR)
+	}
 	return &Guard{
-		serviceCIDR: cidr.Masked(), nodeIP: nodeIP, vtep: vtep, generations: generations,
+		serviceCIDR: cidr.Masked(), clusterPodCIDR: podCIDR, nodeIP: nodeIP, vtep: vtep, generations: generations,
 		selectBackends: loader.ReplaceNativeServices, checkSelectors: loader.RenewNativeServices,
 	}, nil
 }
@@ -40,7 +44,7 @@ func NewBPFGuard(cidr netip.Prefix, nodeIP, vtep netip.Addr, generations generat
 // is fenced. A source may belong to several independent grants.
 func (g *Guard) replaceNative(ctx context.Context, policy Policy, generations map[netip.Addr]uint16) error {
 	snapshot := loader.ServiceSnapshot{
-		CIDR: g.serviceCIDR, NodeIP: g.nodeIP, VTEP: g.vtep, Nodes: policy.nodeIPs,
+		CIDR: g.serviceCIDR, PodCIDR: g.clusterPodCIDR, NodeIP: g.nodeIP, VTEP: g.vtep, Nodes: policy.nodeIPs,
 		Frontends: []loader.ServiceFrontend{},
 	}
 	addNativeSources(&snapshot, policy)
@@ -66,6 +70,11 @@ func addNativeSources(snapshot *loader.ServiceSnapshot, policy Policy) {
 	sources := make(map[Source]*loader.ServiceSource, len(policy.Sources))
 	for i, source := range policy.Sources {
 		snapshot.Sources[i] = loader.ServiceSource{IP: source.IP, IfIndex: uint32(source.IfIndex)}
+		// Invalidate old translations even if both IP and ifindex are
+		// recycled. The full tenant name is checked separately by TC.
+		if uid := policy.sourceUIDs[source]; uid != "" {
+			snapshot.Sources[i].Generation = uint32(affinityID(string(uid)))
+		}
 		sources[source] = &snapshot.Sources[i]
 	}
 	for _, source := range policy.LegacyEgress {

@@ -39,6 +39,7 @@ func TestIntegrationNativePrograms(t *testing.T) {
 			if name == "host" {
 				t.Run("flow-lifetime", func(t *testing.T) { checkNativeFlowLifetime(t, coll) })
 				t.Run("tenant-quota", func(t *testing.T) { checkServiceQuota(t, coll) })
+				t.Run("masquerade", func(t *testing.T) { checkNativeMasquerade(t, coll) })
 			}
 		})
 	}

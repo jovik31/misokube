@@ -87,8 +87,8 @@ This checkout includes an **experimental kube-proxy-free mode**. On a
 fresh IPv4 kind cluster, set `MISOKUBE_KUBE_PROXY_MODE=none` for creation
 and deployment. TC eBPF checks tenant access, selects eligible backends
 and translates requests and replies using pinned flow maps. This mode
-installs no netfilter Service NAT rules. Ordinary outbound Pod traffic
-still uses a separate iptables masquerade rule.
+also [masquerades outbound Pod traffic](docs/ebpf-service-proxy.md#outbound-pod-masquerading)
+in eBPF. Fresh native installations create no iptables or nftables rules.
 See [setup, supported Services and kernel tests](docs/ebpf-service-proxy.md).
 The published builds below predate this mode.
 
