@@ -29,6 +29,8 @@ jobs:
     uses: ./.github/workflows/publish.yml
     with:
       chart_version: ${{ inputs.chart_version }}
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   verify:
     needs: promote

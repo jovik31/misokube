@@ -6,6 +6,9 @@ on:
       chart_version:
         type: string
         required: true
+    secrets:
+      DOCKERHUB_TOKEN:
+        required: true
     outputs:
       digest:
         description: Published OCI chart digest, empty for an image-only release
