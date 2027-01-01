@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"time"
 
 	"github/misokube/internal/ebpfmanager"
 	"github/misokube/pkg/tenantmeta"
@@ -20,6 +21,9 @@ import (
 func (w *Watcher) Epoch() uint64 { return w.epoch.Load() }
 
 func (w *Watcher) reconcileAll(ctx context.Context) error {
+	started := time.Now()
+	w.localWork.Store(&started)
+	defer w.localWork.Store(nil)
 	localNode, err := w.nodeLister.Get(w.localNodeName)
 	if err != nil {
 		return fmt.Errorf(
@@ -108,6 +112,9 @@ func (w *Watcher) reconcileKey(
 	ctx context.Context,
 	key string,
 ) error {
+	started := time.Now()
+	w.localWork.Store(&started)
+	defer w.localWork.Store(nil)
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
 		return fmt.Errorf("split Pod key %q: %w", key, err)

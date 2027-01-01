@@ -220,6 +220,29 @@ func TestFenceDuringAttachment(t *testing.T) {
 	}
 }
 
+func TestLiveProbeChecksOnlyLocalProgress(t *testing.T) {
+	server := &Server{}
+	check := func(want bool) {
+		t.Helper()
+		if got := server.handleRequest(t.Context(), &wire.Request{Cmd: wire.CmdLIVE}); got.OK != want {
+			t.Fatalf("LIVE returned %+v, want OK=%v", got, want)
+		}
+	}
+	check(false) // No native policy loop registered.
+	progress := true
+	server.authority.Live = func() bool { return progress }
+	check(true) // No API clients or attachment authority needed.
+	server.authority.AttachmentEpoch = func() uint64 { return 0 }
+	if server.handleRequest(t.Context(), &wire.Request{Cmd: wire.CmdSTATUS}).OK {
+		t.Fatal("live but fenced worker reported ready")
+	}
+	check(true)
+	progress = false
+	check(false)
+	progress = true
+	check(true)
+}
+
 func TestDeleteDoesNotRequirePolicyOrAPI(t *testing.T) {
 	network := &fakePodNetwork{}
 	server := newTestServer(t, nil, network)

@@ -66,6 +66,7 @@ type Watcher struct {
 
 	ready     chan struct{}
 	readyOnce sync.Once
+	localWork atomic.Pointer[time.Time]
 	epoch     atomic.Uint64
 	lastEpoch uint64 // owned by the single reconciliation worker
 }
@@ -132,6 +133,13 @@ func New(
 // remote-Pod reconciliation both succeed.
 func (w *Watcher) Ready() <-chan struct{} {
 	return w.ready
+}
+
+// LocalWorkLive bounds a single local attempt. Informer sync and waits for
+// endpoint capacity leave the worker live.
+func (w *Watcher) LocalWorkLive(limit time.Duration) bool {
+	started := w.localWork.Load()
+	return started == nil || time.Since(*started) < limit
 }
 
 // Run waits for both informer caches, performs an authoritative startup

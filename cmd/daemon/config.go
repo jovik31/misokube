@@ -20,6 +20,7 @@ const (
 
 type config struct {
 	checkReady bool
+	checkLive  bool
 	kubeconfig string
 	nodeName   string
 	namespace  string
@@ -103,6 +104,7 @@ func parseConfig() config {
 	flag.StringVar(&cfg.serviceTenantReservationLimit, "service-tenant-reservation-limit", os.Getenv("MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT"),
 		"ordinary eBPF reservation limit per tenant on this node (flow limit to 131071, default 16384, plus 512 for verified DNS/API)")
 	flag.BoolVar(&cfg.checkReady, "check-ready", false, "check local CNI admission readiness and exit")
+	flag.BoolVar(&cfg.checkLive, "check-live", false, "check local native policy loop progress and exit")
 	flag.Parse()
 	return cfg
 }

@@ -32,17 +32,25 @@ func main() {
 		return
 	}
 	cfg := parseConfig()
-	if cfg.checkReady {
-		// Query the running agent so the probe observes the same local
-		// deadline and pinned direct policy as ADD, even with a live socket.
-		req := wire.Request{Cmd: wire.CmdSTATUS, TimeoutSeconds: 1}
+	if cfg.checkReady || cfg.checkLive {
+		if cfg.checkReady && cfg.checkLive {
+			klog.Error("choose only one of --check-ready and --check-live")
+			os.Exit(1)
+		}
+		// Both probes query the running agent. Only STATUS requires the
+		// policy deadline and pinned direct policy used for CNI admission.
+		cmd := wire.CmdSTATUS
+		if cfg.checkLive {
+			cmd = wire.CmdLIVE
+		}
+		req := wire.Request{Cmd: cmd, TimeoutSeconds: 1}
 		var response wire.Response
 		if err := uds.NewClientJSON().Call(cfg.socketPath, time.Second, &req, &response); err != nil {
-			klog.ErrorS(err, "CNI status request failed")
+			klog.ErrorS(err, "local NodeAgent probe failed", "command", cmd)
 			os.Exit(1)
 		}
 		if !response.OK {
-			klog.ErrorS(nil, "node policy readiness check failed", "reason", response.Message)
+			klog.ErrorS(nil, "local NodeAgent probe failed", "command", cmd, "reason", response.Message)
 			os.Exit(1)
 		}
 		return

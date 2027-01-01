@@ -39,7 +39,7 @@ func TestDirectAuthorizationIndependentOfServiceGrants(t *testing.T) {
 	for _, n := range []int{0, 1, 128, 0} {
 		snapshot := policy
 		snapshot.Services = policy.Services[:n]
-		if _, err := g.Replace(t.Context(), snapshot); err != nil {
+		if _, err := g.Replace(t.Context(), snapshot, 0); err != nil {
 			t.Fatal(err)
 		}
 		var rules []string
@@ -144,7 +144,7 @@ func TestGuardWithholdsOnlyTheExhaustedVIP(t *testing.T) {
 		Sources:  []Source{source},
 		Services: []TenantPolicy{{Sources: []Source{source}, Backends: []Backend{backend, other}}},
 	}
-	withheld, err := guard.Replace(ctx, policy)
+	withheld, err := guard.Replace(ctx, policy, 0)
 	if err != nil || !reflect.DeepEqual(withheld, map[string]struct{}{retired.String(): {}}) {
 		t.Fatalf("withheld VIPs = %v, error = %v", withheld, err)
 	}
@@ -197,7 +197,7 @@ func TestGuardInstallsTenantServicePolicy(t *testing.T) {
 		owned:   map[string][]netip.Addr{"blue": {blueVIP}, "red": {redVIP}},
 		sources: map[string][]Source{"blue": policy.Sources},
 	}}
-	if _, err := guard.Replace(ctx, snapshot); err != nil {
+	if _, err := guard.Replace(ctx, snapshot, 0); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := nft.ListElements(ctx, "set", "sources_by_vip"); err != nil || len(got) != 1 || !reflect.DeepEqual(got[0].Key, []string{"12", "10.244.0.5", blueVIP.String()}) {
@@ -277,7 +277,7 @@ func TestGuardInstallsTenantServicePolicy(t *testing.T) {
 			t.Errorf("missing %q in nftables policy:\n%s", want, dump)
 		}
 	}
-	if _, err := guard.Replace(ctx, Policy{}); err != nil {
+	if _, err := guard.Replace(ctx, Policy{}, 0); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"sources_by_vip", "reply_sources_by_vip", "backends_by_vip"} {
@@ -298,7 +298,7 @@ func TestGuardInstallsTenantServicePolicy(t *testing.T) {
 	for i := range policy.Backends {
 		policy.Backends[i].allocation.AddressUID = "reused-address"
 	}
-	if _, err := guard.Replace(ctx, snapshot); err != nil {
+	if _, err := guard.Replace(ctx, snapshot, 0); err != nil {
 		t.Fatal(err)
 	}
 	if dump := nft.Dump(); strings.Contains(dump, "0x40010000") || !strings.Contains(dump, "0x40020000") {
@@ -335,7 +335,7 @@ func TestGrantDispatchPreservesScopedPairs(t *testing.T) {
 	exclusive := Policy{Sources: snapshot.Sources, Services: snapshot.Services[1:]}
 	checkExclusive := func() {
 		t.Helper()
-		if _, err := g.Replace(t.Context(), exclusive); err != nil {
+		if _, err := g.Replace(t.Context(), exclusive, 0); err != nil {
 			t.Fatal(err)
 		}
 		if nft.Table.Sets["sources_by_vip"].FindElement("3", b.IP.String(), shared.VIP.String()) == nil ||
@@ -351,7 +351,7 @@ func TestGrantDispatchPreservesScopedPairs(t *testing.T) {
 		}
 	}
 	checkExclusive()
-	if _, err := g.Replace(t.Context(), snapshot); err != nil {
+	if _, err := g.Replace(t.Context(), snapshot, 0); err != nil {
 		t.Fatal(err)
 	}
 	if nft.Table.Sets["sources_by_vip"] != nil || nft.Table.Sets["reply_sources_by_vip"] != nil {

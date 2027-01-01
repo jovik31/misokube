@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github/misokube/internal/ebpfmanager"
@@ -14,16 +15,52 @@ import (
 type boundedRemote struct {
 	fakeRemoteDatapath
 	failure error
+	onSync  func()
 }
 
 func (d *boundedRemote) UpsertRemotePod(context.Context, ebpfmanager.RemotePod) error {
 	return ebpfmanager.ErrEndpointCapacity
 }
 func (d *boundedRemote) ReconcileRemotePods(ctx context.Context, pods []ebpfmanager.RemotePod) error {
+	if d.onSync != nil {
+		d.onSync()
+	}
 	if d.failure != nil {
 		return d.failure
 	}
 	return d.fakeRemoteDatapath.ReconcileRemotePods(ctx, pods)
+}
+
+func TestLocalWorkLiveTimesOnlyLocalEndpointAttempts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const limit = 15 * time.Second
+		w, _ := testWatcher(t, testNode(t, "local"), nil, nil)
+		d := &boundedRemote{failure: ebpfmanager.ErrEndpointCapacity}
+		w.datapath = d
+		d.onSync = func() {
+			if !w.LocalWorkLive(limit) {
+				t.Fatal("fresh local attempt inherited a stale timer")
+			}
+			time.Sleep(limit)
+			if w.LocalWorkLive(limit) {
+				t.Fatal("stalled endpoint sync should fail liveness")
+			}
+		}
+		time.Sleep(time.Minute)
+		if !w.LocalWorkLive(limit) || !errors.Is(w.reconcileAll(t.Context()), d.failure) {
+			t.Fatal("informer wait or initial capacity failure")
+		}
+		time.Sleep(time.Minute)
+		if !w.LocalWorkLive(limit) {
+			t.Fatal("waiting for capacity counted as a stalled local operation")
+		}
+		d.failure = nil
+		for range 2 {
+			if err := w.reconcileAll(t.Context()); err != nil || !w.LocalWorkLive(limit) {
+				t.Fatalf("endpoint sync did not recover: %v", err)
+			}
+		}
+	})
 }
 
 func TestCapacityRetryChangesEpochOnlyOnRealOverflow(t *testing.T) {

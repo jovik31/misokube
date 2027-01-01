@@ -214,6 +214,24 @@ if [[ ${MISOKUBE_KUBE_PROXY_MODE:-auto} == none ]]; then
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value: {name: MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT, value: "$reservations"}
+      - op: add
+        path: /spec/template/spec/containers/0/startupProbe
+        value:
+          exec:
+            command: ["/daemon", "--check-live"]
+          periodSeconds: 5
+          timeoutSeconds: 2
+          failureThreshold: 36
+          terminationGracePeriodSeconds: 2
+      - op: add
+        path: /spec/template/spec/containers/0/livenessProbe
+        value:
+          exec:
+            command: ["/daemon", "--check-live"]
+          periodSeconds: 5
+          timeoutSeconds: 2
+          failureThreshold: 3
+          terminationGracePeriodSeconds: 2
 EOF
 fi
 

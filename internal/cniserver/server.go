@@ -43,6 +43,8 @@ type Authority struct {
 	NodeUID types.UID
 	// AttachmentEpoch returns zero while fenced and changes on recovery.
 	AttachmentEpoch func() uint64
+	// Live checks local progress even when policy is fenced. Optional for kube-proxy.
+	Live func() bool
 }
 
 // Server receives CNI requests through a Unix domain socket.

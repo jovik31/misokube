@@ -49,7 +49,7 @@ func TestIntegrationPodProxy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := guard.Replace(t.Context(), Policy{}); err != nil {
+	if _, err := guard.Replace(t.Context(), Policy{}, 0); err != nil {
 		t.Fatal(err)
 	}
 	if migrate, err := loader.PrepareMasqueradeMigration(); err != nil || migrate {
@@ -114,7 +114,7 @@ func TestIntegrationPodProxy(t *testing.T) {
 	w.proxy = true
 	refresh := func() {
 		t.Helper()
-		if err := w.apply(t.Context(), input); err != nil {
+		if err := w.apply(t.Context(), input, testLeaseDeadline(t)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -506,7 +506,7 @@ func checkHostListeners(t *testing.T, guard *Guard, locals []LocalPod, managed, 
 	for key, rows := range compileHostProxy(guard.serviceCIDR, host) {
 		policy.host[key] = rows
 	}
-	if _, err := guard.Replace(t.Context(), policy); err != nil {
+	if _, err := guard.Replace(t.Context(), policy, testLeaseDeadline(t)); err != nil {
 		t.Fatal(err)
 	}
 	expectProxyTCPDenied(t, managed, "192.0.2.1:31443")
@@ -543,7 +543,7 @@ func checkHostListeners(t *testing.T, guard *Guard, locals []LocalPod, managed, 
 	}
 	t.Log("verified host API ClusterIP and external vCluster HTTPS NodePort")
 	policy.host = nil
-	if _, err := guard.Replace(t.Context(), policy); err != nil {
+	if _, err := guard.Replace(t.Context(), policy, testLeaseDeadline(t)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := io.WriteString(client, "late"); err != nil {
@@ -559,7 +559,7 @@ func checkHostListeners(t *testing.T, guard *Guard, locals []LocalPod, managed, 
 	np.addresses[0].UID = "replacement"
 	policy.host = compileHostProxy(guard.serviceCIDR, np)
 	bindLocalHostBackends(policy.host, locals)
-	if _, err := guard.Replace(t.Context(), policy); err != nil {
+	if _, err := guard.Replace(t.Context(), policy, testLeaseDeadline(t)); err != nil {
 		t.Fatal(err)
 	}
 	checkProxyTCP(t, external, "192.0.2.1:31443", listener)

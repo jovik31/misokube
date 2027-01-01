@@ -349,6 +349,12 @@ and pinned direct policy as ADD. This internal request works with the
 installed CNI 0.4.0 configuration. A successful probe still leaves live API
 identity checks for each ADD.
 
+In native mode the startup and liveness probes also run
+`/daemon --check-live`. A stalled agent or repeated local Service state
+failures can cause a container restart. An API outage can leave a
+responsive agent unready. Check the [recovery timing and failure
+handling](ebpf-service-proxy.md#nodeagent-recovery) before intervening.
+
 On proxy-free test clusters, also [inspect the Service lease, TC hooks and
 route](ebpf-service-proxy.md#inspect-a-node) on each node. A live lease
 alone does not verify that traffic reached the intended backend.

@@ -192,7 +192,7 @@ func publishServiceSelectors(outer *ebpf.Map, rows map[selectorKey]selectorValue
 		}
 	}
 	if err := outer.Put(uint32(0), inner); err != nil {
-		return 0, fmt.Errorf("publish Service selectors: %w", err)
+		return 0, fmt.Errorf("%w: publish Service selectors: %w", ErrNativeServiceState, err)
 	}
 	return id, nil
 }

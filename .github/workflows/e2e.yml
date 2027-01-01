@@ -56,6 +56,8 @@ jobs:
           kubectl rollout status daemonset/daemon --timeout=180s
       - name: Verify TCP and UDP eBPF masquerading outside the kind nodes
         run: make kind-ebpf-egress-test
+      - name: Recover from a stalled worker agent and a missing Service route under traffic
+        run: make kind-ebpf-resilience-test
       - name: Verify tenant routing, DNS, backend selection, revocation and VIP reuse
         run: |
           make kind-ebpf-restart-test

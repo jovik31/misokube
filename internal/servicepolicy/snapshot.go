@@ -2,9 +2,13 @@ package servicepolicy
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"math/rand/v2"
 	"net/netip"
 	"slices"
+	"syscall"
 	"time"
 
 	misokubev1 "github/misokube/pkg/api/misokube.com/v1"
@@ -14,6 +18,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
@@ -42,6 +47,31 @@ type policyInputs struct {
 	deployments  []*appsv1.Deployment
 	replicaSets  []*appsv1.ReplicaSet
 	statefulSets []*appsv1.StatefulSet
+}
+
+// Only the read-only phase can be retried. Attachment reconciliation can
+// already have changed local state, even if it returns a transport error.
+type retryableSnapshotRead struct {
+	cause error
+	delay time.Duration
+}
+
+func (e *retryableSnapshotRead) Error() string { return e.cause.Error() }
+func (e *retryableSnapshotRead) Unwrap() error { return e.cause }
+
+func classifySnapshotError(err error) error {
+	if !apierrors.IsTooManyRequests(err) && !apierrors.IsServiceUnavailable(err) &&
+		!apierrors.IsTimeout(err) && !apierrors.IsServerTimeout(err) && !apierrors.IsInternalError(err) &&
+		!errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) &&
+		!errors.Is(err, syscall.ECONNRESET) && !errors.Is(err, syscall.ECONNREFUSED) {
+		return err
+	}
+	// Spread out workers after a shared interruption and respect Retry-After.
+	delay := 100*time.Millisecond + rand.N(200*time.Millisecond)
+	if seconds, ok := apierrors.SuggestsClientDelay(err); ok && seconds > 0 {
+		delay += time.Duration(seconds) * time.Second
+	}
+	return &retryableSnapshotRead{cause: err, delay: delay}
 }
 
 // read uses the API's default most-recent consistency, rather than treating a
@@ -138,6 +168,9 @@ func (r SnapshotReader) read(ctx context.Context) (policyInputs, error) {
 		})
 	}
 	if err := group.Wait(); err != nil {
+		if r.proxy {
+			return policyInputs{}, classifySnapshotError(err)
+		}
 		return out, err
 	}
 	if r.ReconcileAttachments != nil {

@@ -63,6 +63,7 @@ type Watcher struct {
 
 	ready      chan struct{}
 	readyOnce  sync.Once
+	localWork  atomic.Pointer[time.Time]
 	health     atomic.Pointer[routingHealth]
 	generation uint64 // single reconciliation worker
 }
@@ -125,6 +126,13 @@ func New(
 // authoritative remote-node reconciliation succeeds.
 func (w *Watcher) Ready() <-chan struct{} {
 	return w.ready
+}
+
+// LocalWorkLive bounds the active routing reconciliation.
+// Waiting for informer sync or a Node API update does not count.
+func (w *Watcher) LocalWorkLive(limit time.Duration) bool {
+	started := w.localWork.Load()
+	return started == nil || time.Since(*started) < limit
 }
 
 // Epoch requires live local enforcement and a recent successful peer audit.

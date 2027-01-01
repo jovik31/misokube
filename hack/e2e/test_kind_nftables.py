@@ -182,10 +182,17 @@ esac
         for obj in original:
             if obj["kind"] not in ("DaemonSet", "Deployment"):
                 continue
-            env = obj["spec"]["template"]["spec"]["containers"][0]["env"]
+            container = obj["spec"]["template"]["spec"]["containers"][0]
+            env = container["env"]
             env.extend([{"name": "KUBERNETES_SERVICE_HOST", "value": "192.0.2.3"},
                         {"name": "KUBERNETES_SERVICE_PORT", "value": "7443"}])
             if obj["metadata"]["name"] == "daemon":
+                for probe, failures in (("startupProbe", 36), ("livenessProbe", 3)):
+                    self.assertNotIn(probe, container)
+                    container[probe] = {
+                        "exec": {"command": ["/daemon", "--check-live"]}, "periodSeconds": 5, "timeoutSeconds": 2,
+                        "failureThreshold": failures, "terminationGracePeriodSeconds": 2,
+                    }
                 env.extend([{"name": "MISOKUBE_KUBE_PROXY_MODE", "value": "none"},
                             {"name": "MISOKUBE_SERVICE_TENANT_FLOW_LIMIT", "value": "8192"},
                             {"name": "MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT", "value": "16384"}])

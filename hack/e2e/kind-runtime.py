@@ -61,6 +61,11 @@ def main():
             {"name": "KUBERNETES_SERVICE_PORT", "value": port},
         ])
     daemon.extend([{"name": "MISOKUBE_KUBE_PROXY_MODE", "value": "none"}, flows, reservations])
+    for probe, failures in (("startupProbe", 36), ("livenessProbe", 3)):
+        containers["daemon"][probe] = {
+            "exec": {"command": ["/daemon", "--check-live"]}, "periodSeconds": 5, "timeoutSeconds": 2,
+            "failureThreshold": failures, "terminationGracePeriodSeconds": 2,
+        }
     yaml.safe_dump_all(objects, sys.stdout, sort_keys=False)
 
 

@@ -8,6 +8,22 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestNativeDeadlineBound(t *testing.T) {
+	var now unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &now); err != nil {
+		t.Fatal(err)
+	}
+	start := uint64(now.Nano())
+	if err := validateNativeDeadline(start + uint64(NativeServiceLease)); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []uint64{0, start, start + 2*uint64(NativeServiceLease), ^uint64(0)} {
+		if err := validateNativeDeadline(invalid); err == nil {
+			t.Fatalf("accepted out-of-window deadline %d", invalid)
+		}
+	}
+}
+
 func nativeFixture() ServiceSnapshot {
 	node := netip.MustParseAddr("192.0.2.1")
 	client := netip.MustParseAddr("10.244.1.3")

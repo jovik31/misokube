@@ -38,6 +38,8 @@ for path in hack/e2e/kind-nodeport.py hack/e2e/kind-proxy-config.py hack/e2e/kin
             hack/e2e/kind_egress.py hack/e2e/service_status.py pkg/ebpf/loader/service_status.go pkg/ebpf/loader/service_nat.go \
             pkg/ebpf/bpf/service_nat.h pkg/ebpf/bpf/tc_router.c pkg/ebpf/loader/tcnative_x86_bpfel.o \
             internal/servicepolicy/podproxy.go internal/servicepolicy/hostproxy.go \
+            internal/cniserver/request.go pkg/wire/header.go internal/{nodewatcher,podwatcher}/watcher.go \
+            hack/e2e/kind-agent-resilience.py hack/e2e/kind_echo.py \
             hack/e2e/kind-tenant-quota.py internal/servicepolicy/{dns,egress,policy}.go cmd/daemon/run.go; do
     mkdir -p "$(dirname "$path")"
     touch "$path"

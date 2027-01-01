@@ -177,13 +177,13 @@ func TestOnlyRegisteredHTTPSNodePort(t *testing.T) {
 func TestHostProxyLeaseAndRevocation(t *testing.T) {
 	g, current := proxyGuard(t)
 	renewals := 0
-	g.checkSelectors = func() error {
+	g.checkSelectors = func(uint64) error {
 		renewals++
 		return nil
 	}
 	replace := func(host hostProxyPolicy) {
 		t.Helper()
-		if _, err := g.Replace(t.Context(), Policy{host: host}); err != nil {
+		if _, err := g.Replace(t.Context(), Policy{host: host}, testLeaseDeadline(t)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -220,7 +220,7 @@ func TestHostProxyLeaseAndRevocation(t *testing.T) {
 		}
 	}
 	publish(1)
-	if err := g.Renew(t.Context(), nil); err != nil || renewals != 1 {
+	if err := g.Renew(t.Context(), nil, testLeaseDeadline(t)); err != nil || renewals != 1 {
 		t.Fatalf("proxy lease renewal count %d, error %v", renewals, err)
 	}
 	replace(nil)
@@ -262,7 +262,7 @@ func TestProxyBindsHostTargetsToExactLocalPod(t *testing.T) {
 			w.proxy = true
 			check := func(want uint32) {
 				t.Helper()
-				if err := w.apply(t.Context(), test.input); err != nil {
+				if err := w.apply(t.Context(), test.input, testLeaseDeadline(t)); err != nil {
 					t.Fatal(err)
 				}
 				found := 0

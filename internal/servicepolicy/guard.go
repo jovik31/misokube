@@ -52,7 +52,7 @@ type Guard struct {
 	nodeIP            netip.Addr
 	vtep              netip.Addr
 	selectBackends    selectorPublisher
-	checkSelectors    func() error
+	checkSelectors    func(uint64) error
 }
 
 func NewGuard(serviceCIDR netip.Prefix, podInterfaceGroup uint32, vxlanInterface string, generations generationStorage) (*Guard, error) {
@@ -80,7 +80,9 @@ func NewGuard(serviceCIDR netip.Prefix, podInterfaceGroup uint32, vxlanInterface
 // An empty snapshot denies managed Pod access to Service frontends and drops
 // tracked Service replies until the Kubernetes caches have reconciled. The
 // returned VIPs were withheld because their generation space was exhausted.
-func (g *Guard) Replace(ctx context.Context, policy Policy) (map[string]struct{}, error) {
+// Native policies use the absolute CLOCK_BOOTTIME deadline of the read.
+// Pass zero for a deny-only installation.
+func (g *Guard) Replace(ctx context.Context, policy Policy, deadline uint64) (map[string]struct{}, error) {
 	lifetimes := make(map[netip.Addr]serviceLifetime)
 	for _, policy := range policy.Services {
 		if len(policy.Sources) == 0 {
@@ -129,7 +131,7 @@ func (g *Guard) Replace(ctx context.Context, policy Policy) (map[string]struct{}
 	}
 
 	if g.selectBackends != nil {
-		if err := g.replaceNative(ctx, policy, generations); err != nil {
+		if err := g.replaceNative(ctx, policy, generations, deadline); err != nil {
 			return nil, err
 		}
 		return exhausted, nil
@@ -275,12 +277,12 @@ func (g *Guard) addLocalBackendPolicy(tx *knftables.Transaction, policies []Tena
 }
 
 // Renew refreshes the kernel lease without resetting the packet counters.
-func (g *Guard) Renew(ctx context.Context, sources []Source) error {
+func (g *Guard) Renew(ctx context.Context, sources []Source, deadline uint64) error {
 	if g.selectBackends != nil {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := g.checkSelectors(); err != nil {
+		if err := g.checkSelectors(deadline); err != nil {
 			return fmt.Errorf("renew native Service policy: %w", err)
 		}
 		return nil

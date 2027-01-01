@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github/misokube/internal/policyhealth"
+	"github/misokube/pkg/ebpf/loader"
 	"golang.org/x/sys/unix"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -21,13 +22,16 @@ const (
 	refreshInterval = 10 * time.Second
 	refreshBatch    = 2 * time.Second
 	refreshTimeout  = 5 * time.Second
+	// ProgressTimeout allows a full refresh and a separate withdrawal timeout, with
+	// scheduling margin. API errors still advance the reconciliation loop.
+	ProgressTimeout = 3 * refreshTimeout
 	// PodIPReuseDelay covers the kernel lease and an in-flight API snapshot.
 	PodIPReuseDelay = policyLease + refreshTimeout + refreshBatch
 )
 
 type policyGuard interface {
-	Replace(context.Context, Policy) (map[string]struct{}, error)
-	Renew(context.Context, []Source) error
+	Replace(context.Context, Policy, uint64) (map[string]struct{}, error)
+	Renew(context.Context, []Source, uint64) error
 }
 
 type heartbeatPublisher interface {
@@ -52,6 +56,7 @@ type Watcher struct {
 	installed     bool
 	fenced        bool
 	attachment    atomic.Pointer[attachmentWindow]
+	progress      atomic.Pointer[time.Time]
 	heartbeat     heartbeatPublisher
 	datapath      func() datapathEpoch
 	last          Policy
@@ -124,13 +129,24 @@ func newWatcher(logger klog.Logger, serviceCIDR netip.Prefix, read func(context.
 // Ready closes after the first complete policy installation.
 func (w *Watcher) Ready() <-chan struct{} { return w.ready }
 
+// Live reports local progress independently of readiness. Routing and
+// endpoint startup can legitimately keep Run waiting on the API. Once
+// started, the policy loop must keep making attempts even while fenced.
+func (w *Watcher) Live() bool {
+	last := w.progress.Load()
+	return last == nil || time.Since(*last) < ProgressTimeout
+}
+
 func (w *Watcher) Run(ctx context.Context) error {
 	defer w.attachment.Store(nil)
 	var lastSuccess time.Time
 	previousFailed := false
+	stateLost := false
 	batch := time.NewTicker(refreshBatch)
 	defer batch.Stop()
 	for {
+		now := time.Now()
+		w.progress.Store(&now)
 		due := time.Since(lastSuccess) >= refreshInterval || previousFailed
 		select {
 		case <-w.changed:
@@ -138,7 +154,16 @@ func (w *Watcher) Run(ctx context.Context) error {
 		default:
 		}
 		if due || w.AttachmentEpoch() == 0 {
-			if err := w.reconcile(ctx); err != nil {
+			err := w.reconcile(ctx)
+			// A lost hook or pin can persist across every refresh. Try a
+			// complete publication after withdrawal before handing recovery
+			// to kubelet. Startup rebuilds the hooks before starting the GC.
+			lost := w.proxy && errors.Is(err, loader.ErrNativeServiceState)
+			if lost && stateLost && ctx.Err() == nil {
+				return fmt.Errorf("restart required after repeated Service state loss: %w", err)
+			}
+			stateLost = lost
+			if err != nil {
 				if ctx.Err() == nil && !previousFailed {
 					w.logger.Error(err, "Service policy refresh failed", "kernelLease", policyLease)
 				}
@@ -206,7 +231,7 @@ func (w *Watcher) reconcile(ctx context.Context) error {
 		}
 		closeCtx, cancel := context.WithTimeout(ctx, refreshTimeout)
 		defer cancel()
-		_, guardErr := w.guard.Replace(closeCtx, Policy{})
+		_, guardErr := w.guard.Replace(closeCtx, Policy{}, 0)
 		if guardErr == nil {
 			w.recordDecisions(nil)
 		}
@@ -243,6 +268,26 @@ func (w *Watcher) refresh(ctx context.Context) error {
 		return fmt.Errorf("read direct Pod policy clock: %w", err)
 	}
 	input, err := w.read(readCtx)
+	var retry *retryableSnapshotRead
+	if w.proxy && errors.As(err, &retry) {
+		// Invalidate outstanding ADDs immediately. The current kernel
+		// snapshot keeps only its existing deadline while we retry once
+		// within the original timeout. Never renew from a partial read.
+		w.attachment.Store(nil)
+		previous = nil
+		if end, ok := readCtx.Deadline(); ok && time.Until(end) <= retry.delay {
+			return err
+		}
+		select {
+		case <-readCtx.Done():
+			return readCtx.Err()
+		case <-time.After(retry.delay):
+		}
+		if readCtx.Err() != nil || w.datapath() != epoch {
+			return fmt.Errorf("cannot retry interrupted Service policy read: %w", err)
+		}
+		input, err = w.read(readCtx)
+	}
 	if err != nil {
 		return err
 	}
@@ -258,11 +303,11 @@ func (w *Watcher) refresh(ctx context.Context) error {
 		return errors.New("worker datapath changed during policy read")
 	}
 	w.fenced = false
-	if err := w.apply(readCtx, input); err != nil {
+	deadline := uint64(started.Nano()) + uint64(policyLease)
+	if err := w.apply(readCtx, input, deadline); err != nil {
 		return err
 	}
 	if w.replaceDirect != nil {
-		deadline := uint64(started.Nano()) + uint64(policyLease)
 		if err := w.replaceDirect(directPodIdentities(input), deadline); err != nil {
 			return fmt.Errorf("publish direct Pod policy: %w", err)
 		}
@@ -294,7 +339,7 @@ func (w *Watcher) refresh(ctx context.Context) error {
 	return nil
 }
 
-func (w *Watcher) apply(ctx context.Context, input policyInputs) error {
+func (w *Watcher) apply(ctx context.Context, input policyInputs, deadline uint64) error {
 	tenants, namespaces, services, slices, pods := input.tenants, input.namespaces, input.services, input.slices, input.pods
 	var allocations map[string]*networkingv1.IPAddress
 	if input.addresses != nil {
@@ -343,7 +388,7 @@ func (w *Watcher) apply(ctx context.Context, input policyInputs) error {
 	}
 	dnsChanged := !w.installed || !reflect.DeepEqual(w.lastDNS, dns.Backends)
 	if !dnsChanged && reflect.DeepEqual(w.last, next) {
-		if err := w.guard.Renew(ctx, next.Sources); err != nil {
+		if err := w.guard.Renew(ctx, next.Sources, deadline); err != nil {
 			return fmt.Errorf("renew Service policy lease: %w", err)
 		}
 		w.recordDecisions(decisions)
@@ -353,7 +398,7 @@ func (w *Watcher) apply(ctx context.Context, input policyInputs) error {
 		// Remove prior shared grants before changing TC backend identities.
 		if w.installed && len(w.lastDNS) != 0 {
 			next.Services = policies
-			if _, err := w.guard.Replace(ctx, next); err != nil {
+			if _, err := w.guard.Replace(ctx, next, deadline); err != nil {
 				return err
 			}
 			next.Services = combined
@@ -362,7 +407,7 @@ func (w *Watcher) apply(ctx context.Context, input policyInputs) error {
 			return fmt.Errorf("replace route permissions for CoreDNS backends: %w", err)
 		}
 	}
-	exhausted, err := w.guard.Replace(ctx, next)
+	exhausted, err := w.guard.Replace(ctx, next, deadline)
 	if err != nil {
 		return err
 	}

@@ -36,11 +36,11 @@ func proxyGuard(t *testing.T) (*Guard, *loader.ServiceSnapshot) {
 		t.Fatal("expected a native guard without any nftables dependency")
 	}
 	current := &loader.ServiceSnapshot{}
-	g.selectBackends = func(snapshot loader.ServiceSnapshot) error {
+	g.selectBackends = func(snapshot loader.ServiceSnapshot, _ uint64) error {
 		*current = snapshot
 		return nil
 	}
-	g.checkSelectors = func() error { return nil }
+	g.checkSelectors = func(uint64) error { return nil }
 	return g, current
 }
 
@@ -178,7 +178,7 @@ func TestProxyPublishesOnlyVerifiedGroups(t *testing.T) {
 		}
 	}
 
-	g.checkSelectors = func() error { return errors.New("lost pin") }
+	g.checkSelectors = func(uint64) error { return errors.New("lost pin") }
 	if err := w.reconcile(t.Context()); err == nil || !w.fenced || w.AttachmentEpoch() != 0 {
 		t.Fatal("worker remained eligible after losing selector map")
 	}
@@ -206,7 +206,7 @@ func TestTenantServiceCannotClaimInfrastructureByTupleOrName(t *testing.T) {
 			t.Fatal(err)
 		}
 		w.proxy = true
-		if err := w.apply(t.Context(), input); err != nil {
+		if err := w.apply(t.Context(), input, testLeaseDeadline(t)); err != nil {
 			t.Fatal(err)
 		}
 		if len(current.Frontends) != 1 || current.Frontends[0].Path != loader.ServicePod ||
@@ -231,7 +231,7 @@ func TestProxyAffinityTracksAllocationAndBackendIdentity(t *testing.T) {
 	w.proxy = true
 	apply := func(count int) loader.ServiceFrontend {
 		t.Helper()
-		if err := w.apply(t.Context(), input); err != nil {
+		if err := w.apply(t.Context(), input, testLeaseDeadline(t)); err != nil {
 			t.Fatal(err)
 		}
 		if len(current.Frontends) != 1 || len(current.Members) != 1 || current.Members[0].IP != f.locals[0].IP {
@@ -289,7 +289,7 @@ func TestProxyAffinityTracksAllocationAndBackendIdentity(t *testing.T) {
 		t.Fatal("recreated tenant inherited old affinity")
 	}
 	f.service.Spec.SessionAffinity = corev1.ServiceAffinityNone
-	if err := w.apply(t.Context(), input); err != nil {
+	if err := w.apply(t.Context(), input, testLeaseDeadline(t)); err != nil {
 		t.Fatal(err)
 	}
 	if len(current.Frontends) != 1 || current.Frontends[0].AffinityID != 0 ||
@@ -314,7 +314,7 @@ func TestProxyClientIPExcludesInfrastructureAndNodePorts(t *testing.T) {
 			t.Fatal(err)
 		}
 		w.proxy = true
-		if err := w.apply(t.Context(), input); err != nil {
+		if err := w.apply(t.Context(), input, testLeaseDeadline(t)); err != nil {
 			t.Fatal(err)
 		}
 		if len(w.last.host) == 0 || len(frontendsForPath(current, loader.ServicePod)) == 0 {
@@ -328,7 +328,7 @@ func TestProxyClientIPExcludesInfrastructureAndNodePorts(t *testing.T) {
 		for _, service := range input.services {
 			service.Spec.SessionAffinity = corev1.ServiceAffinityClientIP
 		}
-		if err := w.apply(t.Context(), input); err != nil {
+		if err := w.apply(t.Context(), input, testLeaseDeadline(t)); err != nil {
 			t.Fatal(err)
 		}
 		if len(w.last.host) != 0 || len(current.Frontends) != 0 {
@@ -349,7 +349,7 @@ func TestProxyBackendSlotsAndIsolation(t *testing.T) {
 	tcp.Protocol = corev1.ProtocolTCP
 	policies[0].Backends = append(backends, tcp, other)
 	policy := Policy{Services: policies, Sources: policies[0].Sources}
-	if _, err := g.Replace(t.Context(), policy); err != nil {
+	if _, err := g.Replace(t.Context(), policy, testLeaseDeadline(t)); err != nil {
 		t.Fatal(err)
 	}
 	if len(current.Frontends) != 2 || current.Frontends[0].Protocol != unix.IPPROTO_UDP || current.Frontends[0].Count != 2 ||
@@ -364,12 +364,12 @@ func TestProxyBackendSlotsAndIsolation(t *testing.T) {
 	}
 	// A frontend must never mix quota classifications or source groups.
 	policy.Services[0].Backends[2].infrastructure = true
-	if _, err := g.Replace(t.Context(), policy); err == nil {
+	if _, err := g.Replace(t.Context(), policy, testLeaseDeadline(t)); err == nil {
 		t.Fatal("accepted conflicting infrastructure status within a frontend")
 	}
 	policy.Services[0].Backends[2].infrastructure = false
 	policy.Services = append(policy.Services, policies[0])
-	if _, err := g.Replace(t.Context(), policy); err == nil {
+	if _, err := g.Replace(t.Context(), policy, testLeaseDeadline(t)); err == nil {
 		t.Fatal("accepted conflicting frontend ownership")
 	}
 }
@@ -378,7 +378,7 @@ func TestPodNodePortDeniedBeforeMasquerade(t *testing.T) {
 	g, current := proxyGuard(t)
 	input := nodePortFixture()
 	policy := Policy{host: compileHostProxy(g.serviceCIDR, input), nodeIPs: []netip.Addr{input.nodeIP, netip.MustParseAddr("192.0.2.33")}}
-	if _, err := g.Replace(t.Context(), policy); err != nil {
+	if _, err := g.Replace(t.Context(), policy, testLeaseDeadline(t)); err != nil {
 		t.Fatal(err)
 	}
 	frontends := frontendsForPath(current, loader.ServiceNodePort)
@@ -397,7 +397,7 @@ func TestProxyEgressRequiresExactSource(t *testing.T) {
 		{Source: source, Destination: api},
 		{Source: other, Destination: netip.MustParseAddrPort("192.0.2.11:6443")},
 	}}
-	if _, err := g.Replace(t.Context(), policy); err != nil {
+	if _, err := g.Replace(t.Context(), policy, testLeaseDeadline(t)); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(current.Sources, []loader.ServiceSource{{IP: source.IP, IfIndex: 12, API: api}}) {

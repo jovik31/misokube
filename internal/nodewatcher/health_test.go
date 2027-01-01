@@ -12,8 +12,10 @@ import (
 	"github/misokube/pkg/tenantmeta"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/klog/v2"
 )
 
@@ -24,6 +26,7 @@ type testRouting struct {
 	probes, audits    int
 	auditErr          error
 	onProbe           func()
+	onRepair          func()
 }
 
 func (*testRouting) WatchLocal(ctx context.Context, notify func()) error { <-ctx.Done(); return nil }
@@ -44,6 +47,9 @@ func (r *testRouting) EnsureLocal(netip.Prefix, netip.Addr) (noderouting.LocalNo
 }
 func (r *testRouting) ReconcileRemoteNodes(context.Context, []noderouting.RemoteNode) error {
 	r.repairs++
+	if r.onRepair != nil {
+		r.onRepair()
+	}
 	return r.peerErr
 }
 
@@ -90,7 +96,26 @@ func TestRoutingReadinessAcrossTunnelLoss(t *testing.T) {
 			t.Fatal("published obsolete MAC")
 		}
 	}
+	// A zero limit expires any active local timer, allowing the fake
+	// datapath and API server to check exactly which calls are timed.
+	if !w.LocalWorkLive(0) {
+		t.Fatal("waiting for the Node informer counted as a local stall")
+	}
+	r.onRepair = func() {
+		if !w.LocalWorkLive(time.Minute) || w.LocalWorkLive(0) {
+			t.Fatal("expected timer during local routing reconciliation")
+		}
+	}
+	client.PrependReactor("patch", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+		if !w.LocalWorkLive(0) {
+			t.Fatal("Node API write counted as a local stall")
+		}
+		return false, nil, nil
+	})
 	step(true)
+	if !w.LocalWorkLive(0) {
+		t.Fatal("local timer survived routing publication")
+	}
 	initial := w.Epoch()
 	audits, probes := r.audits, r.probes
 	for range 3 {

@@ -177,7 +177,7 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 		}
 	}
 	// Fence surviving hooks before restoring any interface or accepting ADDs.
-	if _, err := serviceGuard.Replace(ctx, servicepolicy.Policy{}); err != nil {
+	if _, err := serviceGuard.Replace(ctx, servicepolicy.Policy{}, 0); err != nil {
 		return fmt.Errorf("install deny-only Service guard: %w", err)
 	}
 	if cfg.kubeProxyMode == "none" {
@@ -319,8 +319,17 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("create CNI tenant client: %w", err)
 	}
+	var live func() bool
+	if cfg.kubeProxyMode == "none" {
+		live = func() bool {
+			// The Service loop starts only after both local datapaths are ready.
+			const limit = servicepolicy.ProgressTimeout
+			return routingWatcher.LocalWorkLive(limit) && remotePodWatcher.LocalWorkLive(limit) && serviceWatcher.Live()
+		}
+	}
 	cniServer, err := cniserver.New(cfg.socketPath, cfg.nodeName, cniserver.Authority{
 		Core: attachmentCore, Tenants: attachmentTenants.MIsoKubeV1().Tenants(), NodeUID: node.UID,
+		Live: live,
 		AttachmentEpoch: func() uint64 {
 			if err := loader.CheckDirectIdentities(); err != nil {
 				logger.Error(err, "CNI readiness check failed for direct Pod policy")

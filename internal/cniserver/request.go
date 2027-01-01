@@ -43,6 +43,14 @@ func (s *Server) handleRequest(
 		}
 		return success("ready")
 
+	case wire.CmdLIVE:
+		// Avoid attachment locks and API calls. A policy withdrawal or a
+		// failed refresh can still be evidence of a responsive worker.
+		if s.authority.Live == nil || !s.authority.Live() {
+			return failure("worker policy loop progress unavailable or stale")
+		}
+		return success("live")
+
 	case wire.CmdGC, wire.CmdRecoverOrphan:
 		if !s.attachments.TryLock() {
 			return failure("CNI operation in progress, retry recovery with a fresh inventory")

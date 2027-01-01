@@ -9,10 +9,13 @@ from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location("recovery", Path(__file__).with_name("kind-agent-recovery.py"))
 recovery = importlib.util.module_from_spec(SPEC)
+RESILIENCE = importlib.util.spec_from_file_location("resilience", Path(__file__).with_name("kind-agent-resilience.py"))
+resilience = importlib.util.module_from_spec(RESILIENCE)
 # Match the sibling import path used when these scripts run directly.
 with patch.object(sys, "path", [str(Path(__file__).parent), *sys.path]):
     from service_status import CRICTL, agent_container, parse_status, proxy_free
     SPEC.loader.exec_module(recovery)
+    RESILIENCE.loader.exec_module(resilience)
 
 
 def status_fixture(**changes):
@@ -29,6 +32,15 @@ def status_fixture(**changes):
 
 
 class ServiceStatusTest(unittest.TestCase):
+    def test_worker_recovery_targets_one_owned_service_route(self):
+        ip = "172.18.0.4"
+        route = {"dst": "10.96.0.0/16", "dev": "lo", "metric": 19787, "scope": "link", "prefsrc": ip}
+        self.assertEqual(resilience.route_to_restore([route], ip), route["dst"])
+        for routes in ([], [route, route], [{**route, "dev": "eth0"}], [{**route, "prefsrc": "172.18.0.5"}],
+                       [{**route, "metric": 12}], [{**route, "scope": "host"}], [{**route, "dst": "0.0.0.0/0"}]):
+            with self.subTest(routes=routes), self.assertRaises(ValueError):
+                resilience.route_to_restore(routes, ip)
+
     def test_tenant_quota_evidence(self):
         status = status_fixture()
         usage = {**status["tenantLimits"], "flows": 8200, "reservations": 8300,

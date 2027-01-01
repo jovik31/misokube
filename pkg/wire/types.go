@@ -15,6 +15,7 @@ const (
 	CmdGC            Command = "GC"
 	CmdListOrphans   Command = "LIST_ORPHANS"
 	CmdRecoverOrphan Command = "RECOVER_ORPHAN"
+	CmdLIVE          Command = "LIVE"
 
 	GCComplete = "gc-v1"
 )

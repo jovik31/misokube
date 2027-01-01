@@ -6,6 +6,19 @@ import (
 	"testing"
 )
 
+func TestProbeFlags(t *testing.T) {
+	oldArgs, oldFlags := os.Args, flag.CommandLine
+	t.Cleanup(func() { os.Args, flag.CommandLine = oldArgs, oldFlags })
+	for _, probe := range []string{"--check-live", "--check-ready"} {
+		os.Args = []string{"daemon", probe}
+		flag.CommandLine = flag.NewFlagSet("daemon", flag.ContinueOnError)
+		cfg := parseConfig()
+		if cfg.checkLive != (probe == "--check-live") || cfg.checkReady != (probe == "--check-ready") {
+			t.Fatalf("probe %s: got live=%t ready=%t", probe, cfg.checkLive, cfg.checkReady)
+		}
+	}
+}
+
 func TestServiceTenantLimitFlags(t *testing.T) {
 	oldArgs, oldFlags := os.Args, flag.CommandLine
 	t.Cleanup(func() { os.Args, flag.CommandLine = oldArgs, oldFlags })

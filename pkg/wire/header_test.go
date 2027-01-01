@@ -24,6 +24,12 @@ func mkHeader(version byte, cmd Cmd, flags Flags, length uint32, magicOverride *
 	return b[:]
 }
 
+func TestLiveHeaderIsDistinctFromCNIStatus(t *testing.T) {
+	if CommandToHeader(CmdLIVE) != 8 || CommandToHeader(CmdSTATUS) != 4 {
+		t.Fatal("LIVE and STATUS must have distinct, stable wire codes")
+	}
+}
+
 func TestWriteReadHeader_RoundTrip(t *testing.T) {
 	want := Header{Version: 1, Cmd: HeaderCmdADD, Flags: FlagJSON, Length: 1234}
 

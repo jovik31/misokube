@@ -35,6 +35,10 @@
               (dict "name" "KUBERNETES_SERVICE_HOST" "value" $network.kubernetesAPIIPv4)
               (dict "name" "KUBERNETES_SERVICE_PORT" "value" "6443"))) -}}
           {{- if eq $container.name "daemon" -}}
+            {{- /* Allow three minutes for startup, then monitor local policy loop progress. */ -}}
+            {{- $probe := dict "exec" (dict "command" (list "/daemon" "--check-live")) "periodSeconds" 5 "timeoutSeconds" 2 "terminationGracePeriodSeconds" 2 -}}
+            {{- $_ := set $container "startupProbe" (set (deepCopy $probe) "failureThreshold" 36) -}}
+            {{- $_ := set $container "livenessProbe" (set $probe "failureThreshold" 3) -}}
             {{- /* Older releases upgraded with --reuse-values may omit both limits. */ -}}
             {{- $flows := int (default 8192 $.Values.network.serviceTenantFlowLimit) -}}
             {{- $reservations := int (default 16384 $.Values.network.serviceTenantReservationLimit) -}}

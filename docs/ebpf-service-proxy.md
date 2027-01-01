@@ -31,6 +31,7 @@ export MISOKUBE_KUBE_PROXY_MODE=none
 make kind-e2e
 make kind-e2e-fixtures
 make kind-ebpf-egress-test
+make kind-ebpf-resilience-test
 make kind-ebpf-service-test
 make kind-service-revocation-test
 make kind-service-vip-reuse-test
@@ -79,8 +80,9 @@ direct Pod routing. Keep workers and the VXLAN underlay trusted.
    Replies to Pod clients also require current source membership. A
    delayed reply cannot regain access just because its flow is cached.
 5. The NodeAgent checks the pinned maps, route and hook identities when
-   renewing the 45-second Service lease. It attempts to withdraw grants
-   on refresh failure. Expiry blocks Service traffic if the agent stalls.
+   renewing the Service lease. The 45 seconds start before the API read.
+   The Service and direct Pod policies share the same absolute deadline.
+   Expiry blocks Service traffic even if the agent is unable to withdraw it.
 
 Host clients and external clients have separate grants. A unicast
 Service CIDR route via `lo` sets the node IP as preferred source and the
@@ -88,6 +90,45 @@ MTU to 1450. TC ingress on `lo` handles host requests. Verified host
 replies return through loopback so reverse-path filtering can stay on.
 Ingress on the node IP and default-route interfaces handles registered
 NodePorts and replies from the underlay.
+
+## NodeAgent recovery
+
+The native DaemonSet uses two independent checks on the local Unix socket.
+
+| Probe | Meaning | Response to failure |
+| --- | --- | --- |
+| `/daemon --check-ready` | The worker can admit new Pod attachments. | Kubernetes marks the Pod unready. |
+| `/daemon --check-live` | The process answers and its local reconciliation work is progressing. | After startup, three consecutive failures cause kubelet to restart the container. |
+
+Both startup and liveness use `--check-live` every five seconds with a
+two-second timeout. Startup allows 36 failures for the socket to become
+available. Once the Service loop starts, a 15-second stall fails liveness.
+The same threshold covers an active local routing or endpoint reconciliation.
+Waiting for informer sync, a Node metadata write or free endpoint capacity
+does not run those local timers. A failed policy refresh that returns to the
+loop still counts as progress.
+
+For a transient connection error, throttling or a temporary API server
+failure during the read-only part of a snapshot, the native watcher blocks
+new CNI ADDs and can retry the entire read once within the original
+five-second window. The existing policy keeps its original expiry during
+the retry. Only a successful refresh can renew it. A changed worker
+identity, a failed attachment reconciliation or a publication error
+skips the retry. An unsuccessful refresh triggers withdrawal of the
+Service and direct grants, DNS permissions and scheduling heartbeat.
+
+After two consecutive failures verifying or publishing pinned native
+state, including a lost Service route or TC hook, the agent exits.
+Kubelet restarts it in the same Pod. Startup first blocks grants, then
+restores the owned hooks, route and surviving flow state. Conflicting
+routes or filters may require operator intervention. Inspect
+`kubectl logs -p` for the previous container's error and verify the
+[current node state](#inspect-a-node).
+
+Restarts can interrupt new connections and packets on existing sockets.
+Pinned mappings can survive when both ends, their grants and the map
+entries are still valid. Repeated failures can trigger kubelet backoff
+longer than the remaining lease. Applications should retry failed requests.
 
 ## Outbound Pod masquerading
 
@@ -329,6 +370,10 @@ all 20,000 translated ports for a backend. The other fills the entire
 node reservation map. The quota tests race 64 new connections against
 an eight-flow limit, reassign a NodePort to another tenant, lower the
 limits during recovery and check that missing pins cannot strand a charge.
+The churn test rotates load across three tenants for 12 cycles and checks
+3,843 translations. It advances flow timestamps to exercise expiry,
+delayed replies, port reuse and complete cleanup without waiting for
+each idle period.
 
 The Service socket test uses synthetic Kubernetes objects and real veths,
 TC programs and pinned maps. It checks TCP and UDP, hairpin routing,
@@ -341,6 +386,14 @@ permission withdrawal and Pod identity reuse, with empty netfilter rules.
 `make kind-ebpf-egress-test` sends TCP and UDP from two Pods on one
 worker using the same source port to a disposable Docker peer outside
 the cluster. The receiver's observations must match the pinned translations.
+
+Run `make kind-ebpf-resilience-test` only on a disposable two-worker
+`misokube-*` kind lab with both tenants assigned and ordinary default
+limits. It pauses a worker's NodeAgent, waits for automatic replacement,
+then removes that worker's owned Service route and checks its restoration.
+Two tenants continuously open TCP and UDP sockets to remote backends.
+The test reports timeouts, checks the original TCP sessions and requires
+fresh TCP and UDP replies after each recovery. Full CI runs this test.
 
 `make kind-ebpf-service-test` checks each node for absent kube-proxy
 workloads and netfilter Service rules, active maps, TC hooks, a live

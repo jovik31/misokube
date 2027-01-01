@@ -32,7 +32,7 @@ func checkPodEgressSNAT(t *testing.T, guard *Guard, policy Policy, pod LocalPod,
 	}
 	publish := func(next Policy) {
 		t.Helper()
-		if _, err := guard.Replace(t.Context(), next); err != nil {
+		if _, err := guard.Replace(t.Context(), next, testLeaseDeadline(t)); err != nil {
 			t.Fatal(err)
 		}
 	}

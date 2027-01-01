@@ -25,11 +25,11 @@ type testPolicyGuard struct {
 	renewErr error
 }
 
-func (g *testPolicyGuard) Replace(ctx context.Context, policy Policy) (map[string]struct{}, error) {
+func (g *testPolicyGuard) Replace(ctx context.Context, policy Policy, _ uint64) (map[string]struct{}, error) {
 	return nil, g.replace(ctx, policy)
 }
 
-func (g *testPolicyGuard) Renew(context.Context, []Source) error {
+func (g *testPolicyGuard) Renew(context.Context, []Source, uint64) error {
 	g.renewed++
 	return g.renewErr
 }

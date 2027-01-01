@@ -2,6 +2,8 @@ package servicepolicy
 
 import (
 	"context"
+	"errors"
+	"syscall"
 	"testing"
 	"time"
 
@@ -12,6 +14,33 @@ import (
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 )
+
+func TestSnapshotRetryStopsAtAttachmentReconciliation(t *testing.T) {
+	for _, step := range []string{"native list", "legacy list", "attachment"} {
+		t.Run(step, func(t *testing.T) {
+			client := kubefake.NewClientset()
+			if step != "attachment" {
+				client.PrependReactor("list", "services", func(ktesting.Action) (bool, runtime.Object, error) {
+					return true, nil, syscall.ECONNRESET
+				})
+			}
+			reconciled := false
+			reader := SnapshotReader{
+				Kubernetes: client, Tenants: tenantfake.NewSimpleClientset(), proxy: step != "legacy list",
+				ReconcileAttachments: func(context.Context, time.Time, []*corev1.Pod, []*corev1.Namespace) error {
+					reconciled = true
+					return syscall.ECONNRESET
+				},
+			}
+			_, err := reader.read(t.Context())
+			var retry *retryableSnapshotRead
+			if !errors.Is(err, syscall.ECONNRESET) || errors.As(err, &retry) != (step == "native list") ||
+				reconciled != (step == "attachment") {
+				t.Fatalf("unexpected retry decision: %v, reconciled %t", err, reconciled)
+			}
+		})
+	}
+}
 
 func TestPartialPodListNeverReapsAttachments(t *testing.T) {
 	remaining := int64(1)

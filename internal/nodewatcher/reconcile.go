@@ -14,6 +14,8 @@ import (
 
 func (w *Watcher) reconcileAll(ctx context.Context) error {
 	started := time.Now()
+	w.localWork.Store(&started)
+	defer w.localWork.Store(nil)
 	current := w.health.Load()
 	node, err := w.nodeLister.Get(w.localNodeName)
 	if err != nil {
@@ -73,6 +75,8 @@ func (w *Watcher) reconcileAll(ctx context.Context) error {
 	if err := w.routing.CheckLocal(); err != nil {
 		return err
 	}
+	// Stop timing local work before the Node API call.
+	w.localWork.Store(nil)
 	if err := w.publishLocalVTEP(ctx, node, local); err != nil {
 		return err
 	}

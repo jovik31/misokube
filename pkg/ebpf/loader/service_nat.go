@@ -176,7 +176,7 @@ func PrepareMasqueradeMigration() (bool, error) {
 	var prefix selectorValue
 	err = rows.Lookup(selectorKey{Kind: rowPodPrefix}, &prefix)
 	if errors.Is(err, ebpf.ErrKeyNotExist) {
-		return true, setNativeLease(false)
+		return true, setNativeLease(0)
 	}
 	return false, err
 }
@@ -298,22 +298,37 @@ func nativeRows(s ServiceSnapshot) (map[selectorKey]selectorValue, error) {
 
 const NativeServiceLease = 45 * time.Second
 
-func setNativeLease(active bool) error {
+// ErrNativeServiceState marks local state that only the deny-first
+// startup sequence can reconstruct safely if a fresh publication fails.
+var ErrNativeServiceState = errors.New("native Service kernel state unavailable")
+
+func validateNativeDeadline(until uint64) error {
 	var now unix.Timespec
 	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &now); err != nil {
 		return err
 	}
+	if until <= uint64(now.Nano()) || until > uint64(now.Nano())+uint64(NativeServiceLease) {
+		return fmt.Errorf("invalid or expired native Service lease deadline %d", until)
+	}
+	return nil
+}
+
+func setNativeLease(until uint64) error {
 	// Bootstrap publishes an empty snapshot before installing the hooks.
-	lease, err := serviceLease.open(!active)
+	lease, err := serviceLease.open(until == 0)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrNativeServiceState, err)
 	}
 	defer lease.Close()
-	var expires uint64
-	if active {
-		expires = uint64(now.Nano()) + uint64(NativeServiceLease)
+	if until != 0 {
+		if err := validateNativeDeadline(until); err != nil {
+			return err
+		}
 	}
-	return lease.Put(uint32(0), expires)
+	if err := lease.Put(uint32(0), until); err != nil {
+		return fmt.Errorf("%w: write Service lease: %w", ErrNativeServiceState, err)
+	}
+	return nil
 }
 
 func checkNativeMaps() error {
@@ -329,7 +344,8 @@ func checkNativeMaps() error {
 
 // ReplaceNativeServices swaps a fully built snapshot. Even when a NAT pin
 // is lost, the empty snapshot must fence grants held by attached programs.
-func ReplaceNativeServices(s ServiceSnapshot) error {
+// The CLOCK_BOOTTIME deadline is fixed before the API read begins.
+func ReplaceNativeServices(s ServiceSnapshot, until uint64) error {
 	rows, err := nativeRows(s)
 	if err != nil {
 		return err
@@ -337,19 +353,24 @@ func ReplaceNativeServices(s ServiceSnapshot) error {
 	live := len(s.Sources) != 0 || len(s.Frontends) != 0
 	if live {
 		if err := checkNativeMaps(); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", ErrNativeServiceState, err)
 		}
 		cache, err := serviceAffinity.open(false)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", ErrNativeServiceState, err)
 		}
 		cache.Close()
+		if err := validateNativeDeadline(until); err != nil {
+			return err
+		}
+	} else {
+		until = 0
 	}
 	tcLoadMu.Lock()
 	defer tcLoadMu.Unlock()
 	outer, err := serviceSelectors.open(true)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrNativeServiceState, err)
 	}
 	defer outer.Close()
 	id, err := publishServiceSelectors(outer, rows)
@@ -357,15 +378,18 @@ func ReplaceNativeServices(s ServiceSnapshot) error {
 		return err
 	}
 	activeSelectorID = id
-	return setNativeLease(live)
+	return setNativeLease(until)
 }
 
-func RenewNativeServices() error {
+func RenewNativeServices(until uint64) error {
+	if until == 0 {
+		return errors.New("missing native Service lease deadline")
+	}
 	if err := CheckServiceSelectors(); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrNativeServiceState, err)
 	}
 	if err := checkNativeMaps(); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrNativeServiceState, err)
 	}
-	return setNativeLease(true)
+	return setNativeLease(until)
 }

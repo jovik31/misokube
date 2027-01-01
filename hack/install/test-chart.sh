@@ -115,8 +115,18 @@ for profile in ("example", "iptables", "nftables", "none", "none-fresh", "none-i
                 sys.exit(f"Wrong proxy detection permissions for {profile} {action} hook")
         elif {name for rule in rules for name in rule["resources"]} != {"configmaps"}:
             sys.exit(f"Wrong kube-system permissions for {profile} {action} hook")
-    workloads = {item["metadata"]["name"]: item["spec"]["template"]["spec"]["containers"][0]["env"]
+    workloads = {item["metadata"]["name"]: item["spec"]["template"]["spec"]["containers"][0]
                  for item in items if item["kind"] in ("DaemonSet", "Deployment")}
+    daemon = workloads["daemon"]
+    if daemon["readinessProbe"]["exec"]["command"] != ["/daemon", "--check-ready"]:
+        sys.exit(f"Missing admission readiness check in {profile}")
+    for probe, failures in (("startupProbe", 36), ("livenessProbe", 3)):
+        expected_probe = None
+        if mode == "none":
+            expected_probe = {"exec": {"command": ["/daemon", "--check-live"]}, "periodSeconds": 5,
+                              "timeoutSeconds": 2, "failureThreshold": failures, "terminationGracePeriodSeconds": 2}
+        if daemon.get(probe) != expected_probe:
+            sys.exit(f"Unexpected {profile} daemon {probe}: {daemon.get(probe)}")
     for name in ("daemon", "orchestrator", "tenant-api"):
         expected = {}
         if mode == "none":
@@ -125,7 +135,7 @@ for profile in ("example", "iptables", "nftables", "none", "none-fresh", "none-i
                 expected["MISOKUBE_KUBE_PROXY_MODE"] = "none"
                 expected["MISOKUBE_SERVICE_TENANT_FLOW_LIMIT"] = "65535" if profile.endswith("-custom") else "8192"
                 expected["MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT"] = "131071" if profile.endswith("-custom") else "16384"
-        actual = [(v["name"], v["value"]) for v in workloads[name]
+        actual = [(v["name"], v["value"]) for v in workloads[name]["env"]
                   if v["name"] in direct_api or v["name"] == "MISOKUBE_KUBE_PROXY_MODE"
                   or v["name"].startswith("MISOKUBE_SERVICE_TENANT_")]
         if sorted(actual) != sorted(expected.items()):

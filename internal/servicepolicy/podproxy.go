@@ -15,7 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-type selectorPublisher func(loader.ServiceSnapshot) error
+type selectorPublisher func(loader.ServiceSnapshot, uint64) error
 
 // NewBPFGuard configures native Service publication without opening nftables
 // or modifying any maps or links. The caller installs the TC hooks separately.
@@ -42,7 +42,7 @@ func NewBPFGuard(cidr, podCIDR netip.Prefix, nodeIP, vtep netip.Addr, generation
 
 // Publish all grants together, including an empty snapshot when the worker
 // is fenced. A source may belong to several independent grants.
-func (g *Guard) replaceNative(ctx context.Context, policy Policy, generations map[netip.Addr]uint16) error {
+func (g *Guard) replaceNative(ctx context.Context, policy Policy, generations map[netip.Addr]uint16, deadline uint64) error {
 	snapshot := loader.ServiceSnapshot{
 		CIDR: g.serviceCIDR, PodCIDR: g.clusterPodCIDR, NodeIP: g.nodeIP, VTEP: g.vtep, Nodes: policy.nodeIPs,
 		Frontends: []loader.ServiceFrontend{},
@@ -57,7 +57,7 @@ func (g *Guard) replaceNative(ctx context.Context, policy Policy, generations ma
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := g.selectBackends(snapshot); err != nil {
+	if err := g.selectBackends(snapshot, deadline); err != nil {
 		return fmt.Errorf("publish native Service policy: %w", err)
 	}
 	return nil
