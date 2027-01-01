@@ -12,11 +12,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func checkInfrastructureQuota(t *testing.T, host *ebpf.Collection) {
-	// Use a real Pod ingress program with the same maps as the host's
-	// collector. BPF_PROG_TEST_RUN supplies ifindex 1 for the client.
-	const tenant = "infra-client"
-	id, _ := tcFirewallTenantConstants(tenant)
+// Run a Pod's own TC program with the same maps as the host's collector.
+// BPF_PROG_TEST_RUN supplies ifindex 1 in the isolated network namespace.
+func loadTenantIngress(t *testing.T, host *ebpf.Collection, id [64]byte) *ebpf.Program {
+	t.Helper()
 	spec, err := loadTcNative()
 	if err != nil {
 		t.Fatal(err)
@@ -36,8 +35,15 @@ func checkInfrastructureQuota(t *testing.T, host *ebpf.Collection) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pod.Close()
+	t.Cleanup(pod.Close)
+	return pod.Programs["tc_firewall_ingress"]
+}
 
+func checkInfrastructureQuota(t *testing.T, host *ebpf.Collection) {
+	const tenant = "infra-client"
+	id, _ := tcFirewallTenantConstants(tenant)
+	ingress := loadTenantIngress(t, host, id)
+	m := host.Maps
 	f := nativeFlowTest{t: t, coll: host, snapshot: nativeFixture()}
 	s := &f.snapshot
 	client := s.Sources[0].IP
@@ -71,7 +77,7 @@ func checkInfrastructureQuota(t *testing.T, host *ebpf.Collection) {
 	request := func(front ServiceFrontend, port uint16, want netlink.TcAct) statusTuple {
 		t.Helper()
 		key := statusTuple{Src: client.As4(), Dst: front.VIP.As4(), Sport: port, Dport: front.Port, Proto: front.Protocol}
-		action, out, err := pod.Programs["tc_firewall_ingress"].Test(masqPacket(key, false))
+		action, out, err := ingress.Test(masqPacket(key, false))
 		if err != nil || netlink.TcAct(action) != want {
 			t.Fatalf("request %+v: got %s (%v), want %s", key, netlink.TcAct(action), err, want)
 		}

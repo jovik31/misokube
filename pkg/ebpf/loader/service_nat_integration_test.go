@@ -210,6 +210,8 @@ func checkNativeFlowLifetime(t *testing.T, coll *ebpf.Collection) {
 type nativeFlowTest struct {
 	t                    *testing.T
 	coll                 *ebpf.Collection
+	ingress              *ebpf.Program
+	success              netlink.TcAct
 	snapshot             ServiceSnapshot
 	key                  statusTuple
 	clientSeq, serverSeq uint32
@@ -225,7 +227,7 @@ func newNativeFlow(t *testing.T, coll *ebpf.Collection, port uint16, proto uint8
 		frontend.Port, frontend.Targets[0].Port = 443, 6443
 	}
 	s.Frontends = []ServiceFrontend{frontend}
-	f := &nativeFlowTest{t: t, coll: coll, snapshot: s,
+	f := &nativeFlowTest{t: t, coll: coll, snapshot: s, ingress: coll.Programs["tc_host_ingress"], success: netlink.TC_ACT_OK,
 		key: statusTuple{Src: s.NodeIP.As4(), Dst: frontend.VIP.As4(), Sport: port, Dport: frontend.Port, Proto: proto}}
 	f.publish()
 	putDirectValue(t, coll.Maps["tc_svc_lease"], 0, ^uint64(0))
@@ -269,7 +271,7 @@ func (f *nativeFlowTest) run(p statusTuple, flags byte, want netlink.TcAct) stat
 	} else {
 		binary.BigEndian.PutUint16(data[38:], uint16(len(data)-34))
 	}
-	action, out, err := f.coll.Programs["tc_host_ingress"].Test(data)
+	action, out, err := f.ingress.Test(data)
 	if err != nil || netlink.TcAct(action) != want || len(out) < 38 {
 		f.t.Fatalf("packet %+v flags %#x: got %s (%v), want %s", p, flags, netlink.TcAct(action), err, want)
 	}
@@ -284,7 +286,7 @@ func (f *nativeFlowTest) drop(p statusTuple, flags byte) {
 
 func (f *nativeFlowTest) expect(p, want statusTuple, flags byte) {
 	f.t.Helper()
-	if got := f.run(p, flags, netlink.TC_ACT_OK); got != want {
+	if got := f.run(p, flags, f.success); got != want {
 		f.t.Fatalf("packet %+v flags %#x translated to %+v, want %+v", p, flags, got, want)
 	}
 	if flags&(tcpSYN|tcpFIN) != 0 {
@@ -298,7 +300,7 @@ func (f *nativeFlowTest) expect(p, want statusTuple, flags byte) {
 
 func (f *nativeFlowTest) request(flags byte) statusTuple {
 	f.t.Helper()
-	wire := f.run(f.key, flags, netlink.TC_ACT_OK)
+	wire := f.run(f.key, flags, f.success)
 	target := f.snapshot.Frontends[0].Targets[0]
 	if wire.Src != f.key.Src || wire.Dst != target.IP.As4() || wire.Dport != target.Port ||
 		wire.Proto != f.key.Proto || wire.Sport < 10000 || wire.Sport >= 30000 {
