@@ -43,7 +43,7 @@ case "$1" in
                 hack/e2e/kind-nodeport.py|hack/e2e/kind-proxy-config.py|hack/e2e/kind-nftables.py|\
                 hack/e2e/kind-ebpf.py|hack/e2e/kind-runtime.py|hack/e2e/kind-agent-recovery.py|internal/webhook/registration.go|\
                 hack/e2e/kind_egress.py|hack/e2e/service_status.py|hack/e2e/kind-tenant-quota.py|\
-                hack/e2e/kind-agent-resilience.py|hack/e2e/kind_echo.py|\
+                hack/e2e/kind-agent-resilience.py|hack/e2e/kind_echo.py|hack/e2e/kind-scale-*.py|\
                 hack/install/preflight.sh|internal/bootstrap/checks.go|charts/misokube/templates/bootstrap.yaml|\
                 hack/install/production.sh|charts/misokube/templates/platform.yaml|\
                 hack/e2e/kind-vcluster-restore.sh|hack/e2e/vcluster-*.py|hack/e2e/service-policy.py|\

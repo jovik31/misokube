@@ -41,6 +41,7 @@ for path in hack/e2e/kind-nodeport.py hack/e2e/kind-proxy-config.py hack/e2e/kin
             internal/servicemetrics/collector.go hack/install/production.sh charts/misokube/templates/platform.yaml \
             internal/cniserver/request.go pkg/wire/header.go internal/{nodewatcher,podwatcher}/watcher.go \
             hack/e2e/kind-agent-resilience.py hack/e2e/kind_echo.py \
+            hack/e2e/kind-scale-{metrics,report}.py hack/e2e/kind-release-provision.sh hack/e2e/vcluster-scale.py \
             hack/e2e/kind-tenant-quota.py internal/servicepolicy/{dns,egress,policy}.go cmd/daemon/run.go; do
     mkdir -p "$(dirname "$path")"
     touch "$path"

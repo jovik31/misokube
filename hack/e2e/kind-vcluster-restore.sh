@@ -35,16 +35,51 @@ volume=$(k get pvc "data-$tenant-0" -o 'jsonpath={.spec.volumeName}')
 directory=$(k get pv "$volume" -o 'jsonpath={.spec.hostPath.path}')
 [[ "$directory" =~ ^/var/local-path-provisioner/pvc-[a-zA-Z0-9_-]+$ ]]
 
+# The local-path volume keeps the control plane on this worker. Check its
+# Pod source and API VIP grant while the host lease remains live, separately
+# from the authenticated external NodePort requests made with v().
+native_policy() {
+    [[ ${MISOKUBE_KUBE_PROXY_MODE:-} == none ]] || return 0
+    local phase=$1 agent attempt
+    local -a host=(kubectl --context "$context" -n misokube-system --request-timeout=10s)
+    if [[ $phase == active ]]; then
+        pod_ip=$(k get pod "$tenant-0" -o 'jsonpath={.status.podIP}')
+        [[ -n $pod_ip && $(k get service "$tenant" -o 'jsonpath={.spec.clusterIP}') == "$vip" ]]
+    fi
+    for ((attempt=0; attempt<24; attempt++)); do
+        agent=$("${host[@]}" get pods -l app=daemon --field-selector "spec.nodeName=$node,status.phase=Running" -o name)
+        if [[ -n $agent ]] && "${host[@]}" exec "$agent" -c daemon -- /daemon --service-status |
+            PYTHONPATH="$(dirname "$0")" python3 -B -c '
+import sys
+from service_status import parse_status
+status = parse_status(sys.stdin.read())
+vip, ip, phase = sys.argv[1:]
+expected = phase == "active"
+ok = (status["leaseActive"] and (ip in status["sources"]) == expected
+      and (vip in status["generations"]) == expected)
+sys.exit(0 if ok else 1)
+' "$vip" "$pod_ip" "$phase"; then
+            printf 'Native API Pod source and Service grant %s with live lease on %s\n' "$phase" "$node"
+            return 0
+        fi
+        sleep 2
+    done
+    printf 'Native API Pod source and Service grant did not become %s on %s\n' "$phase" "$node" >&2
+    return 1
+}
+
 pause_vcluster() {
     k scale "statefulset/$tenant" --replicas=0
     paused=true
     k wait --for=delete "pod/$tenant-0" --timeout=120s
+    native_policy withdrawn
 }
 resume_vcluster() {
     k scale "statefulset/$tenant" --replicas=1
     paused=false
     k wait --for=create "pod/$tenant-0" --timeout=120s
     k wait --for=condition=Ready "pod/$tenant-0" --timeout=180s
+    native_policy active
     for ((attempt=0; attempt<24; attempt++)); do
         if v get namespace default -o name >/dev/null 2>&1; then return 0; fi
         sleep 2
@@ -53,6 +88,10 @@ resume_vcluster() {
     return 1
 }
 
+if [[ ${MISOKUBE_KUBE_PROXY_MODE:-} == none ]]; then
+    vip=$(k get service "$tenant" -o 'jsonpath={.spec.clusterIP}')
+    native_policy active
+fi
 v create configmap "$marker" --from-literal=value=original
 pause_vcluster
 docker exec "$node" tar --numeric-owner -C "$directory" -cf - . > "$workspace/original.tar"

@@ -119,65 +119,69 @@ with socket.create_connection((address, 8080), timeout=3) as sock:
     except (TimeoutError, ConnectionError):
         print("closed")
 """
-DNS_QUERY = """
-import os, socket, struct, sys
-address, protocol, name = sys.argv[1:]
-query_id = os.urandom(2)
-question = b""
-for label in name.strip(".").split("."):
-    question += bytes([len(label)]) + label.encode()
-question += bytes.fromhex("0000010001")
-payload = query_id + bytes.fromhex("01000001000000000000") + question
-timeout_result = "no reply"
-try:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM if protocol == "tcp" else socket.SOCK_DGRAM) as sock:
-        sock.settimeout(2)
-        sock.connect((address, 53))
-        if protocol == "tcp":
-            timeout_result = "connected without DNS reply"
-            with sock.makefile("rb") as stream:
-                sock.sendall(struct.pack("!H", len(payload)) + payload)
-                length, = struct.unpack("!H", stream.read(2))
-                reply = stream.read(length)
-                if len(reply) != length:
-                    raise SystemExit("incomplete TCP DNS response")
-        else:
-            sock.send(payload)
-            reply = sock.recv(4096)
-except TimeoutError:
-    print(timeout_result)
-    raise SystemExit(0)
+DNS_CLIENT = """
+import os, socket, struct
 
-flags, questions, answers = struct.unpack_from("!HHH", reply, 2)
-end_question = 12 + len(question)
-if (reply[:2] != query_id or not flags & 0x8000 or flags & 0x7a0f
-        or questions != 1 or reply[12:end_question] != question):
-    raise SystemExit(f"unexpected DNS response flags=0x{flags:04x} questions={questions}")
+def dns_query(address, protocol, name):
+    query_id = os.urandom(2)
+    question = b""
+    for label in name.strip(".").split("."):
+        question += bytes([len(label)]) + label.encode()
+    question += bytes.fromhex("0000010001")
+    payload = query_id + bytes.fromhex("01000001000000000000") + question
+    timeout_result = "no reply"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM if protocol == "tcp" else socket.SOCK_DGRAM) as sock:
+            sock.settimeout(2)
+            sock.connect((address, 53))
+            if protocol == "tcp":
+                timeout_result = "connected without DNS reply"
+                with sock.makefile("rb") as stream:
+                    sock.sendall(struct.pack("!H", len(payload)) + payload)
+                    length, = struct.unpack("!H", stream.read(2))
+                    reply = stream.read(length)
+                    if len(reply) != length:
+                        raise ValueError("incomplete TCP DNS response")
+            else:
+                sock.send(payload)
+                reply = sock.recv(4096)
+    except TimeoutError:
+        return timeout_result
 
-def skip_name(offset):
-    while size := reply[offset]:
-        if size & 0xc0 == 0xc0 and offset + 1 < len(reply):
-            return offset + 2
-        if size > 63:
-            raise SystemExit("invalid DNS name")
-        offset += size + 1
-    return offset + 1
+    flags, questions, answers = struct.unpack_from("!HHH", reply, 2)
+    end_question = 12 + len(question)
+    if (reply[:2] != query_id or not flags & 0x8000 or flags & 0x7a0f
+            or questions != 1 or reply[12:end_question] != question):
+        raise ValueError(f"unexpected DNS response flags=0x{flags:04x} questions={questions}")
 
-offset = end_question
-addresses = set()
-for _ in range(answers):
-    offset = skip_name(offset)
-    rtype, rclass, _, size = struct.unpack_from("!HHIH", reply, offset)
-    offset += 10
-    data = reply[offset:offset + size]
-    if len(data) != size:
-        raise SystemExit("incomplete DNS answer")
-    if (rtype, rclass) == (1, 1):
-        addresses.add(socket.inet_ntoa(data))
-    offset += size
-if not addresses:
-    raise SystemExit("DNS response has no IPv4 answers")
-print(" ".join(sorted(addresses)))
+    def skip_name(offset):
+        while size := reply[offset]:
+            if size & 0xc0 == 0xc0 and offset + 1 < len(reply):
+                return offset + 2
+            if size > 63:
+                raise ValueError("invalid DNS name")
+            offset += size + 1
+        return offset + 1
+
+    offset = end_question
+    addresses = set()
+    for _ in range(answers):
+        offset = skip_name(offset)
+        rtype, rclass, _, size = struct.unpack_from("!HHIH", reply, offset)
+        offset += 10
+        data = reply[offset:offset + size]
+        if len(data) != size:
+            raise ValueError("incomplete DNS answer")
+        if (rtype, rclass) == (1, 1):
+            addresses.add(socket.inet_ntoa(data))
+        offset += size
+    if not addresses:
+        raise ValueError("DNS response has no IPv4 answers")
+    return " ".join(sorted(addresses))
+"""
+DNS_QUERY = DNS_CLIENT + """
+import sys
+print(dns_query(*sys.argv[1:]))
 """
 TCP_CONNECT = """
 import socket

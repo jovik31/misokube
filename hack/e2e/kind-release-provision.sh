@@ -51,20 +51,26 @@ for tenant in "$@"; do
     bash "$root/hack/install/enroll-tenant.sh" "$context" "$platform" "$tenant"
 done
 pids=()
+wait_for_batch() {
+    local failed=0 request_pid
+    for request_pid in "${pids[@]}"; do
+        wait "$request_pid" || failed=1
+    done
+    if [[ "$failed" == 1 ]]; then
+        kubectl --context "$context" -n "$platform" logs deployment/tenant-api --tail=30 >&2
+        exit 1
+    fi
+    pids=()
+}
 for tenant in "$@"; do
     request --max-time 240 --header @"$stage/header" --header 'Content-Type: application/json' \
         --data "{\"name\":\"$tenant\",\"zones\":3}" --output "$stage/$tenant.json" \
         "https://$host:$port/tenant" &
     pids+=("$!")
+    # Keep Helm installs and initial API readiness checks bounded even for ten tenants.
+    if (( ${#pids[@]} == 3 )); then wait_for_batch; fi
 done
-failed=0
-for request_pid in "${pids[@]}"; do
-    wait "$request_pid" || failed=1
-done
-if [[ "$failed" == 1 ]]; then
-    kubectl --context "$context" -n "$platform" logs deployment/tenant-api --tail=30 >&2
-    exit 1
-fi
+wait_for_batch
 
 # Only the operator's provisioning API uses the loopback port-forward. Test
 # each virtual API from the runner through the worker's actual HTTPS NodePort.

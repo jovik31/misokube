@@ -449,7 +449,84 @@ MISOKUBE_KUBE_PROXY_MODE=none bash hack/e2e/kind-release.sh --services "$(mktemp
 
 This is the `ebpf-services` job in full CI. It checks external API access,
 control-plane agent recovery and 17 Service, DNS and direct traffic cases.
-Worker lifecycle and scale tests are separate.
+
+### Scale and worker recovery
+
+See [local kind results](benchmarks/ebpf-native-kind.md) for measured
+latency, resource use and recovery observations.
+
+The `ebpf-scale` and `ebpf-recovery` jobs use separate three-worker kind
+hosts. Run these [release rehearsals](production-install.md#continuous-integration)
+from a clean checkout. Each creates a new cluster, starts a local registry
+on port 5005 and writes results to a new directory. Allow space for the
+images and one persistent volume per virtual control plane. Run one
+rehearsal at a time on a shared Docker host.
+
+```bash
+(
+  set -e
+  mkdir -p artifacts
+  export MISOKUBE_KUBE_PROXY_MODE=none
+  for n in 3 6 10; do
+    MISOKUBE_SCALE_TENANTS="$n" bash hack/e2e/kind-release.sh --scale "artifacts/ebpf-scale-$n"
+  done
+  bash hack/e2e/kind-release.sh --recovery artifacts/ebpf-recovery
+)
+```
+
+By default `--scale` provisions three vClusters. A manual **CI** dispatch
+with `extended_scale` also runs six and ten on separate runners. All
+profiles place a client and a backend per tenant on each worker. This
+gives six workload Pods and four Services per tenant. Allow headroom for
+the virtual API servers, DNS and storage helpers as well.
+
+* **Traffic.** Every client checks its own Services, Pod addresses, API
+  and DNS and verifies that foreign traffic is denied. Two rounds remove a
+  Service per tenant, check the old VIPs and replace the backend Pod and
+  Service. The test checks both replacement UIDs and repeats the matrix
+  after restoration. See `traffic/{baseline,withdrawn,withdrawn-2,restored}.json`
+  and `traffic/lifecycle.json`.
+* **Timing.** During both rounds each tenant also targets a stable
+  cross-worker Service with three fresh TCP and three UDP requests per
+  second. Clients time requests inside their Pods. Each unique payload
+  must return from the expected VIP and appear once at the intended
+  backend. `traffic/continuous.json` reports attempts, failures, successful
+  requests per second, TCP connect time and round-trip p50/p95/p99 in
+  milliseconds. Rates sum the measured stream rates. These figures
+  describe the offered load and include application processing. They
+  do not establish maximum throughput or isolate kernel overhead.
+* **Resources.** `traffic-metrics.json` and `worker-*-metrics.json` contain
+  per-node time series and summaries. The sampler reads the original
+  four kind containers at start, approximately every five seconds and at
+  completion. CPU is measured in cores and memory in bytes across the
+  whole node cgroup, including workloads and page cache. Map scans update
+  every 30 seconds, so short spikes can be missed. Check
+  `incompleteSamples`, `unhealthySamples` and collector timestamps alongside
+  peak map occupancy and quota use. A run requires a complete sample and a
+  CPU delta for every original node. Compare `pods-before.txt` and
+  `pods-after.txt` from `--scale` for control-plane restarts. On Linux,
+  `runnerMemory` includes available RAM, free swap and the ten-second
+  memory stall percentages when the kernel exports them. These describe
+  the machine running the sampler, which can differ from the Docker host.
+* **Recovery.** Each mode joins a temporary fourth worker, validates the
+  new agent's Service grants and metrics, and places a Deployment there.
+  The graceful case drains that worker. The abrupt case stops it and
+  waits for Kubernetes to report the loss before deleting the Node.
+  `worker-{graceful,abrupt}/service-reschedule.json` records the backend
+  move behind a stable Service. Both modes check TCP and UDP after the
+  move and verify withdrawal of the removed Services. After abrupt loss
+  a fresh worker with a new Node UID joins. The test restores four-worker
+  placement and runs the matrix with new Pods and Services on the replacement.
+  The storage test then restores a vCluster's PVC and checks its API state
+  and grant withdrawal and recovery in `restore.log`. The worker tests
+  verify traffic before and after the move. They do not measure the
+  interruption while Kubernetes replaces a backend.
+
+The CI job summary shows measured request rates, latencies and peak node
+usage. It also flags a failed workload or changes to virtual control-plane
+Pod identities, readiness or restart counts between snapshots. A failed
+run may contain only partial measurements. To summarize local artifacts, use
+`python3 hack/e2e/kind-scale-report.py artifacts/ebpf-scale-3`.
 
 The control-plane NodeAgent supplies the webhook's Service route. When
 its lease expires, ordinary Pod writes fail closed. The protected

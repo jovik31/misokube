@@ -655,6 +655,8 @@ mkdir -p artifacts
 bash hack/e2e/kind-release.sh artifacts/release-rehearsal
 MISOKUBE_KUBE_PROXY_MODE=iptables bash hack/e2e/kind-release.sh artifacts/release-iptables
 MISOKUBE_KUBE_PROXY_MODE=none bash hack/e2e/kind-release.sh --services artifacts/ebpf-services
+MISOKUBE_KUBE_PROXY_MODE=none bash hack/e2e/kind-release.sh --scale artifacts/ebpf-scale
+MISOKUBE_KUBE_PROXY_MODE=none bash hack/e2e/kind-release.sh --recovery artifacts/ebpf-recovery
 ```
 
 The script uses a disposable BuildKit builder and a Git archive of the
@@ -666,6 +668,10 @@ and VIP reuse checks, both worker membership scenarios and a PVC restore.
 The experimental `--services` run checks two vClusters, external API
 access, control-plane agent recovery and the 17 Service, DNS and direct
 traffic cases. It omits worker churn, scale and storage recovery.
+The [native scale and recovery jobs](ebpf-service-proxy.md#scale-and-worker-recovery)
+cover traffic during Service and Pod replacement, graceful and abrupt
+worker removal, and a vCluster PVC restore. The scale job uses three
+vClusters by default. Choose six or ten with `MISOKUBE_SCALE_TENANTS`.
 [Release evidence](service-review-findings.md)
 
 ### Rehearse a populated orchestrator upgrade
@@ -845,8 +851,11 @@ The `misokube-helm-<sha>` artifact contains the chart, revision and checksums.
 Smoke evidence is in `misokube-smoke-<sha>`. Full runs produce
 `misokube-nftables-isolation-<sha>` and `misokube-nftables-recovery-<sha>`.
 The iptables jobs retain `misokube-isolation-<sha>` and
-`misokube-recovery-<sha>`. The proxy-free Helm run produces
-`misokube-ebpf-services-<sha>`. Each records the selected mode in `proxy-mode`
+`misokube-recovery-<sha>`. The proxy-free Helm jobs produce
+`misokube-ebpf-services-<sha>`, `misokube-ebpf-scale-<sha>` and
+`misokube-ebpf-recovery-<sha>`. Select `extended_scale` in a manual **CI**
+run to add `misokube-ebpf-scale-6-<sha>` and `misokube-ebpf-scale-10-<sha>`.
+Each records the selected mode in `proxy-mode`
 and sanitized HTTPS access results in `nodeport.jsonl`. For the kube-proxy
 jobs use `--isolation` or `--recovery` in place of `--smoke`. Omitting the
 flag runs both groups sequentially in one disposable cluster. Use

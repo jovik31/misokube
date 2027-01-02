@@ -12,6 +12,11 @@ on:
       - '**/*.md'
   merge_group:
   workflow_dispatch:
+    inputs:
+      extended_scale:
+        description: Run additional native scale jobs with 6 and 10 vClusters
+        type: boolean
+        default: false
   workflow_call:
 
 permissions:
@@ -74,3 +79,4 @@ jobs:
     uses: ./.github/workflows/e2e.yml
     with:
       full: ${{ needs.scope.outputs.suite == 'full' }}
+      extended_scale: ${{ inputs.extended_scale == true }}
