@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cilium/ebpf"
 	"github.com/vishvananda/netlink"
@@ -240,14 +241,15 @@ type tcMapPin struct {
 	mu   sync.Mutex
 	path string
 	spec *ebpf.MapSpec
-	id   ebpf.MapID
+	id   atomic.Uint32 // Readers can verify the binding without taking the writer lock.
 }
 
 func (p *tcMapPin) open(bootstrap bool) (*ebpf.Map, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	name := filepath.Base(p.path)
-	if p.id == 0 {
+	expected := ebpf.MapID(p.id.Load())
+	if expected == 0 {
 		if !bootstrap {
 			return nil, fmt.Errorf("%s has not been initialized", name)
 		}
@@ -259,7 +261,7 @@ func (p *tcMapPin) open(bootstrap bool) (*ebpf.Map, error) {
 		}
 	}
 	m, err := ebpf.LoadPinnedMap(p.path, nil)
-	if p.id == 0 && errors.Is(err, os.ErrNotExist) {
+	if expected == 0 && errors.Is(err, os.ErrNotExist) {
 		m, err = ebpf.NewMap(p.spec)
 		if err != nil {
 			return nil, fmt.Errorf("create %s: %w", name, err)
@@ -273,24 +275,34 @@ func (p *tcMapPin) open(bootstrap bool) (*ebpf.Map, error) {
 		}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("open %s (expected map ID %d): %w", name, p.id, err)
+		return nil, fmt.Errorf("open %s (expected map ID %d): %w", name, expected, err)
 	}
-	if err := p.spec.Compatible(m); err != nil {
+	id, err := p.verify(m)
+	if err != nil {
 		m.Close()
-		return nil, fmt.Errorf("incompatible %s: %w", name, err)
+		return nil, err
+	}
+	p.id.Store(uint32(id))
+	return m, nil
+}
+
+// verify checks a handle against the pinned map ABI and any existing daemon
+// binding. A metrics reader must never establish a new binding.
+func (p *tcMapPin) verify(m *ebpf.Map) (ebpf.MapID, error) {
+	name := filepath.Base(p.path)
+	if err := p.spec.Compatible(m); err != nil {
+		return 0, fmt.Errorf("incompatible %s: %w", name, err)
 	}
 	info, err := m.Info()
 	if err != nil {
-		m.Close()
-		return nil, fmt.Errorf("read %s info: %w", name, err)
+		return 0, fmt.Errorf("read %s info: %w", name, err)
 	}
 	id, ok := info.ID()
-	if !ok || id == 0 || (p.id != 0 && id != p.id) {
-		m.Close()
-		return nil, fmt.Errorf("%s identity lost (expected %d, got %d), restart daemon to reload Pod TC", name, p.id, id)
+	expected := ebpf.MapID(p.id.Load())
+	if !ok || id == 0 || (expected != 0 && id != expected) {
+		return 0, fmt.Errorf("%s identity lost (expected %d, got %d), restart daemon to reload Pod TC", name, expected, id)
 	}
-	p.id = id
-	return m, nil
+	return id, nil
 }
 
 // WriteVXLANIfIndex publishes the node-wide VXLAN interface used by Pod TC

@@ -377,7 +377,7 @@ func ReplaceNativeServices(s ServiceSnapshot, until uint64) error {
 	if err != nil {
 		return err
 	}
-	activeSelectorID = id
+	activeSelectors.Store(&selectorPublication{id, uint32(len(rows))})
 	return setNativeLease(until)
 }
 

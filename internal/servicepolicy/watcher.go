@@ -43,27 +43,29 @@ type heartbeatPublisher interface {
 // Watcher batches informer notifications and publishes policy from current API
 // snapshots. A periodic refresh also reconciles missed events and CNI changes.
 type Watcher struct {
-	logger        klog.Logger
-	serviceCIDR   netip.Prefix
-	read          func(context.Context) (policyInputs, error)
-	localPods     func() []LocalPod
-	guard         policyGuard
-	proxy         bool
-	replaceDNS    func([]netip.Addr) error
-	replaceDirect func(map[netip.Addr]string, uint64) error
-	changed       chan struct{}
-	ready         chan struct{}
-	installed     bool
-	fenced        bool
-	attachment    atomic.Pointer[attachmentWindow]
-	progress      atomic.Pointer[time.Time]
-	heartbeat     heartbeatPublisher
-	datapath      func() datapathEpoch
-	last          Policy
-	lastDNS       []netip.Addr
-	exhausted     map[string]struct{}
-	decisions     map[types.NamespacedName]serviceDecision
-	summary       serviceDecisionSummary
+	logger         klog.Logger
+	serviceCIDR    netip.Prefix
+	read           func(context.Context) (policyInputs, error)
+	localPods      func() []LocalPod
+	guard          policyGuard
+	proxy          bool
+	replaceDNS     func([]netip.Addr) error
+	replaceDirect  func(map[netip.Addr]string, uint64) error
+	changed        chan struct{}
+	ready          chan struct{}
+	installed      bool
+	fenced         bool
+	attachment     atomic.Pointer[attachmentWindow]
+	progress       atomic.Pointer[time.Time]
+	stats          PolicyStats // owned by the single reconciliation writer
+	publishedStats atomic.Pointer[PolicyStats]
+	heartbeat      heartbeatPublisher
+	datapath       func() datapathEpoch
+	last           Policy
+	lastDNS        []netip.Addr
+	exhausted      map[string]struct{}
+	decisions      map[types.NamespacedName]serviceDecision
+	summary        serviceDecisionSummary
 }
 
 type serviceDecisionSummary struct {
@@ -129,6 +131,22 @@ func newWatcher(logger klog.Logger, serviceCIDR netip.Prefix, read func(context.
 // Ready closes after the first complete policy installation.
 func (w *Watcher) Ready() <-chan struct{} { return w.ready }
 
+// PolicyStats counts completed refreshes and recovery events in this
+// process. A refresh can include one extra API read.
+type PolicyStats struct {
+	Successes, Failures, ReadRetries, StateErrors uint64
+	Withdrawals, WithdrawalErrors, Recoveries     uint64
+	LastSuccess                                   time.Time
+}
+
+// Stats never takes a datapath lock or waits for a Kubernetes client.
+func (w *Watcher) Stats() PolicyStats {
+	if s := w.publishedStats.Load(); s != nil {
+		return *s
+	}
+	return PolicyStats{}
+}
+
 // Live reports local progress independently of readiness. Routing and
 // endpoint startup can legitimately keep Run waiting on the API. Once
 // started, the policy loop must keep making attempts even while fenced.
@@ -139,7 +157,6 @@ func (w *Watcher) Live() bool {
 
 func (w *Watcher) Run(ctx context.Context) error {
 	defer w.attachment.Store(nil)
-	var lastSuccess time.Time
 	previousFailed := false
 	stateLost := false
 	batch := time.NewTicker(refreshBatch)
@@ -147,7 +164,7 @@ func (w *Watcher) Run(ctx context.Context) error {
 	for {
 		now := time.Now()
 		w.progress.Store(&now)
-		due := time.Since(lastSuccess) >= refreshInterval || previousFailed
+		due := time.Since(w.stats.LastSuccess) >= refreshInterval || previousFailed
 		select {
 		case <-w.changed:
 			due = true
@@ -159,24 +176,32 @@ func (w *Watcher) Run(ctx context.Context) error {
 			// complete publication after withdrawal before handing recovery
 			// to kubelet. Startup rebuilds the hooks before starting the GC.
 			lost := w.proxy && errors.Is(err, loader.ErrNativeServiceState)
-			if lost && stateLost && ctx.Err() == nil {
-				return fmt.Errorf("restart required after repeated Service state loss: %w", err)
+			if lost {
+				w.stats.StateErrors++
 			}
-			stateLost = lost
 			if err != nil {
+				w.stats.Failures++
 				if ctx.Err() == nil && !previousFailed {
 					w.logger.Error(err, "Service policy refresh failed", "kernelLease", policyLease)
 				}
 				previousFailed = true
 			} else {
-				if lastSuccess.IsZero() {
+				w.stats.Successes++
+				if w.stats.LastSuccess.IsZero() {
 					close(w.ready)
 				} else if previousFailed {
-					w.logger.Info("Service policy refresh recovered", "sinceLastRefresh", time.Since(lastSuccess))
+					w.stats.Recoveries++
+					w.logger.Info("Service policy refresh recovered", "sinceLastRefresh", time.Since(w.stats.LastSuccess))
 				}
 				previousFailed = false
-				lastSuccess = time.Now()
+				w.stats.LastSuccess = time.Now()
 			}
+			snapshot := w.stats
+			w.publishedStats.Store(&snapshot)
+			if lost && stateLost && ctx.Err() == nil {
+				return fmt.Errorf("restart required after repeated Service state loss: %w", err)
+			}
+			stateLost = lost
 		}
 		select {
 		case <-ctx.Done():
@@ -225,6 +250,7 @@ func (w *Watcher) reconcile(ctx context.Context) error {
 		// Never reuse the expired read context for local enforcement.
 		// Attempt every withdrawal even if one of the kernel updates fails.
 		w.installed = false
+		w.stats.Withdrawals++
 		var withdrawErr error
 		if w.replaceDirect != nil {
 			withdrawErr = w.replaceDirect(nil, 0)
@@ -241,6 +267,7 @@ func (w *Watcher) reconcile(ctx context.Context) error {
 		}
 		w.fenced = withdrawErr == nil
 		if withdrawErr != nil {
+			w.stats.WithdrawalErrors++
 			return errors.Join(err, fmt.Errorf("withdraw worker policy: %w", withdrawErr))
 		}
 		w.logger.Info("worker policy withdrawn", "reason", err.Error())
@@ -286,6 +313,7 @@ func (w *Watcher) refresh(ctx context.Context) error {
 		if readCtx.Err() != nil || w.datapath() != epoch {
 			return fmt.Errorf("cannot retry interrupted Service policy read: %w", err)
 		}
+		w.stats.ReadRetries++
 		input, err = w.read(readCtx)
 	}
 	if err != nil {

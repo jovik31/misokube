@@ -4,6 +4,7 @@
 import argparse
 from contextlib import ExitStack
 import json
+import re
 import select
 import subprocess
 import time
@@ -137,6 +138,92 @@ def check_dns_admission(before, after, tenant, client, dns, ports, *, held_flows
         raise RuntimeError(f"unexpected node accounting after DNS admission for {tenant}: {node}")
 
 
+def verify_metrics_worker(context, worker, nodes):
+    if not re.fullmatch("kind-misokube-[a-z0-9-]+", context):
+        raise ValueError("metrics require a disposable misokube-* kind context")
+    cluster = context.removeprefix("kind-")
+    local = set(subprocess.check_output(["kind", "get", "nodes", "--name", cluster], text=True, timeout=10).split())
+    if (worker not in local or local != {n["metadata"]["name"] for n in nodes}
+            or any(not name.startswith(cluster + "-") for name in local)):
+        raise ValueError("local kind nodes must match the selected host context")
+
+
+def check_quota_metrics(text, worker, tenants, state, resource, expected, held_flows):
+    # These series use only Kubernetes names and fixed resource/map labels.
+    # Require exact label sets regardless of Prometheus exposition order.
+    samples = {}
+    for line in text.splitlines():
+        match = re.fullmatch(r"misokube_service_(\w+)\{([^{}]+)\}\s+(\S+)", line)
+        if match:
+            name, labels, value = match.groups()
+            key = name, tuple(sorted(labels.split(",")))
+            if key in samples:
+                raise ValueError(f"duplicate Service metric {key}")
+            samples[key] = value
+
+    def metric(name, **labels):
+        labels["node"] = worker
+        key = name, tuple(sorted(f'{k}="{v}"' for k, v in labels.items()))
+        if key not in samples:
+            raise ValueError(f"missing Service metric {key}")
+        value = float(samples[key])
+        if not value.is_integer() or value < 0:
+            raise ValueError(f"invalid Service metric {key} = {value}")
+        return int(value)
+
+    def require(name, want, **labels):
+        got = metric(name, **labels)
+        if got != want:
+            raise ValueError(f"{name} {labels} = {got}, expected {want}")
+
+    require("lease_active", 1)
+    for collector in ("stats", "maps"):
+        require("collection_success", 1, collector=collector)
+    node, reserve = state["nodeQuota"], state["nodeInfrastructureReserve"]
+    capacity = metric("map_capacity", map="tc_svc_fwd")
+    entries = metric("map_entries", map="tc_svc_fwd")
+    if capacity < node["flowLimit"] + reserve["flowLimit"] or not held_flows <= entries <= capacity:
+        raise ValueError(f"unexpected tc_svc_fwd occupancy {entries}/{capacity}, holding {held_flows} flows")
+
+    # Stats, map counts and /daemon --service-status are separate reads.
+    # Only the saturated budget is exact. Other flows may expire meanwhile.
+    a, b = tenants
+    for kind, limit, drops in (("flows", "flowLimit", "flowDrops"),
+                               ("reservations", "reservationLimit", "reservationDrops")):
+        require("node_limit", node[limit], resource=kind)
+        require("node_reserve", reserve[limit], resource=kind)
+        if (metric("node_usage", resource=kind) < held_flows + 2
+                or metric("node_drops_total", resource=kind) < node[drops]):
+            raise ValueError(f"incomplete node accounting for {kind}")
+        for tenant in (a, b):
+            labels = {"tenant": tenant, "resource": kind}
+            require("tenant_limit", state["tenantLimits"][limit], **labels)
+            require("tenant_reserve", state["tenantInfrastructureReserve"][limit], **labels)
+            usage = metric("tenant_usage", **labels)
+            denied = metric("tenant_drops_total", **labels)
+            if usage < (held_flows + 2 if tenant == a else 1) or denied < state["tenantQuotas"][tenant][drops]:
+                raise ValueError(f"incomplete accounting for {tenant} {kind}: usage={usage}, drops={denied}")
+            if tenant == a and kind == resource and (usage != expected or denied == 0):
+                raise ValueError(f"expected {tenant} {kind} pressure at {expected}, got {usage} and {denied} drops")
+
+
+def wait_for_metrics(worker, port, tenants, state, resource, expected, held_flows):
+    # Stats update every five seconds and map occupancy every thirty.
+    deadline = time.monotonic() + 45
+    while True:
+        try:
+            text = subprocess.check_output(["docker", "exec", worker, "curl", "--noproxy", "*", "-fsS",
+                                            "--max-time", "5", f"http://127.0.0.1:{port}/metrics"],
+                                           text=True, timeout=10)
+            check_quota_metrics(text, worker, tenants, state, resource, expected, held_flows)
+            print(f"{worker} metrics confirmed {tenants[0]} usage of {expected} {resource} and admission drops", flush=True)
+            return
+        except (ValueError, subprocess.SubprocessError) as err:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"quota metrics did not converge on {worker}: {err}") from err
+            time.sleep(1)
+
+
 def check(args, cleanup):
     host = ["kubectl", "--context", args.context]
     platform = args.platform_namespace
@@ -162,6 +249,8 @@ def check(args, cleanup):
         raise RuntimeError("need two Ready workers assigned to both tenants")
     # Keep pressure off the first worker, used for the lab's external vCluster APIs.
     worker, backend = workers[-1], workers[0]
+    if args.metrics_port is not None:
+        verify_metrics_worker(args.context, worker, get("nodes")["items"])
     dns = get("service", "kube-dns", "-n", "kube-system")["spec"]["clusterIP"]
     api = get("service", "kubernetes", "-n", "default")["spec"]["clusterIP"]
 
@@ -285,6 +374,8 @@ def check(args, cleanup):
         answer = on_host("nslookup", "-type=A", "kubernetes.default.svc.cluster.local.", dns)
         if api not in answer.split():
             raise RuntimeError(f"host DNS did not return {api}: {answer}")
+        if args.metrics_port is not None:
+            wait_for_metrics(worker, args.metrics_port, args.tenants, with_dns, resource, used + 2, held_flows)
         print(f"{phase}: {a} saturated {resource} at {used}, fresh UDP/TCP DNS via {dns} returned {api}, "
               f"usage {with_dns['tenantQuotas'][a]}, established TCP/UDP survived, {b} accepted fresh TCP/UDP, "
               f"host DNS and lease healthy", flush=True)
@@ -297,10 +388,13 @@ if __name__ == "__main__":
     parser.add_argument("--platform-namespace", default="default")
     parser.add_argument("--tenants", nargs=2, default=("tenant-a", "tenant-b"))
     parser.add_argument("--restart-agent", action="store_true", help="replace only the pressure worker's NodeAgent")
+    parser.add_argument("--metrics-port", type=int, help="check the pressure worker's loopback Service metrics")
     parser.add_argument("--expect-reservation-limit", action="store_true",
                         help="rerun after UDP expiry while the previous run's ports are still reserved")
     args = parser.parse_args()
     if not args.context.startswith("kind-") or args.tenants[0] == args.tenants[1]:
         parser.error("use a disposable kind context and two distinct tenants")
+    if args.metrics_port is not None and not 1024 <= args.metrics_port <= 65535:
+        parser.error("--metrics-port must be between 1024 and 65535")
     with ExitStack() as stack:
         check(args, stack)

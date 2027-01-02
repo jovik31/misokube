@@ -19,6 +19,44 @@ func TestProbeFlags(t *testing.T) {
 	}
 }
 
+func TestServiceMetricsPortFlags(t *testing.T) {
+	oldArgs, oldFlags := os.Args, flag.CommandLine
+	t.Cleanup(func() { os.Args, flag.CommandLine = oldArgs, oldFlags })
+	t.Setenv("MISOKUBE_KUBE_PROXY_MODE", "none")
+	for _, tc := range []struct {
+		env  string
+		args []string
+		want uint16
+	}{
+		{"", nil, 0},
+		{"0", nil, 0},
+		{"9965", nil, 9965},
+		{"9965", []string{"--service-metrics-port=0"}, 0},
+		{"invalid", []string{"--service-metrics-port=1024"}, 1024},
+		{"9965", []string{"--service-metrics-port=65535"}, 65535},
+		{"9965", []string{"--kube-proxy-mode=iptables"}, 0},
+		{"bad", []string{"--kube-proxy-mode=nftables"}, 0},
+		{"9965", []string{"--kube-proxy-mode=auto"}, 0},
+		{"9965", []string{"--kube-proxy-mode="}, 0},
+	} {
+		t.Setenv("MISOKUBE_SERVICE_METRICS_PORT", tc.env)
+		os.Args = append([]string{"daemon"}, tc.args...)
+		flag.CommandLine = flag.NewFlagSet("daemon", flag.ContinueOnError)
+		if got, err := parseConfig().metricsPort(); err != nil || got != tc.want {
+			t.Errorf("env %q args %v: got %d, %v, want %d", tc.env, tc.args, got, err, tc.want)
+		}
+	}
+}
+
+func TestServiceMetricsPortRejectsInvalidNativeSettings(t *testing.T) {
+	for _, raw := range []string{"1", "1023", "65536", "-1", "+9965", "00", "09965", " 9965", "9965 ", "127.0.0.1:9965", "bad"} {
+		cfg := config{kubeProxyMode: "none", serviceMetricsPort: raw}
+		if port, err := cfg.metricsPort(); err == nil || port != 0 {
+			t.Errorf("invalid metrics port %q: got %d, %v", raw, port, err)
+		}
+	}
+}
+
 func TestServiceTenantLimitFlags(t *testing.T) {
 	oldArgs, oldFlags := os.Args, flag.CommandLine
 	t.Cleanup(func() { os.Args, flag.CommandLine = oldArgs, oldFlags })

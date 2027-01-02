@@ -57,3 +57,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends libbpf-dev clang
       - run: make lint-bpf
       - run: make lint-dockerfiles
+      - name: Validate Prometheus rules and dashboard queries
+        run: |
+          # Extract promtool without installing or starting a Prometheus service.
+          (cd "$RUNNER_TEMP" && apt-get download prometheus && dpkg-deb -x prometheus_*.deb prom)
+          PATH="$RUNNER_TEMP/prom/usr/bin:$PATH" python3 hack/ci/test-monitoring.py

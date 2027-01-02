@@ -14,7 +14,7 @@ export MISOKUBE_POD_CIDR=10.244.0.0/16
 export VCLUSTER_HOST_API_IP=10.80.1.10
 export VCLUSTER_EXTERNAL_HOST=vclusters.example.invalid
 unset MISOKUBE_HELM_CHART MISOKUBE_IMAGES_FILE MISOKUBE_IMAGE_PULL_SECRET MISOKUBE_RELEASE_SHA256 MISOKUBE_KUBE_PROXY_MODE
-unset MISOKUBE_SERVICE_TENANT_FLOW_LIMIT MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT
+unset MISOKUBE_SERVICE_TENANT_FLOW_LIMIT MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT MISOKUBE_SERVICE_METRICS_PORT
 # Reject reserved names and namespace collisions before contacting the API.
 for tenant in system blue; do
     status=0
@@ -64,15 +64,19 @@ grep -q 'VCLUSTER_HOST_API_IP: "192.0.2.10"' "$work/example.yaml"
 for proxy in iptables nftables none; do
     helm template misokube "$chart" --namespace misokube-system -f "$work/helm-values.yaml" \
         --set-string "bootstrap=automatic,network.kubeProxyMode=$proxy" --is-upgrade > "$work/$proxy.yaml"
+    helm template misokube "$chart" --namespace misokube-system -f "$work/helm-values.yaml" \
+        --set-string "bootstrap=automatic,network.kubeProxyMode=$proxy" --is-upgrade \
+        --set network.serviceMetricsPort=1024 > "$work/$proxy-metrics.yaml"
 done
 helm template misokube "$chart" --namespace misokube-system -f "$work/legacy.yaml" \
     --set-string "bootstrap=automatic,network.kubeProxyMode=none" > "$work/none-fresh.yaml"
-MISOKUBE_KUBE_PROXY_MODE=none make render-production > "$work/none-install.yaml"
+MISOKUBE_KUBE_PROXY_MODE=none MISOKUBE_SERVICE_METRICS_PORT=0 make render-production > "$work/none-install.yaml"
 MISOKUBE_KUBE_PROXY_MODE=none MISOKUBE_HELM_CHART="$chart" make render-helm > "$work/none-helm.yaml"
 python3 hack/install/check-chart-parity.py "$work/none-install.yaml" "$work/none-helm.yaml"
 (
     export MISOKUBE_KUBE_PROXY_MODE=none
     export MISOKUBE_SERVICE_TENANT_FLOW_LIMIT=65535 MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT=131071
+    export MISOKUBE_SERVICE_METRICS_PORT=65535
     make render-production > "$work/none-install-custom.yaml"
     MISOKUBE_HELM_CHART="$chart" make render-helm > "$work/none-helm-custom.yaml"
     python3 hack/install/check-chart-parity.py "$work/none-install-custom.yaml" "$work/none-helm-custom.yaml"
@@ -135,11 +139,21 @@ for profile in ("example", "iptables", "nftables", "none", "none-fresh", "none-i
                 expected["MISOKUBE_KUBE_PROXY_MODE"] = "none"
                 expected["MISOKUBE_SERVICE_TENANT_FLOW_LIMIT"] = "65535" if profile.endswith("-custom") else "8192"
                 expected["MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT"] = "131071" if profile.endswith("-custom") else "16384"
+                if profile.endswith("-custom"):
+                    expected["MISOKUBE_SERVICE_METRICS_PORT"] = "65535"
         actual = [(v["name"], v["value"]) for v in workloads[name]["env"]
-                  if v["name"] in direct_api or v["name"] == "MISOKUBE_KUBE_PROXY_MODE"
+                  if v["name"] in direct_api or v["name"] in ("MISOKUBE_KUBE_PROXY_MODE", "MISOKUBE_SERVICE_METRICS_PORT")
                   or v["name"].startswith("MISOKUBE_SERVICE_TENANT_")]
         if sorted(actual) != sorted(expected.items()):
             sys.exit(f"Unexpected {profile} bootstrap settings in {name}: {actual}")
+    if profile in ("iptables", "nftables", "none"):
+        # Compare every object to catch a new Service or published host port.
+        with (Path(sys.argv[1]) / f"{profile}-metrics.yaml").open() as manifest:
+            metrics = [item for item in yaml.safe_load_all(manifest) if item]
+        if mode == "none":
+            daemon["env"].append({"name": "MISOKUBE_SERVICE_METRICS_PORT", "value": "1024"})
+        if metrics != items:
+            sys.exit(f"Unexpected metrics changes in {profile}")
 PY
 for secret in "" "misokube-dockerhub"; do
     MISOKUBE_IMAGE_PULL_SECRET="$secret" make render-production > "$work/misokube.yaml"
@@ -166,6 +180,16 @@ reject() {
 reject --namespace default
 reject --namespace misokube-system --set-string bootstrap=unknown
 reject --namespace misokube-system --set-string network.kubeProxyMode=ipvs
+reject --namespace misokube-system --set network.kubeProxyMode=none --set-string network.serviceMetricsPort=1024
+for port in -1 1 1023 65536 01024 1234.5 true bad; do
+    reject --namespace misokube-system --set "network.kubeProxyMode=none,network.serviceMetricsPort=$port"
+    if MISOKUBE_KUBE_PROXY_MODE=none MISOKUBE_SERVICE_METRICS_PORT="$port" \
+        bash hack/install/production.sh render > "$work/rejected" 2>&1; then
+        echo "Installer accepted invalid Service metrics port $port" >&2
+        exit 1
+    fi
+    grep -Fq 'MISOKUBE_SERVICE_METRICS_PORT' "$work/rejected"
+done
 for limits in "0 1" "1 0" "65536 131071" "1 131072" "2 1" "too-many 4" "1 1.5"; do
     read -r flows reservations <<< "$limits"
     reject --namespace misokube-system --set network.kubeProxyMode=none \

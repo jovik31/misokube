@@ -1,8 +1,8 @@
 package loader
 
 import (
-	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -75,14 +75,8 @@ func WriteServiceStatus(w io.Writer) error {
 		{"tc_svc_fwd", s.readFlows},
 		{"tc_svc_lease", s.readLease},
 	} {
-		m, err := ebpf.LoadPinnedMap(tcPinRoot+"/"+reader.name, &ebpf.LoadPinOptions{ReadOnly: true})
-		if err != nil {
-			return fmt.Errorf("open %s: %w", reader.name, err)
-		}
-		err = reader.read(m)
-		m.Close()
-		if err != nil {
-			return fmt.Errorf("read %s: %w", reader.name, err)
+		if err := readServicePin(context.Background(), reader.name, reader.read); err != nil {
+			return err
 		}
 	}
 	return json.NewEncoder(w).Encode(s)
@@ -93,35 +87,23 @@ func (s *serviceStatus) readLimits(m *ebpf.Map) error {
 }
 
 func (s *serviceStatus) readQuotas(m *ebpf.Map) error {
+	var metrics ServiceMetrics
+	if err := metrics.readQuotas(context.Background(), m); err != nil {
+		return err
+	}
 	s.TenantQuotas = make(map[string]tenantQuotaStatus)
-	s.TenantReserve = serviceTenantLimits{Flows: serviceInfraFlowReserve, Reservations: serviceInfraReservationReserve}
-	s.NodeReserve = serviceTenantLimits{Flows: serviceNodeInfraFlowReserve, Reservations: 2 * serviceNodeInfraFlowReserve}
-	s.NodeQuota.serviceTenantLimits = serviceTenantLimits{Flows: serviceNodeFlowLimit, Reservations: serviceNodeReservationLimit}
-	var name [64]byte
-	var usage serviceTenantUsage
-	it := m.Iterate()
-	for it.Next(&name, &usage) {
-		if name == [64]byte{} {
-			s.NodeQuota.serviceTenantUsage = usage
-			continue
-		}
-		tenant := string(bytes.TrimRight(name[:], "\x00"))
+	s.TenantReserve, s.NodeReserve = metrics.TenantReserve, metrics.NodeReserve
+	s.NodeQuota = tenantQuotaStatus{metrics.NodeLimits, metrics.NodeQuota}
+	for tenant, usage := range metrics.TenantQuotas {
 		s.TenantQuotas[tenant] = tenantQuotaStatus{s.TenantLimits, usage}
 	}
-	return it.Err()
+	return nil
 }
 
 func (s *serviceStatus) readLease(m *ebpf.Map) error {
-	var expires uint64
-	if err := m.Lookup(uint32(0), &expires); err != nil {
-		return err
-	}
-	var now unix.Timespec
-	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &now); err != nil {
-		return err
-	}
-	s.LeaseActive = uint64(now.Nano()) < expires
-	return nil
+	remaining, err := readServiceLease(m)
+	s.LeaseActive = remaining > 0
+	return err
 }
 
 func (s *serviceStatus) readCounters(m *ebpf.Map) error {

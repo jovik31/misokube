@@ -20,6 +20,8 @@ network:
   # Reservations include retired translations during their quiet period.
   serviceTenantFlowLimit: 8192
   serviceTenantReservationLimit: 16384
+  # With kubeProxyMode none, serve /metrics on node loopback only. Zero disables it.
+  serviceMetricsPort: 0
   # Cluster-wide IPv4 range for Pods from the host network configuration.
   clusterPodCIDR: ""
   # IPv4 address of the host Kubernetes API on TCP 6443, without the port.

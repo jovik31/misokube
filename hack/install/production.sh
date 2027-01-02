@@ -23,6 +23,12 @@ case "${MISOKUBE_KUBE_PROXY_MODE:-auto}" in
             echo 'MISOKUBE_SERVICE_TENANT_FLOW_LIMIT must be 1..65535 and MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT must be between that value and 131071' >&2
             exit 2
         fi
+        metrics_port=${MISOKUBE_SERVICE_METRICS_PORT:-0}
+        if [[ ! $metrics_port =~ ^(0|[1-9][0-9]{3,4})$ ]] ||
+            (( metrics_port != 0 && (metrics_port < 1024 || metrics_port > 65535) )); then
+            echo 'MISOKUBE_SERVICE_METRICS_PORT must be 0 (disabled) or 1024..65535' >&2
+            exit 2
+        fi
         ;;
     *) echo 'MISOKUBE_KUBE_PROXY_MODE must be auto, iptables, nftables or none' >&2; exit 2 ;;
 esac
@@ -114,6 +120,9 @@ if [[ "$mode" == render-helm || "$mode" == install-helm ]]; then
     )
     if [[ ${MISOKUBE_KUBE_PROXY_MODE:-auto} == none ]]; then
         options+=(--set "network.serviceTenantFlowLimit=$flows,network.serviceTenantReservationLimit=$reservations")
+        if (( metrics_port )); then
+            options+=(--set "network.serviceMetricsPort=$metrics_port")
+        fi
     fi
     # Check the package and values before writing any bootstrap resources.
     helm template misokube "$chart" --include-crds "${options[@]}" > "$stage/rendered.yaml"
@@ -233,6 +242,13 @@ if [[ ${MISOKUBE_KUBE_PROXY_MODE:-auto} == none ]]; then
           failureThreshold: 3
           terminationGracePeriodSeconds: 2
 EOF
+    if (( metrics_port )); then
+        cat >> "$stage/kustomization.yaml" <<EOF
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: MISOKUBE_SERVICE_METRICS_PORT, value: "$metrics_port"}
+EOF
+    fi
 fi
 
 if [[ -n ${MISOKUBE_IMAGE_PULL_SECRET:-} ]]; then

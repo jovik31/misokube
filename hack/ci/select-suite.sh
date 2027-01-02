@@ -35,7 +35,7 @@ case "$1" in
                 # The smoke cluster uses kube-proxy. Changes to the native
                 # hooks or their policy compiler need the proxy-free jobs.
                 pkg/ebpf/bpf/*.c|pkg/ebpf/bpf/*.h|pkg/ebpf/loader/service_*.go|pkg/ebpf/loader/*native_x86_bpfel.*|\
-                internal/servicepolicy/*.go|cmd/daemon/*.go|internal/cniserver/*.go|pkg/wire/*.go|\
+                internal/servicepolicy/*.go|internal/servicemetrics/*.go|cmd/daemon/*.go|internal/cniserver/*.go|pkg/wire/*.go|\
                 internal/nodewatcher/*.go|internal/podwatcher/*.go|\
                 .github/workflows/ci.yml|.github/workflows/e2e.yml|.github/workflows/release-rehearsal.yml|\
                 .github/workflows/publish.yml|.github/workflows/verify-release.yml|.github/actions/cluster-tools/*|\
@@ -45,6 +45,7 @@ case "$1" in
                 hack/e2e/kind_egress.py|hack/e2e/service_status.py|hack/e2e/kind-tenant-quota.py|\
                 hack/e2e/kind-agent-resilience.py|hack/e2e/kind_echo.py|\
                 hack/install/preflight.sh|internal/bootstrap/checks.go|charts/misokube/templates/bootstrap.yaml|\
+                hack/install/production.sh|charts/misokube/templates/platform.yaml|\
                 hack/e2e/kind-vcluster-restore.sh|hack/e2e/vcluster-*.py|hack/e2e/service-policy.py|\
                 hack/e2e/release-images.sh|config/cluster/kind_cluster_release.yaml)
                     suite=full; owner=both; break ;;

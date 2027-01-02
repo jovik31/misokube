@@ -75,7 +75,7 @@ func TestIntegrationServiceSelectorPin(t *testing.T) {
 	if err := CheckServiceSelectors(); err == nil {
 		t.Fatal("accepted a missing ClientIP affinity pin")
 	}
-	previous := activeSelectorID
+	previous := activeSelectors.Load().id
 	if err := ReplaceServiceSelectors([]ServiceFrontend{}, nil); err == nil {
 		t.Fatal("unexpected success with lost ClientIP affinity pin")
 	}

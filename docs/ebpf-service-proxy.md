@@ -294,6 +294,12 @@ do not cover affinity entries, direct-traffic return grants or selector rows.
 
 ## Inspect a node
 
+To monitor lease health, recovery events, map occupancy and quota
+pressure over time, export `MISOKUBE_SERVICE_METRICS_PORT=9965` before
+`make kind-e2e`. [NodeAgent metrics](../examples/monitoring/README.md)
+are available on each node's loopback interface. For individual flows,
+use `/daemon --service-status`.
+
 In kind, select the agent on the affected node. Use `default` for the local
 make deployment or `misokube-system` for Helm.
 
@@ -411,6 +417,8 @@ To exercise quota isolation, start a separate disposable lab with small limits.
 The test fills one tenant's budget, checks established sockets and new
 connections for the second tenant, and requires fresh UDP and TCP DNS
 answers for the saturated tenant. It repeats after a worker agent restart.
+To check the worker's metrics against the pinned counters as well, export
+`MISOKUBE_SERVICE_METRICS_PORT=9965` before running these commands.
 
 ```bash
 export KIND_CLUSTER_NAME=misokube-quota
@@ -428,7 +436,8 @@ expire, about 135 seconds after the first run. Confirm in
 `--service-status` that more than 32 reservations are still held and
 the flow count is near zero. During that hold run
 `python3 hack/e2e/kind-tenant-quota.py --context "kind-$KIND_CLUSTER_NAME" --expect-reservation-limit`.
-Unset both overrides before using normal limits in a new lab.
+Append `--metrics-port 9965` if you enabled metrics on that port.
+Unset both tenant limit overrides to restore the defaults in a new lab.
 
 For Helm and two real vClusters, use a clean checkout with Helm and
 Docker Buildx in addition to the tools above. The release test creates

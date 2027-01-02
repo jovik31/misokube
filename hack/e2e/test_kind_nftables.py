@@ -214,6 +214,25 @@ esac
         env = daemon["spec"]["template"]["spec"]["containers"][0]["env"]
         self.assertEqual([e["value"] for e in env if e["name"].startswith("MISOKUBE_SERVICE_TENANT_")], ["1", "1"])
 
+    def test_proxy_free_metrics_port_is_optional_and_validated_before_bootstrap(self):
+        args = self.proxy_free_apply_args()
+        for port in ("-1", "1", "1023", "65536", "01024", "1234.5", "true", "bad"):
+            with self.subTest(port=port):
+                result = self.make(*args, MISOKUBE_SERVICE_METRICS_PORT=port)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("MISOKUBE_SERVICE_METRICS_PORT", result.stderr)
+                for step in ("installed", "storage", "applied"):
+                    self.assertFalse((self.work / step).exists(), step)
+        for port in ("0", "1024", "65535"):
+            with self.subTest(port=port):
+                result = self.make(*args, MISOKUBE_SERVICE_METRICS_PORT=port)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                items = list(yaml.safe_load_all((self.work / "applied").read_text()))
+                daemon = next(item for item in items if item["kind"] == "DaemonSet")
+                env = daemon["spec"]["template"]["spec"]["containers"][0]["env"]
+                expected = [] if port == "0" else [port]
+                self.assertEqual([e["value"] for e in env if e["name"] == "MISOKUBE_SERVICE_METRICS_PORT"], expected)
+
     def test_agent_restart_requires_an_explicit_proxy_free_kind_test(self):
         for context, flags in (("kind-lab", []), ("production", ["--ebpf"])):
             with self.subTest(context=context):

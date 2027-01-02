@@ -168,6 +168,68 @@ func TestNativeRefreshRetriesOnlyTransientSnapshots(t *testing.T) {
 	}
 }
 
+func TestPolicyStatsTrackCompletedRefreshes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var reads int
+		g := &testPolicyGuard{replace: func(context.Context, Policy) error {
+			if reads == 3 {
+				return errors.New("withdrawal failed")
+			}
+			return nil
+		}}
+		w := newRecoveryWatcher(t, g, func(context.Context) (policyInputs, error) {
+			reads++
+			switch reads {
+			case 1:
+				return policyInputs{}, &retryableSnapshotRead{cause: syscall.ECONNRESET, delay: refreshBatch / 2}
+			case 3, 4, 5:
+				return policyInputs{}, errors.New("API unavailable")
+			}
+			return policyInputs{}, nil
+		})
+		check := func(want PolicyStats) {
+			t.Helper()
+			synctest.Wait()
+			if got := w.Stats(); got != want {
+				t.Fatalf("after %d reads: stats %+v, want %+v", reads, got, want)
+			}
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- w.Run(ctx) }()
+		check(PolicyStats{}) // The first refresh is still waiting for its retry.
+		time.Sleep(refreshBatch / 2)
+		want := PolicyStats{Successes: 1, ReadRetries: 1, LastSuccess: time.Now()}
+		check(want)
+
+		// During the outage, retry the failed withdrawal once. A worker
+		// already fenced reports each failure without withdrawing again.
+		w.changed <- struct{}{}
+		time.Sleep(refreshBatch / 2)
+		want.Failures, want.Withdrawals, want.WithdrawalErrors = 1, 1, 1
+		check(want)
+		time.Sleep(refreshBatch)
+		want.Failures, want.Withdrawals = 2, 2
+		check(want)
+		time.Sleep(refreshBatch)
+		want.Failures++
+		check(want)
+
+		time.Sleep(refreshBatch)
+		want.Successes, want.Recoveries, want.LastSuccess = 2, 1, time.Now()
+		check(want)
+		w.changed <- struct{}{}
+		time.Sleep(refreshBatch)
+		want.Successes, want.LastSuccess = 3, time.Now()
+		check(want)
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestNativeStateFailureRequiresRepeatedLocalFault(t *testing.T) {
 	for _, persistent := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
@@ -195,7 +257,11 @@ func TestNativeStateFailureRequiresRepeatedLocalFault(t *testing.T) {
 			if reads != 3 {
 				t.Fatalf("expected one retry after withdrawal, got %d reads", reads)
 			}
+			stats := w.Stats()
 			if persistent {
+				if stats.Successes != 1 || stats.Failures != 2 || stats.StateErrors != 2 || stats.Withdrawals != 2 || stats.Recoveries != 0 {
+					t.Fatalf("incorrect final stats before restart: %+v", stats)
+				}
 				select {
 				case err := <-done:
 					if !errors.Is(err, loader.ErrNativeServiceState) || withdrawals != 2 || w.AttachmentEpoch() != 0 {
@@ -205,6 +271,9 @@ func TestNativeStateFailureRequiresRepeatedLocalFault(t *testing.T) {
 					t.Fatal("permanent hook loss did not stop the watcher")
 				}
 			} else {
+				if stats.Successes != 2 || stats.Failures != 1 || stats.StateErrors != 1 || stats.Withdrawals != 1 || stats.Recoveries != 1 {
+					t.Fatalf("incorrect stats after local recovery: %+v", stats)
+				}
 				if w.AttachmentEpoch() == 0 || withdrawals != 1 {
 					t.Fatal("failed to recover transient state loss")
 				}

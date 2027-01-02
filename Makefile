@@ -342,7 +342,9 @@ kind-ebpf-egress-test: kind-cluster-check ## Verify TCP and UDP Pod masquerading
 
 .PHONY: kind-ebpf-quota-test
 kind-ebpf-quota-test: kind-cluster-check ## Fill a small tenant quota in a disposable proxy-free kind lab and replace one agent
-	python3 hack/e2e/kind-tenant-quota.py --context "kind-$(KIND_CLUSTER_NAME)" --restart-agent
+	@args=(); if [[ $${MISOKUBE_SERVICE_METRICS_PORT:-0} != 0 ]]; then \
+		args+=(--metrics-port "$$MISOKUBE_SERVICE_METRICS_PORT"); fi; \
+	python3 hack/e2e/kind-tenant-quota.py --context "kind-$(KIND_CLUSTER_NAME)" --restart-agent "$${args[@]}"
 
 .PHONY: kind-ebpf-resilience-test
 kind-ebpf-resilience-test: kind-cluster-check ## Pause one worker agent and remove its Service route during multi-tenant traffic in a disposable kind lab

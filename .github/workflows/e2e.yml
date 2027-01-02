@@ -18,6 +18,7 @@ jobs:
     timeout-minutes: 30
     env:
       MISOKUBE_KUBE_PROXY_MODE: none
+      MISOKUBE_SERVICE_METRICS_PORT: "9965"
       KIND_CLUSTER_NAME: misokube-ebpf
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -16,6 +16,7 @@ import (
 	"github/misokube/internal/podnetwork"
 	"github/misokube/internal/podwatcher"
 	"github/misokube/internal/policyhealth"
+	"github/misokube/internal/servicemetrics"
 	"github/misokube/internal/servicepolicy"
 	"github/misokube/pkg/ebpf/loader"
 	tenantclient "github/misokube/pkg/generated/clientset/versioned"
@@ -36,6 +37,10 @@ import (
 
 func run(ctx context.Context, cfg config, logger klog.Logger) error {
 	if err := cfg.configureServiceProxy(); err != nil {
+		return err
+	}
+	metricsPort, err := cfg.metricsPort()
+	if err != nil {
 		return err
 	}
 	if cfg.nodeName == "" {
@@ -345,7 +350,12 @@ func run(ctx context.Context, cfg config, logger klog.Logger) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if cfg.kubeProxyMode == "none" {
-		go collectServiceFlows(runCtx, logger)
+		var metrics *servicemetrics.Exporter
+		if metricsPort != 0 {
+			metrics = servicemetrics.New(cfg.nodeName, serviceWatcher.Stats, live)
+			go metrics.Run(runCtx, metricsPort, logger)
+		}
+		go collectServiceFlows(runCtx, logger, metrics)
 	}
 
 	// The watchers registered their handlers before the shared informer factory starts.
@@ -552,7 +562,7 @@ func ipv4LastAddr(prefix netip.Prefix) netip.Addr {
 
 // The datapath enforces timeouts even while the agent is down. Periodic
 // collection recovers idle capacity independently of policy changes.
-func collectServiceFlows(ctx context.Context, logger klog.Logger) {
+func collectServiceFlows(ctx context.Context, logger klog.Logger, metrics *servicemetrics.Exporter) {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -560,7 +570,11 @@ func collectServiceFlows(ctx context.Context, logger klog.Logger) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := loader.CollectNativeServices(); err != nil {
+			err := loader.CollectNativeServices()
+			if metrics != nil {
+				metrics.RecordGC(err)
+			}
+			if err != nil {
 				logger.Error(err, "Service flow collection failed")
 			}
 		}

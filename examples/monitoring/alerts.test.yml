@@ -1,0 +1,136 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 15s
+
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'up{job="misokube-nodeagent",instance="local"}'
+        values: '0x4 1'
+      - series: 'up{job="unrelated"}'
+        values: '0x5'
+      - series: 'misokube_service_collection_success{node="a",collector="maps"}'
+        values: '0x4 1'
+      - series: 'misokube_service_collection_success{node="a",collector="stats"}'
+        values: '1x5'
+      - series: 'misokube_service_lease_active{node="a"}'
+        values: '1 0 0 1x2'
+      - series: 'misokube_service_policy_last_success_timestamp_seconds{node="a"}'
+        values: '0x4 75'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: MisoKubeServiceLeaseInactive
+        exp_alerts:
+          - exp_labels: {node: a, severity: critical}
+            exp_annotations:
+              summary: Native Service lease is inactive on a
+      - eval_time: 45s
+        alertname: MisoKubeServiceLeaseInactive
+        exp_alerts: []
+      - eval_time: 45s
+        alertname: MisoKubeServicePolicyStale
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: MisoKubeServicePolicyStale
+        exp_alerts:
+          - exp_labels: {node: a, severity: warning}
+            exp_annotations:
+              summary: Service policy refresh is overdue on a
+      - eval_time: 1m
+        alertname: MisoKubeServiceExporterDown
+        exp_alerts:
+          - exp_labels: {job: misokube-nodeagent, instance: local, severity: critical}
+            exp_annotations:
+              summary: Cannot scrape the Service agent on local
+      - eval_time: 1m
+        alertname: MisoKubeServiceCollectionFailed
+        exp_alerts:
+          - exp_labels: {node: a, collector: maps, severity: warning}
+            exp_annotations:
+              summary: Incomplete or stale maps data on a
+      - eval_time: 1m15s
+        alertname: MisoKubeServiceCollectionFailed
+        exp_alerts: []
+      - eval_time: 1m15s
+        alertname: MisoKubeServiceExporterDown
+        exp_alerts: []
+      - eval_time: 1m15s
+        alertname: MisoKubeServicePolicyStale
+        exp_alerts: []
+
+  - interval: 15s
+    input_series:
+      - series: 'misokube_service_map_entries{node="a",map="tc_svc_fwd"}'
+        values: '91x20 80'
+      - series: 'misokube_service_map_capacity{node="a",map="tc_svc_fwd"}'
+        values: '100x21'
+      - series: 'misokube_service_map_entries{node="b",map="tc_svc_fwd"}'
+        values: '90x21'
+      - series: 'misokube_service_map_capacity{node="b",map="tc_svc_fwd"}'
+        values: '100x21'
+      - series: 'misokube_service_tenant_drops_total{node="a",tenant="blue",resource="flows"}'
+        values: '4 0 0 2x24'
+      - series: 'misokube_service_tenant_drops_total{node="a",tenant="green",resource="flows"}'
+        values: '8x27'
+      - series: 'misokube_service_node_drops_total{node="a",resource="reservations"}'
+        values: '0x2 1x24'
+      - series: 'misokube_service_policy_events_total{node="a",event="withdrawal_error"}'
+        values: '0x2 1x24'
+      - series: 'misokube_service_policy_events_total{node="a",event="recovered"}'
+        values: '0x2 1x24'
+      - series: 'misokube_service_gc_runs_total{node="a",result="error"}'
+        values: '0x2 1x24'
+      - series: 'misokube_service_agent_start_time_seconds{node="a"}'
+        values: '0 15 15 45x24'
+    alert_rule_test:
+      - eval_time: 4m45s
+        alertname: MisoKubeServiceMapPressure
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: MisoKubeServiceMapPressure
+        exp_alerts:
+          - exp_labels: {node: a, map: tc_svc_fwd, severity: warning}
+            exp_annotations:
+              summary: Service map tc_svc_fwd above 90% on a
+      - eval_time: 5m15s
+        alertname: MisoKubeServiceMapPressure
+        exp_alerts: []
+      - eval_time: 30s
+        alertname: MisoKubeServiceTenantDrops
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: MisoKubeServiceTenantDrops
+        exp_alerts:
+          - exp_labels: {node: a, tenant: blue, resource: flows, severity: warning}
+            exp_annotations:
+              summary: blue hit the flows limit on a
+      - eval_time: 6m
+        alertname: MisoKubeServiceTenantDrops
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: MisoKubeServiceNodeDrops
+        exp_alerts:
+          - exp_labels: {node: a, resource: reservations, severity: warning}
+            exp_annotations:
+              summary: Combined tenant reservations limit reached on a
+      - eval_time: 1m
+        alertname: MisoKubeServiceStateError
+        exp_alerts:
+          - exp_labels: {node: a, event: withdrawal_error, severity: warning}
+            exp_annotations:
+              summary: Service policy withdrawal_error on a
+      - eval_time: 1m
+        alertname: MisoKubeServiceGCFailed
+        exp_alerts:
+          - exp_labels: {node: a, result: error, severity: warning}
+            exp_annotations:
+              summary: Service flow cleanup failed on a
+      - eval_time: 30s
+        alertname: MisoKubeServiceAgentRestarting
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: MisoKubeServiceAgentRestarting
+        exp_alerts:
+          - exp_labels: {node: a, severity: warning}
+            exp_annotations:
+              summary: Service agent restarted repeatedly on a

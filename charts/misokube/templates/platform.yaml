@@ -49,6 +49,9 @@
                 (dict "name" "MISOKUBE_KUBE_PROXY_MODE" "value" "none")
                 (dict "name" "MISOKUBE_SERVICE_TENANT_FLOW_LIMIT" "value" (toString $flows))
                 (dict "name" "MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT" "value" (toString $reservations)))) -}}
+            {{- with int (default 0 $.Values.network.serviceMetricsPort) -}}
+              {{- $_ := set $container "env" (append $container.env (dict "name" "MISOKUBE_SERVICE_METRICS_PORT" "value" (toString .))) -}}
+            {{- end -}}
           {{- end -}}
         {{- end -}}
       {{- end -}}

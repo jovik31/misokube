@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"sync/atomic"
 
 	"github.com/cilium/ebpf"
 	"golang.org/x/sys/unix"
@@ -96,9 +97,15 @@ var serviceAffinity = tcMapPin{
 	},
 }
 
-// Protected by tcLoadMu. Checking the ID requires no additional handle or
-// BPF_MAP_GET_FD_BY_ID privileges.
-var activeSelectorID ebpf.MapID
+// Selector maps are immutable after publication. Publish their identity and
+// row count together so monitoring can verify the active snapshot without
+// holding tcLoadMu or needing BPF_MAP_GET_FD_BY_ID privileges.
+type selectorPublication struct {
+	id      ebpf.MapID
+	entries uint32
+}
+
+var activeSelectors atomic.Pointer[selectorPublication]
 
 func addServiceSelectorsReplacement(opts *ebpf.CollectionOptions) (*ebpf.Map, error) {
 	m, err := serviceSelectors.open(true)
@@ -137,7 +144,7 @@ func ReplaceServiceSelectors(frontends []ServiceFrontend, members []ServiceMembe
 	}
 	id, err := publishServiceSelectors(outer, rows)
 	if err == nil {
-		activeSelectorID = id
+		activeSelectors.Store(&selectorPublication{id, uint32(len(rows))})
 	}
 	return err
 }
@@ -156,8 +163,12 @@ func CheckServiceSelectors() error {
 	if err := outer.Lookup(uint32(0), &id); err != nil {
 		return fmt.Errorf("lookup active Service selectors: %w", err)
 	}
-	if id == 0 || id != activeSelectorID {
-		return fmt.Errorf("service selector snapshot changed: got ID %d, want %d", id, activeSelectorID)
+	var expected ebpf.MapID
+	if current := activeSelectors.Load(); current != nil {
+		expected = current.id
+	}
+	if id == 0 || id != expected {
+		return fmt.Errorf("service selector snapshot changed: got ID %d, want %d", id, expected)
 	}
 	cache, err := serviceAffinity.open(false)
 	if err != nil {

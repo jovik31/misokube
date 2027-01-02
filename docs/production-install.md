@@ -116,6 +116,13 @@ per tenant, subject to [node limits](ebpf-service-proxy.md#dns-and-api-capacity)
 in Helm or use `MISOKUBE_SERVICE_TENANT_FLOW_LIMIT` and
 `MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT` with the installer.
 
+In `none` mode, set `network.serviceMetricsPort` in Helm or
+`MISOKUBE_SERVICE_METRICS_PORT` with the installer to an unused port
+from 1024 through 65535 to enable Prometheus metrics on each node's
+`127.0.0.1`. The default `0` disables the listener. The
+[monitoring example](../examples/monitoring/README.md) includes a
+local scrape configuration, alert rules and a Grafana dashboard.
+
 An omitted or empty mode in Kubernetes' own proxy configuration means
 iptables. An explicit mode mismatch or unsupported proxy fails preflight.
 If kube-proxy specifies a nonempty `clusterCIDR`, it must match the host

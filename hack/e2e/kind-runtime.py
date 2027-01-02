@@ -19,15 +19,19 @@ def main():
     if not args.context.startswith("kind-") or os.getenv("MISOKUBE_KUBE_PROXY_MODE") != "none":
         parser.error("Use a kind context and MISOKUBE_KUBE_PROXY_MODE=none")
 
-    def limit(name, default, minimum, maximum):
+    def limit(name, default, minimum, maximum, *, allow_disabled=False):
         value = os.getenv(name) or str(default)
+        if allow_disabled and value == "0":
+            return None
         if (not value.isascii() or not value.isdecimal() or value.startswith("0")
                 or len(value) > len(str(maximum)) or not minimum <= int(value) <= maximum):
-            parser.error(f"{name} must be between {minimum} and {maximum}")
+            disabled = "0 (disabled) or " if allow_disabled else ""
+            parser.error(f"{name} must be {disabled}between {minimum} and {maximum}")
         return {"name": name, "value": value}
 
     flows = limit("MISOKUBE_SERVICE_TENANT_FLOW_LIMIT", 8192, 1, 65535)
     reservations = limit("MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT", 16384, int(flows["value"]), 131071)
+    metrics = limit("MISOKUBE_SERVICE_METRICS_PORT", 0, 1024, 65535, allow_disabled=True)
     objects = list(yaml.safe_load_all(args.manifest.read_text()))
     containers = {container["name"]: container for obj in objects
                   if obj and obj["kind"] in ("DaemonSet", "Deployment")
@@ -61,6 +65,8 @@ def main():
             {"name": "KUBERNETES_SERVICE_PORT", "value": port},
         ])
     daemon.extend([{"name": "MISOKUBE_KUBE_PROXY_MODE", "value": "none"}, flows, reservations])
+    if metrics:
+        daemon.append(metrics)
     for probe, failures in (("startupProbe", 36), ("livenessProbe", 3)):
         containers["daemon"][probe] = {
             "exec": {"command": ["/daemon", "--check-live"]}, "periodSeconds": 5, "timeoutSeconds": 2,

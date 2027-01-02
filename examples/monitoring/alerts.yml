@@ -1,0 +1,68 @@
+groups:
+  - name: misokube-native-services
+    rules:
+      - alert: MisoKubeServiceExporterDown
+        expr: up{job="misokube-nodeagent"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Cannot scrape the Service agent on {{ $labels.instance }}'
+      - alert: MisoKubeServiceCollectionFailed
+        expr: misokube_service_collection_success == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Incomplete or stale {{ $labels.collector }} data on {{ $labels.node }}'
+      - alert: MisoKubeServiceLeaseInactive
+        expr: misokube_service_lease_active == 0
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Native Service lease is inactive on {{ $labels.node }}'
+      - alert: MisoKubeServicePolicyStale
+        expr: time() - misokube_service_policy_last_success_timestamp_seconds > 30
+        for: 15s
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Service policy refresh is overdue on {{ $labels.node }}'
+      - alert: MisoKubeServiceMapPressure
+        expr: misokube_service_map_entries / misokube_service_map_capacity > 0.90
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Service map {{ $labels.map }} above 90% on {{ $labels.node }}'
+      - alert: MisoKubeServiceTenantDrops
+        expr: increase(misokube_service_tenant_drops_total[5m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.tenant }} hit the {{ $labels.resource }} limit on {{ $labels.node }}'
+      - alert: MisoKubeServiceNodeDrops
+        expr: increase(misokube_service_node_drops_total[5m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Combined tenant {{ $labels.resource }} limit reached on {{ $labels.node }}'
+      - alert: MisoKubeServiceStateError
+        expr: increase(misokube_service_policy_events_total{event=~"state_error|withdrawal_error"}[5m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Service policy {{ $labels.event }} on {{ $labels.node }}'
+      - alert: MisoKubeServiceGCFailed
+        expr: increase(misokube_service_gc_runs_total{result="error"}[5m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Service flow cleanup failed on {{ $labels.node }}'
+      - alert: MisoKubeServiceAgentRestarting
+        expr: changes(misokube_service_agent_start_time_seconds[10m]) >= 2
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Service agent restarted repeatedly on {{ $labels.node }}'

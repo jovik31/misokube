@@ -1,4 +1,4 @@
-"""Exercise the quota client's DNS exchanges and accounting without a cluster."""
+"""Exercise quota accounting, DNS and loopback metrics without a cluster."""
 
 import importlib.util
 import io
@@ -16,6 +16,103 @@ with patch.object(sys, "path", [str(Path(__file__).parent), *sys.path]):
     SPEC.loader.exec_module(quota)
 
 DNS, API, CLIENT = "10.96.0.10", "10.96.0.1", "10.244.1.5"
+
+
+class QuotaMetricsTest(unittest.TestCase):
+    worker = "misokube-lab-worker2"
+    tenants = ("blue", "red")
+
+    def setUp(self):
+        self.state = {
+            "tenantLimits": {"flowLimit": 64, "reservationLimit": 96},
+            "tenantInfrastructureReserve": {"flowLimit": 256, "reservationLimit": 512},
+            "tenantQuotas": {"blue": {"flowDrops": 2, "reservationDrops": 0},
+                             "red": {"flowDrops": 0, "reservationDrops": 0}},
+            "nodeQuota": {"flowLimit": 57344, "reservationLimit": 114688, "flowDrops": 0, "reservationDrops": 0},
+            "nodeInfrastructureReserve": {"flowLimit": 4096, "reservationLimit": 8192},
+        }
+        self.samples = {
+            "lease_active": 1, 'collection_success,collector="stats"': 1, 'collection_success,collector="maps"': 1,
+            'map_capacity,map="tc_svc_fwd"': "6.5536e4", 'map_entries,map="tc_svc_fwd"': 85,
+        }
+        for resource, limit, reserve, cap, extra in (("flows", 64, 256, 57344, 4096),
+                                                     ("reservations", 96, 512, 114688, 8192)):
+            label = f',resource="{resource}"'
+            for name, value in (("usage", 103), ("limit", cap), ("reserve", extra), ("drops_total", 0)):
+                self.samples["node_" + name + label] = value
+            for tenant in self.tenants:
+                used, drops = (66, 2) if tenant == "blue" else (3, 0)
+                for name, value in (("usage", used), ("limit", limit), ("reserve", reserve), ("drops_total", drops)):
+                    self.samples[f'tenant_{name},tenant="{tenant}"{label}'] = value
+
+    def render(self, changes=None):
+        lines = ["# HELP misokube_service_lease_active Lease health"]
+        for key, value in (self.samples | (changes or {})).items():
+            name, *labels = key.split(",")
+            labels.append(f'node="{self.worker}"')
+            lines.append(f'misokube_service_{name}{{{",".join(labels)}}} {value}')
+        return "\n".join(lines)
+
+    def test_require_the_selected_kind_worker(self):
+        names = ["misokube-lab-control-plane", "misokube-lab-worker", self.worker]
+        nodes = [{"metadata": {"name": name}} for name in names]
+        with patch.object(quota.subprocess, "check_output", return_value="\n".join(names)) as run:
+            quota.verify_metrics_worker("kind-misokube-lab", self.worker, nodes)
+            run.assert_called_once_with(["kind", "get", "nodes", "--name", "misokube-lab"], text=True, timeout=10)
+            for context, worker, registered in (("kind-other", self.worker, nodes),
+                                                 ("kind-misokube-lab", self.worker, nodes[:-1]),
+                                                 ("kind-misokube-lab", "unrelated-worker", nodes)):
+                with self.subTest(context=context, worker=worker), self.assertRaises(ValueError):
+                    quota.verify_metrics_worker(context, worker, registered)
+
+    def test_metrics_distinguish_pressure_and_restart(self):
+        for kind, limit in (("flows", 64), ("reservations", 96)):
+            for admitted in (2, 4):
+                samples = {f'tenant_usage,tenant="blue",resource="{kind}"': limit + admitted}
+                if kind == "flows":
+                    samples['tenant_usage,tenant="blue",resource="reservations"'] = limit + admitted
+                quota.check_quota_metrics(self.render(samples), self.worker, self.tenants, self.state,
+                                          kind, limit + admitted, 64)
+
+    def test_metrics_reject_stale_pressure_bad_health_and_incomplete_series(self):
+        def verify(text):
+            with self.assertRaises(ValueError):
+                quota.check_quota_metrics(text, self.worker, self.tenants, self.state, "flows", 66, 64)
+
+        for key, bad in {
+            "lease_active": 0, 'collection_success,collector="stats"': 0, 'collection_success,collector="maps"': 0,
+            'map_capacity,map="tc_svc_fwd"': 200, 'map_entries,map="tc_svc_fwd"': 0,
+            'node_reserve,resource="reservations"': 0, 'node_usage,resource="flows"': 10,
+            'tenant_usage,tenant="blue",resource="flows"': 68,
+            'tenant_drops_total,tenant="blue",resource="flows"': 0,
+            'tenant_limit,tenant="blue",resource="flows"': 8192,
+            'tenant_usage,tenant="red",resource="flows"': 0,
+            'tenant_reserve,tenant="red",resource="reservations"': "NaN",
+        }.items():
+            with self.subTest(key=key):
+                self.assertIn(key, self.samples)
+                verify(self.render({key: bad}))
+        text = self.render()
+        verify(text.replace(self.worker, "other"))
+        verify(text.replace('tenant="red"', 'tenant="other"'))
+        verify(text + "\n" + text)
+
+    def test_poll_worker_loopback_until_metrics_refresh(self):
+        stale = self.render({'map_entries,map="tc_svc_fwd"': 0})
+        with patch.object(quota.subprocess, "check_output", side_effect=[stale, self.render()]) as run, \
+                patch.object(quota.time, "sleep") as pause, patch("builtins.print"):
+            quota.wait_for_metrics(self.worker, 9965, self.tenants, self.state, "flows", 66, 64)
+        pause.assert_called_once()
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args.args[0], ["docker", "exec", self.worker, "curl", "--noproxy", "*",
+                                                "-fsS", "--max-time", "5", "http://127.0.0.1:9965/metrics"])
+
+    def test_persistent_collector_failure_times_out(self):
+        broken = self.render({'collection_success,collector="maps"': 0})
+        with patch.object(quota.subprocess, "check_output", return_value=broken), \
+                patch.object(quota.time, "monotonic", side_effect=[0, 46]), \
+                self.assertRaisesRegex(RuntimeError, "did not converge.*collection_success"):
+            quota.wait_for_metrics(self.worker, 9965, self.tenants, self.state, "flows", 66, 64)
 
 
 class QuotaDNSTest(unittest.TestCase):

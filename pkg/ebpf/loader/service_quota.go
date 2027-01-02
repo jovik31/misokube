@@ -21,18 +21,23 @@ const (
 	serviceInfraReservationReserve = 2 * serviceInfraFlowReserve
 )
 
-// Layouts match service_quota.h. The fixed-size key matches tc_podIDs.
-type serviceTenantLimits struct {
+// ServiceLimits holds admission limits for flows and translated reply tuples.
+// The layouts of ServiceLimits and ServiceUsage match service_quota.h.
+type ServiceLimits struct {
 	Flows        uint32 `json:"flowLimit"`
 	Reservations uint32 `json:"reservationLimit"`
 }
 
-type serviceTenantUsage struct {
+// ServiceUsage counts outstanding charges and cumulative admission denials.
+type ServiceUsage struct {
 	Flows            uint64 `json:"flows"`
 	Reservations     uint64 `json:"reservations"`
 	FlowDrops        uint64 `json:"flowDrops"`
 	ReservationDrops uint64 `json:"reservationDrops"`
 }
+
+type serviceTenantLimits = ServiceLimits
+type serviceTenantUsage = ServiceUsage
 
 type serviceCharge struct {
 	Tenant   [64]byte

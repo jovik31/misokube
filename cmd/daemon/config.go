@@ -37,6 +37,7 @@ type config struct {
 
 	serviceTenantFlowLimit        string
 	serviceTenantReservationLimit string
+	serviceMetricsPort            string
 
 	resyncPeriod time.Duration
 }
@@ -103,10 +104,24 @@ func parseConfig() config {
 		"ordinary eBPF flow limit per tenant on this node (1-65535, default 8192, plus 256 for verified DNS/API)")
 	flag.StringVar(&cfg.serviceTenantReservationLimit, "service-tenant-reservation-limit", os.Getenv("MISOKUBE_SERVICE_TENANT_RESERVATION_LIMIT"),
 		"ordinary eBPF reservation limit per tenant on this node (flow limit to 131071, default 16384, plus 512 for verified DNS/API)")
+	flag.StringVar(&cfg.serviceMetricsPort, "service-metrics-port", os.Getenv("MISOKUBE_SERVICE_METRICS_PORT"),
+		"native eBPF Prometheus port on 127.0.0.1 (1024-65535, default 0 disables)")
 	flag.BoolVar(&cfg.checkReady, "check-ready", false, "check local CNI admission readiness and exit")
 	flag.BoolVar(&cfg.checkLive, "check-live", false, "check local native policy loop progress and exit")
 	flag.Parse()
 	return cfg
+}
+
+func (cfg config) metricsPort() (uint16, error) {
+	raw := cfg.serviceMetricsPort
+	if cfg.kubeProxyMode != "none" || raw == "" || raw == "0" {
+		return 0, nil
+	}
+	port, err := strconv.ParseUint(raw, 10, 16)
+	if err != nil || port < 1024 || strconv.FormatUint(port, 10) != raw {
+		return 0, fmt.Errorf("invalid --service-metrics-port %q: expected 0 or 1024-65535", raw)
+	}
+	return uint16(port), nil
 }
 
 // Only the proxy-free datapath uses tenant Service limits.

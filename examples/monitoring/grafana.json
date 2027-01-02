@@ -1,0 +1,481 @@
+{
+  "id": null,
+  "uid": "misokube-native-services",
+  "title": "MisoKube · Native Services",
+  "tags": ["misokube","ebpf"],
+  "schemaVersion": 39,
+  "version": 1,
+  "timezone": "browser",
+  "refresh": "15s",
+  "time": {"from":"now-1h","to":"now"},
+  "graphTooltip": 1,
+  "templating": {
+    "list": [
+      {"name":"prometheus","label":"Prometheus","type":"datasource","query":"prometheus","refresh":1},
+      {
+        "name": "node",
+        "label": "Node",
+        "type": "query",
+        "datasource": {"type":"prometheus","uid":"$prometheus"},
+        "query": "label_values(misokube_service_agent_start_time_seconds, node)",
+        "refresh": 1,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {"selected":true,"text":"All","value":"$__all"}
+      },
+      {
+        "name": "tenant",
+        "label": "Tenant",
+        "type": "query",
+        "datasource": {"type":"prometheus","uid":"$prometheus"},
+        "query": "label_values(misokube_service_tenant_usage{node=~\"$node\"}, tenant)",
+        "refresh": 1,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {"selected":true,"text":"All","value":"$__all"}
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Service lease",
+      "type": "stat",
+      "gridPos": {"x":0,"y":0,"w":4,"h":4},
+      "datasource": {"type":"prometheus","uid":"$prometheus"},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "misokube_service_lease_active{node=~\"$node\"}",
+          "legendFormat": "{{node}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "No sample",
+          "mappings": [{"type":"value","options":{"0":{"text":"Inactive","color":"red"},"1":{"text":"Active","color":"green"}}}]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"values":false,"calcs":["lastNotNull"]},
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 2,
+      "title": "Lease remaining",
+      "type": "stat",
+      "gridPos": {"x":4,"y":0,"w":5,"h":4},
+      "datasource": {"type":"prometheus","uid":"$prometheus"},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "misokube_service_lease_remaining_seconds{node=~\"$node\"}",
+          "legendFormat": "{{node}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 0,
+          "noValue": "No sample",
+          "color": {"mode":"thresholds"},
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{"value":null,"color":"red"},{"value":1,"color":"orange"},{"value":15,"color":"green"}]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"values":false,"calcs":["lastNotNull"]},
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 3,
+      "title": "Last successful refresh",
+      "type": "stat",
+      "gridPos": {"x":9,"y":0,"w":5,"h":4},
+      "datasource": {"type":"prometheus","uid":"$prometheus"},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "time() - (misokube_service_policy_last_success_timestamp_seconds{node=~\"$node\"} > 0)",
+          "legendFormat": "{{node}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 0,
+          "noValue": "No sample",
+          "color": {"mode":"thresholds"},
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{"value":null,"color":"green"},{"value":20,"color":"orange"},{"value":45,"color":"red"}]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"values":false,"calcs":["lastNotNull"]},
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      },
+      "description": "Elapsed time since the last successful policy refresh."
+    },
+    {
+      "id": 4,
+      "title": "Agent uptime",
+      "type": "stat",
+      "gridPos": {"x":14,"y":0,"w":4,"h":4},
+      "datasource": {"type":"prometheus","uid":"$prometheus"},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "time() - misokube_service_agent_start_time_seconds{node=~\"$node\"}",
+          "legendFormat": "{{node}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {"unit":"s","decimals":0,"noValue":"No sample","color":{"mode":"fixed","fixedColor":"blue"}},
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"values":false,"calcs":["lastNotNull"]},
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 5,
+      "title": "Metrics collection",
+      "type": "stat",
+      "gridPos": {"x":18,"y":0,"w":6,"h":4},
+      "datasource": {"type":"prometheus","uid":"$prometheus"},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "misokube_service_collection_success{node=~\"$node\"}",
+          "legendFormat": "{{node}} · {{collector}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "No sample",
+          "mappings": [{"type":"value","options":{"0":{"text":"Failed","color":"red"},"1":{"text":"OK","color":"green"}}}]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"values":false,"calcs":["lastNotNull"]},
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 6,
+      "title": "Policy refreshes",
+      "type": "timeseries",
+      "gridPos": {"x":0,"y":4,"w":8,"h":8},
+      "datasource": {"type":"prometheus","uid":"$prometheus"},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (node, result) (rate(misokube_service_policy_refreshes_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "{{node}} · {{result}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "color": {"mode":"palette-classic"},
+          "custom": {"fillOpacity":8,"lineWidth":2,"showPoints":"never"}
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      }
+    },
+    {
+      "id": 7,
+      "title": "Policy events over 5 minutes",
+      "type": "timeseries",
+      "gridPos": {"x":8,"y":4,"w":8,"h":8},
+      "datasource": {"type":"prometheus","uid":"$prometheus"},
+      "description": "Rolling event counts include retries, withdrawals and recoveries.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (node, event) (increase(misokube_service_policy_events_total{node=~\"$node\"}[5m]))",
+          "legendFormat": "{{node}} · {{event}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {"mode":"palette-classic"},
+          "custom": {"fillOpacity":8,"lineWidth":2,"showPoints":"never"}
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      }
+    },
+    {
+      "id": 8,
+      "title": "Flow lifecycle",
+      "type": "timeseries",
+      "gridPos": {"x":16,"y":4,"w":8,"h":8},
+      "datasource": {"type":"prometheus","uid":"$prometheus"},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (node, event) (rate(misokube_service_lifecycle_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "{{node}} · {{event}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "color": {"mode":"palette-classic"},
+          "custom": {"fillOpacity":8,"lineWidth":2,"showPoints":"never"}
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      }
+    },
+    {
+      "id": 9,
+      "title": "BPF map occupancy",
+      "type": "timeseries",
+      "gridPos": {"x":0,"y":12,"w":8,"h":8},
+      "datasource": {"type":"prometheus","uid":"$prometheus"},
+      "description": "Entries as a percentage of the capacity of each map.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "100 * misokube_service_map_entries{node=~\"$node\"} / misokube_service_map_capacity{node=~\"$node\"}",
+          "legendFormat": "{{node}} · {{map}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "color": {"mode":"palette-classic"},
+          "custom": {"fillOpacity":8,"lineWidth":2,"showPoints":"never","axisSoftMax":100},
+          "decimals": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      }
+    },
+    {
+      "id": 10,
+      "title": "Combined tenant usage on each node",
+      "type": "timeseries",
+      "gridPos": {"x":8,"y":12,"w":8,"h":8},
+      "datasource": {"type":"prometheus","uid":"$prometheus"},
+      "description": "Solid lines show usage against ordinary limits. Dashed lines include the additional DNS and API allowance. Reservations include retiring translations.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "100 * misokube_service_node_usage{node=~\"$node\"} / misokube_service_node_limit{node=~\"$node\"}",
+          "legendFormat": "{{node}} · {{resource}} · ordinary"
+        },
+        {
+          "refId": "B",
+          "expr": "100 * misokube_service_node_usage{node=~\"$node\"} / (misokube_service_node_limit{node=~\"$node\"} + misokube_service_node_reserve{node=~\"$node\"})",
+          "legendFormat": "{{node}} · {{resource}} · with reserve"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "color": {"mode":"palette-classic"},
+          "custom": {"fillOpacity":8,"lineWidth":2,"showPoints":"never","axisSoftMax":100},
+          "decimals": 1
+        },
+        "overrides": [
+          {
+            "matcher": {"id":"byFrameRefID","options":"B"},
+            "properties": [{"id":"custom.lineStyle","value":{"fill":"dash","dash":[6,5]}},{"id":"custom.fillOpacity","value":0}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      }
+    },
+    {
+      "id": 11,
+      "title": "Usage by tenant",
+      "type": "timeseries",
+      "gridPos": {"x":16,"y":12,"w":8,"h":8},
+      "datasource": {"type":"prometheus","uid":"$prometheus"},
+      "description": "Solid lines show usage against ordinary limits. Dashed lines include the additional DNS and API allowance. Reservations include retiring translations.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "100 * misokube_service_tenant_usage{node=~\"$node\",tenant=~\"$tenant\"} / misokube_service_tenant_limit{node=~\"$node\",tenant=~\"$tenant\"}",
+          "legendFormat": "{{node}} · {{tenant}} · {{resource}} · ordinary"
+        },
+        {
+          "refId": "B",
+          "expr": "100 * misokube_service_tenant_usage{node=~\"$node\",tenant=~\"$tenant\"} / (misokube_service_tenant_limit{node=~\"$node\",tenant=~\"$tenant\"} + misokube_service_tenant_reserve{node=~\"$node\",tenant=~\"$tenant\"})",
+          "legendFormat": "{{node}} · {{tenant}} · {{resource}} · with reserve"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "color": {"mode":"palette-classic"},
+          "custom": {"fillOpacity":8,"lineWidth":2,"showPoints":"never","axisSoftMax":100},
+          "decimals": 1
+        },
+        "overrides": [
+          {
+            "matcher": {"id":"byFrameRefID","options":"B"},
+            "properties": [{"id":"custom.lineStyle","value":{"fill":"dash","dash":[6,5]}},{"id":"custom.fillOpacity","value":0}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      }
+    },
+    {
+      "id": 12,
+      "title": "Authorized Service requests",
+      "type": "timeseries",
+      "gridPos": {"x":0,"y":20,"w":8,"h":8},
+      "datasource": {"type":"prometheus","uid":"$prometheus"},
+      "description": "Packets authorized on the request path, including established connections.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (node) (rate(misokube_service_packets_total{node=~\"$node\",outcome=\"authorize_service_request\"}[$__rate_interval]))",
+          "legendFormat": "{{node}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "pps",
+          "min": 0,
+          "color": {"mode":"palette-classic"},
+          "custom": {"fillOpacity":8,"lineWidth":2,"showPoints":"never"}
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      }
+    },
+    {
+      "id": 13,
+      "title": "Packet drops",
+      "type": "timeseries",
+      "gridPos": {"x":8,"y":20,"w":8,"h":8},
+      "datasource": {"type":"prometheus","uid":"$prometheus"},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (node, outcome) (rate(misokube_service_packets_total{node=~\"$node\",outcome=~\"drop_.*\"}[$__rate_interval]))",
+          "legendFormat": "{{node}} · {{outcome}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "pps",
+          "min": 0,
+          "color": {"mode":"palette-classic"},
+          "custom": {"fillOpacity":8,"lineWidth":2,"showPoints":"never"}
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      }
+    },
+    {
+      "id": 14,
+      "title": "Quota drops",
+      "type": "timeseries",
+      "gridPos": {"x":16,"y":20,"w":8,"h":8},
+      "datasource": {"type":"prometheus","uid":"$prometheus"},
+      "description": "Node-wide drops include all tenants. The tenant filter applies to individual tenant limits.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (node, resource) (rate(misokube_service_node_drops_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "{{node}} · node limit · {{resource}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (node, tenant, resource) (rate(misokube_service_tenant_drops_total{node=~\"$node\",tenant=~\"$tenant\"}[$__rate_interval]))",
+          "legendFormat": "{{node}} · {{tenant}} · {{resource}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "color": {"mode":"palette-classic"},
+          "custom": {"fillOpacity":8,"lineWidth":2,"showPoints":"never"}
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode":"list","placement":"bottom","showLegend":true},
+        "tooltip": {"mode":"multi","sort":"desc"}
+      }
+    }
+  ]
+}

@@ -28,6 +28,10 @@
         "kubeProxyMode": { "enum": ["auto", "iptables", "nftables", "none"] },
         "serviceTenantFlowLimit": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "serviceTenantReservationLimit": { "type": "integer", "minimum": 1, "maximum": 131071 },
+        "serviceMetricsPort": {
+          "type": "integer",
+          "anyOf": [{ "const": 0 }, { "minimum": 1024, "maximum": 65535 }]
+        },
         "clusterPodCIDR": {
           "description": "Cluster-wide IPv4 Pod CIDR from the host network configuration.",
           "anyOf": [{ "const": "" }, { "$ref": "#/definitions/podNetwork" }]
